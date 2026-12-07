@@ -20,7 +20,8 @@ ID: "field-trial-provider-model"
 | 開始時の基準 | `b10815d55987e2f161524c59c9a368269951ce73` | `uvx pytest -q tests`、`ruff check src tests` | pytest 2 passed（exit 0）、ruff 既存9件（F541 ×1、E741 ×8、exit 1）。pytest の初回は既定の uv tool dir への書き込み制限で exit 2。書き込み可能な `UV_TOOL_DIR` と `UV_CACHE_DIR` を指定して再実行した。 |
 | S1 | `0c3834e10c9e6409ec5509329db0e49374e9caed` | `uvx pytest -q tests -k top_level_schema`、`uvx pytest -q tests -k 'structured_output or invalid_contract'`、`uvx pytest -q tests`、`ruff check src tests` | Red で mock の schema 拒否と構造化出力なしの誤受理を再現。Green は pytest 5 passed（exit 0）、ruff 0件（exit 0）。 |
 | S2 | `f3079b6f9b17a3523c7b29b19e989e0ea6a16a53` | `uvx pytest -q tests -k provider_model_and_effort`、`uvx pytest -q tests`、`ruff check src tests`、固定モデル名を `rg` で検索 | Red で設定モデルが無視されることを確認。Green は pytest 8 passed（exit 0）、ruff 0件（exit 0）、固定モデル名なし（rg exit 1）。 |
-| S3 | この行を追加したコミット | `uvx pytest -q tests -k launch_failure_reaches`、`uvx pytest -q tests -k codex_resume_command`、`uvx pytest -q tests -k explicit_resume_uses`、`uvx pytest -q tests`、`ruff check src tests` | Red で起動例外、古い出力の誤受理、所有経路以外での resume を再現。Green は pytest 12 passed（exit 0）、ruff 0件（exit 0）。 |
+| S3 | `de111a80381f757faef8fc3f526699b499a589b3` | `uvx pytest -q tests -k launch_failure_reaches`、`uvx pytest -q tests -k codex_resume_command`、`uvx pytest -q tests -k explicit_resume_uses`、`uvx pytest -q tests`、`ruff check src tests` | Red で起動例外、古い出力の誤受理、所有経路以外での resume を再現。Green は pytest 12 passed（exit 0）、ruff 0件（exit 0）。 |
+| S4 | この行を追加したコミット | `uvx pytest -q tests -k 'quota_fallback_is_visible or test_resume_launch_failure'`、`uvx pytest -q tests -k failed_run_persists`、`uvx pytest -q tests -k 'latest_only_advances or explicit_output_collision'`、`uvx pytest -q tests`、`ruff check src tests` | Red で fallback・failed-runs・検証コードの欠落と出力の上書きを再現。Green は pytest 17 passed（exit 0）、ruff 0件（exit 0）。 |
 
 ## コードレビュー
 区切りなし。
@@ -32,3 +33,5 @@ ID: "field-trial-provider-model"
 - S2 の候補計画は除外理由も保持した順序付きのリストとした。実行対象が除外された場合も経路の順序を後続ステップで参照できる。
 - S3 の明示 ID は R10 に従い `round-*.meta.json` と `latest.meta.json` を検索する。所属が provider または billing の指定で許可されない場合は exit 64 とした。
 - S3 の AC20 は `unittest.mock` で resume の呼び出しだけに `OSError` を起こし、白紙の試行が成功する場合を確認した。
+- S4 の meta は R16 に従い `validation_exit_code` を使用する。検証なしでは `null` とする。
+- S4 の `--output` は、出力本体か同名の `.meta.json`・`.check.json` が既に存在する場合、または stem が `latest` の場合に exit 64 とする。review-dir の `latest.meta.json` 自体も専用の出力先として予約する。

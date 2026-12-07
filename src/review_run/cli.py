@@ -206,7 +206,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         contract_dir=contract_dir,
         packet_path=Path(args.packet).expanduser().resolve() if args.packet else None,
         campaign_path=Path(args.campaign).expanduser().resolve() if args.campaign else None,
-        output_path=Path(args.output).expanduser().resolve() if args.output else None,
+        output_path=Path(args.output).expanduser().absolute() if args.output else None,
         provider=args.provider or ucfg.provider,
         billing=args.billing or ucfg.billing,
         model=args.model,

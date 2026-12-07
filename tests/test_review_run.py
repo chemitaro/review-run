@@ -48,6 +48,12 @@ if mode == "quota_fail_api" and rec["has_api_key"]:
     sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
     sys.exit(1)
 
+if mode == "secret-failure":
+    reason = "insufficient_quota" if rec["has_api_key"] else "authentication rejected"
+    sys.stderr.write(f"\\x1b[31m{{reason}} sample-claude-key sample-codex-key\\x1b[0m " + "x" * 500 + "\\nsecond raw line\\n")
+    print("raw stdout evidence")
+    sys.exit(1)
+
 out = {{
     "session_id": rec["resume"] or "sess-anthropic-001",
     "usage": {{"input_tokens": 100, "output_tokens": 50}},
@@ -326,9 +332,162 @@ def test_resume_launch_failure_is_recorded_before_fresh_success(tmp_path, capsys
         ) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["resumed"] is False
+    assert summary["fallback"] is True
+    assert summary["fallback_reason"] == "cli_launch_failed"
     assert [(a["mode"], a["outcome"], a["reason_code"], a["cli_exit_code"]) for a in summary["attempts"]] == [
         ("resume", "failed", "cli_launch_failed", None), ("fresh", "succeeded", None, 0),
     ]
+
+
+def test_quota_fallback_is_visible_in_stdout_stderr_and_meta(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("REVIEW_RUN_ANTHROPIC_API_KEY", "mock-key")
+    args = ("--provider", "anthropic", "--model", "test")
+    assert run_mock_review(tmp_path, *args) == 0
+    first = capsys.readouterr()
+    assert json.loads(first.out)["fallback"] is False
+    assert "WARNING" not in first.err
+
+    (tmp_path / "mode.txt").write_text("quota_fail_api", encoding="utf-8")
+    assert run_mock_review(tmp_path, *args) == 0
+    second = capsys.readouterr()
+    summary = json.loads(second.out)
+    meta = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+    for data in (summary, meta):
+        assert data["fallback"] is True
+        assert data["fallback_reason"] == "quota_exhausted"
+        assert data["model"] == "test"
+        assert data["effort"] == "medium"
+        assert [row["outcome"] for row in data["attempts"]] == ["failed", "succeeded"]
+    assert [line for line in second.err.splitlines() if "WARNING" in line] == [
+        "review-run: WARNING: fallback anthropic/api_credit -> anthropic/subscription (quota_exhausted)",
+    ]
+
+    assert run_mock_review(tmp_path, *args) == 0
+    third = capsys.readouterr()
+    assert json.loads(third.out)["fallback_reason"] == "circuit_open"
+    assert "(circuit_open)" in third.err
+    monkeypatch.delenv("REVIEW_RUN_ANTHROPIC_API_KEY")
+    assert run_mock_review(tmp_path, *args) == 0
+    fourth = capsys.readouterr()
+    assert json.loads(fourth.out)["fallback_reason"] == "missing_api_key"
+    assert "(missing_api_key)" in fourth.err
+
+
+def test_failed_run_persists_only_classification_and_preserves_round(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    state = tmp_path / "state"
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(state))
+    monkeypatch.setenv("REVIEW_RUN_ANTHROPIC_API_KEY", "sample-claude-key")
+    monkeypatch.setenv("REVIEW_RUN_OPENAI_API_KEY", "sample-codex-key")
+    args = ("--provider", "anthropic", "--model", "test")
+    assert run_mock_review(tmp_path, *args) == 0
+    first = json.loads(capsys.readouterr().out)
+    review_dir = Path(first["output_path"]).parent
+    latest = (review_dir / "latest.meta.json").read_bytes()
+
+    (tmp_path / "mode.txt").write_text("secret-failure", encoding="utf-8")
+    assert run_mock_review(tmp_path, *args) == 20
+    captured = capsys.readouterr()
+    failure = json.loads(captured.out)
+    failed_path = Path(failure["failed_run_path"])
+    assert list((review_dir / "failed-runs").glob("*.json")) == [failed_path]
+    assert json.loads(failed_path.read_text(encoding="utf-8"))["attempts"] == failure["attempts"]
+    assert [row["reason_code"] for row in failure["attempts"]] == ["quota_exhausted", "cli_failed"]
+    assert (review_dir / "latest.meta.json").read_bytes() == latest
+    assert not (review_dir / "round-2.json").exists()
+    assert not (review_dir / "round-2.meta.json").exists()
+    circuit = state / "circuit-anthropic.json"
+    assert json.loads(circuit.read_text(encoding="utf-8"))["reason"] == "quota_exhausted"
+    for artifact in (captured.out, *(p.read_text(encoding="utf-8") for p in
+                     [failed_path, circuit, *review_dir.glob("*.meta.json")])):
+        for raw in ("sample-claude-key", "sample-codex-key", "second raw line", "raw stdout evidence"):
+            assert raw not in artifact
+    diagnostics = captured.err.splitlines()
+    assert len(diagnostics) == 2
+    for line in diagnostics:
+        detail = line.split("): ", 1)[1]
+        assert "*** ***" in detail
+        assert "sample-" not in detail and "\x1b" not in detail and len(detail) <= 200
+
+    (tmp_path / "mode.txt").write_text("ok", encoding="utf-8")
+    assert run_mock_review(tmp_path, *args) == 0
+    assert json.loads(capsys.readouterr().out)["round"] == 2
+
+
+def test_latest_only_advances_after_accepted_validation(tmp_path, capsys):
+    contract_dir = make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    assert run_mock_review(tmp_path, *args, "--no-validate") == 0
+    first = json.loads(capsys.readouterr().out)
+    latest_path = Path(first["meta_path"]).with_name("latest.meta.json")
+    original = latest_path.read_bytes()
+    assert json.loads(original)["validation_exit_code"] is None
+
+    validator = contract_dir / "validate-review.py"
+    for code in (20, 10, 0):
+        validator.write_text(f'print(\'{{"exit_code": {code}}}\')\nraise SystemExit({code})\n', encoding="utf-8")
+        assert run_mock_review(tmp_path, *args) == code
+        result = json.loads(capsys.readouterr().out)
+        round_meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+        assert round_meta["validation_exit_code"] == code
+        if code == 20:
+            assert latest_path.read_bytes() == original
+        else:
+            assert json.loads(latest_path.read_bytes()) == round_meta
+
+    assert run_mock_review(tmp_path, *args, "--no-validate") == 0
+    assert json.loads(capsys.readouterr().out)["round"] == 5
+    assert json.loads(latest_path.read_bytes())["validation_exit_code"] is None
+
+
+def test_explicit_output_collision_never_launches_reviewer(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    outputs = [
+        ("existing.json", "existing.json"),
+        ("with-meta.json", "with-meta.meta.json"),
+        ("with-check.json", "with-check.check.json"),
+        ("latest.json", None),
+    ]
+    for output_name, existing_name in outputs:
+        if existing_name:
+            existing = tmp_path / existing_name
+            existing.write_text("keep this", encoding="utf-8")
+        assert run_mock_review(tmp_path, *args, "--output", str(tmp_path / output_name)) == 64
+        assert "output" in json.loads(capsys.readouterr().out)["error"]
+        if existing_name:
+            assert existing.read_text(encoding="utf-8") == "keep this"
+    review_dir = tmp_path.parent / (tmp_path.name + "-review")
+    assert run_mock_review(tmp_path, *args, "--output", str(review_dir / "latest.meta.json")) == 64
+    assert "reserved output" in json.loads(capsys.readouterr().out)["error"]
+    dangling = tmp_path / "dangling.json"
+    dangling.symlink_to(tmp_path / "missing.json")
+    assert run_mock_review(tmp_path, *args, "--output", str(dangling)) == 64
+    assert dangling.is_symlink()
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
+    contract_dir = make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test", "--no-validate")
+    assert run_mock_review(tmp_path, *args) == 0
+    result = json.loads(capsys.readouterr().out)
+    latest_path = Path(result["meta_path"]).with_name("latest.meta.json")
+    original = latest_path.read_bytes()
+
+    digest_script = contract_dir / "worktree-digest.py"
+    digest_script.write_text(
+        "from pathlib import Path\n"
+        "marker = Path(__file__).with_suffix('.marker')\n"
+        "print('changed' if marker.exists() else 'before')\n"
+        "marker.touch()\n",
+        encoding="utf-8",
+    )
+    assert run_mock_review(tmp_path, *args) == 20
+    assert "digest changed" in json.loads(capsys.readouterr().out)["error"]
+    assert latest_path.read_bytes() == original
 
 
 def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, capsys):

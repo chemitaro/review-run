@@ -6,12 +6,14 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import resolve_secret_value
@@ -80,12 +82,47 @@ class InvokeResult:
     detail: str = ""
 
 
-def classify_failure(text: str) -> str:
-    if is_quota_exhausted_error(text):
+def classify_failure(stderr: str, stdout: str) -> str:
+    if is_quota_exhausted_error(stderr + "\n" + stdout):
         return "quota_exhausted"
-    if "json-schema" in text.lower():
+    if "json-schema" in stderr.lower():
         return "schema_rejected"
     return "cli_failed"
+
+
+ANSI_ESCAPE = re.compile(
+    r"(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[@-Z\\-_]"
+)
+
+
+def sanitize_detail(text: str, secrets: list[str]) -> str:
+    for secret in secrets:
+        text = text.replace(secret, "***")
+    text = ANSI_ESCAPE.sub("", text)
+    for line in text.splitlines():
+        clean = "".join(ch for ch in line if ch.isprintable()).strip()
+        for secret in secrets:
+            clean = clean.replace(secret, "***")
+        if clean:
+            return clean[:200]
+    return ""
+
+
+def write_json(path: Path, record: dict[str, Any], *, exclusive: bool = False) -> None:
+    contents = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+    with path.open("x" if exclusive else "w", encoding="utf-8") as stream:
+        stream.write(contents)
+
+
+def save_failed_run(review_dir: Path, attempts: list[dict[str, Any]]) -> Path:
+    failed_dir = review_dir / "failed-runs"
+    failed_dir.mkdir(exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = failed_dir / f"{timestamp}-{uuid4().hex[:12]}.json"
+    write_json(path, {"attempts": attempts}, exclusive=True)
+    return path
 
 
 def git_head(repo_root: Path) -> str:
@@ -302,6 +339,7 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
 def _invoke_anthropic(
     cfg: RunConfig,
     candidate: Candidate,
+    api_key: str,
     prompt: str,
     schema_text: str,
     resume_session_id: str | None,
@@ -309,13 +347,10 @@ def _invoke_anthropic(
     env = os.environ.copy()
     home_dir: Path | None = None
     if candidate.billing_tier == "api_credit":
-        key = resolve_secret_value(cfg.anthropic_key_env, cfg.env_file)
-        if not key:
-            return InvokeResult(reason_code="missing_api_key")
         home_dir = cfg.review_dir / ".review-home" / "anthropic"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CLAUDE_CONFIG_DIR"] = str(home_dir)
-        env["ANTHROPIC_API_KEY"] = key
+        env["ANTHROPIC_API_KEY"] = api_key
     else:
         # Subscription tier: explicitly strip API keys so OAuth subscription is used cleanly
         env.pop("ANTHROPIC_API_KEY", None)
@@ -349,7 +384,7 @@ def _invoke_anthropic(
             cwd=str(cfg.repo_root),
             env=env,
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             check=False,
         )
     except OSError as exc:
@@ -357,7 +392,7 @@ def _invoke_anthropic(
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
-            reason_code=classify_failure(combined_err), cli_exit_code=proc.returncode, detail=combined_err,
+            reason_code=classify_failure(proc.stderr, proc.stdout), cli_exit_code=proc.returncode, detail=combined_err,
         )
 
     wrapper = _extract_json_object(proc.stdout)
@@ -370,7 +405,7 @@ def _invoke_anthropic(
     return InvokeResult(
         payload=payload,
         session_id=wrapper.get("session_id") or wrapper.get("sessionId") or resume_session_id,
-        usage=wrapper.get("usage") or {},
+        usage=wrapper["usage"] if isinstance(wrapper.get("usage"), dict) else None,
         home_dir=str(home_dir) if home_dir else None,
         cli_exit_code=0,
     )
@@ -379,19 +414,17 @@ def _invoke_anthropic(
 def _invoke_openai(
     cfg: RunConfig,
     candidate: Candidate,
+    api_key: str,
     prompt: str,
     resume_session_id: str | None,
 ) -> InvokeResult:
     env = os.environ.copy()
     home_dir: Path | None = None
     if candidate.billing_tier == "api_credit":
-        key = resolve_secret_value(cfg.openai_key_env, cfg.env_file)
-        if not key:
-            return InvokeResult(reason_code="missing_api_key")
         home_dir = cfg.review_dir / ".review-home" / "openai"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CODEX_HOME"] = str(home_dir)
-        env["OPENAI_API_KEY"] = key
+        env["OPENAI_API_KEY"] = api_key
     else:
         env.pop("OPENAI_API_KEY", None)
         env.pop(cfg.openai_key_env, None)
@@ -411,7 +444,7 @@ def _invoke_openai(
         try:
             proc = subprocess.run(
                 cmd, input=prompt, cwd=str(cfg.repo_root), env=env,
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, errors="replace", check=False,
             )
         except OSError as exc:
             return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
@@ -426,7 +459,7 @@ def _invoke_openai(
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
-            reason_code=classify_failure(combined_err), cli_exit_code=proc.returncode, detail=combined_err,
+            reason_code=classify_failure(proc.stderr, proc.stdout), cli_exit_code=proc.returncode, detail=combined_err,
         )
 
     payload = _extract_json_object(raw_out)
@@ -473,7 +506,7 @@ def resolve_resume(
     return None
 
 
-def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[Candidate]:
+def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str, str]) -> list[Candidate]:
     providers = ["anthropic", "openai"] if cfg.provider == "auto" else [cfg.provider]
     previous_provider = prev_meta.get("provider")
     if cfg.resume_target and previous_provider in providers:
@@ -497,8 +530,7 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[Candidate]:
             if model is None:
                 reason = "missing_model"
             elif tier == "api_credit":
-                key_env = cfg.anthropic_key_env if provider == "anthropic" else cfg.openai_key_env
-                if not resolve_secret_value(key_env, cfg.env_file):
+                if not api_keys[provider]:
                     reason = "missing_api_key"
                 elif is_circuit_open(provider)[0]:
                     reason = "circuit_open"
@@ -518,6 +550,21 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     except RuntimeError as exc:
         return 64, {"ok": False, "error": str(exc)}
 
+    latest_path = cfg.review_dir / "latest.meta.json"
+    if cfg.output_path is not None:
+        output_path = cfg.output_path
+        if os.path.lexists(output_path):
+            return 64, {"ok": False, "error": f"output path already exists: {output_path}"}
+        if output_path.stem == "latest" or output_path.resolve() == latest_path:
+            return 64, {"ok": False, "error": f"reserved output path: {output_path}"}
+        for existing in (output_path.with_suffix(".meta.json"), output_path.with_suffix(".check.json")):
+            if os.path.lexists(existing):
+                return 64, {"ok": False, "error": f"output companion path already exists: {existing}"}
+        output_path = output_path.resolve()
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return 64, {"ok": False, "error": f"could not create output directory: {exc}"}
     latest_meta = load_latest_meta(cfg.review_dir)
     prev_meta = latest_meta
     explicit_owner = None
@@ -537,9 +584,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             prev_meta = session_meta
         elif cfg.provider == "auto":
             return 64, {"ok": False, "error": "unknown resume session ID; specify a provider"}
-    if cfg.output_path:
-        output_path = cfg.output_path.resolve()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+    if cfg.output_path is not None:
         round_num = int(latest_meta.get("round") or 0) + 1
     else:
         round_num, output_path = next_round_output(cfg.review_dir)
@@ -561,7 +606,12 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     except RuntimeError as exc:
         return 20, {"ok": False, "error": str(exc)}
 
-    candidates = plan_attempts(cfg, prev_meta)
+    api_keys = {
+        "anthropic": resolve_secret_value(cfg.anthropic_key_env, cfg.env_file),
+        "openai": resolve_secret_value(cfg.openai_key_env, cfg.env_file),
+    }
+    secrets = sorted({key for key in api_keys.values() if key}, key=len, reverse=True)
+    candidates = plan_attempts(cfg, prev_meta, api_keys)
     if explicit_owner is not None:
         candidates.sort(key=lambda c: (c.provider, c.billing_tier) != explicit_owner)
     skipped = [c.record(None, "skipped", c.skip_reason, None) for c in candidates if c.skip_reason]
@@ -571,19 +621,24 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         return 3, {"ok": False, "error": "no available billing tier (API key unset or circuit open with --billing api-only)",
                    "attempts": skipped}
 
-    attempts = skipped.copy()
-    chosen_provider = ""
-    chosen_tier = ""
+    primary = next(c for c in candidates if c.model is not None)
+    attempts: list[dict[str, Any]] = []
+    chosen: Candidate | None = None
+    fallback_reason = None
     resumed_used = False
     payload: dict[str, Any] | None = None
     result = InvokeResult()
 
     for candidate in candidates:
         if candidate.skip_reason:
+            attempts.append(candidate.record(None, "skipped", candidate.skip_reason, None))
+            continue
+        if chosen is not None:
             continue
         provider, tier = candidate.provider, candidate.billing_tier
         resume_sid = resolve_resume(cfg, prev_meta, candidate, explicit_owner)
-        can_resume = resume_sid is not None
+        wanted_resume = resume_sid is not None
+        can_resume = wanted_resume
         mode = "resume" if can_resume else "fresh"
         while True:
             include_prior = not can_resume and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
@@ -592,13 +647,17 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 include_prior_handoff=include_prior, spec_docs=spec_docs,
             )
             if provider == "anthropic":
-                result = _invoke_anthropic(cfg, candidate, prompt, schema_text, resume_sid)
+                result = _invoke_anthropic(cfg, candidate, api_keys[provider], prompt, schema_text, resume_sid)
             else:
-                result = _invoke_openai(cfg, candidate, prompt, resume_sid)
+                result = _invoke_openai(cfg, candidate, api_keys[provider], prompt, resume_sid)
             attempts.append(candidate.record(
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,
             ))
+            if result.reason_code:
+                detail = sanitize_detail(result.detail, secrets)
+                diagnostic = f"review-run: attempt {provider}/{tier} failed ({result.reason_code})"
+                print(f"{diagnostic}: {detail}" if detail else diagnostic, file=sys.stderr)
             if result.payload is not None or not can_resume or result.reason_code == "quota_exhausted":
                 break
             can_resume = False
@@ -607,34 +666,49 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
 
         if result.payload is not None:
             payload = result.payload
-            chosen_provider = provider
-            chosen_tier = tier
+            chosen = candidate
             resumed_used = can_resume
-            break
+            if candidate != primary or (wanted_resume and not resumed_used):
+                fallback_reason = next(
+                    (a["reason_code"] for a in attempts[:-1] if a["reason_code"] not in (None, "missing_model")),
+                    None,
+                )
+            continue
 
         if tier == "api_credit" and result.reason_code == "quota_exhausted":
             trip_circuit(provider, result.reason_code)
             continue
 
-    if payload is None:
-        return 20, {"ok": False, "error": "review execution failed: all candidates failed", "attempts": attempts}
+    if payload is None or chosen is None:
+        failed_run_path = save_failed_run(cfg.review_dir, attempts)
+        return 20, {
+            "ok": False, "exit_code": 20, "error": "review execution failed: all candidates failed",
+            "attempts": attempts, "failed_run_path": str(failed_run_path),
+        }
 
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    digest_after = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
-    if digest_before and digest_after and digest_before != digest_after:
-        return 20, {"ok": False, "error": "worktree digest changed during read-only review; result rejected"}
+    if fallback_reason:
+        print(
+            f"review-run: WARNING: fallback {primary.provider}/{primary.billing_tier} -> "
+            f"{chosen.provider}/{chosen.billing_tier} ({fallback_reason})",
+            file=sys.stderr,
+        )
+    route_summary = {
+        "provider": chosen.provider,
+        "billing_tier": chosen.billing_tier,
+        "model": chosen.model,
+        "effort": chosen.effort,
+        "fallback": fallback_reason is not None,
+        "fallback_reason": fallback_reason,
+        "attempts": attempts,
+        "resumed": resumed_used,
+    }
 
     duration_sec = round(time.monotonic() - t0, 2)
     meta_record = {
         "round": round_num,
         "kind": cfg.kind,
-        "provider": chosen_provider,
-        "billing_tier": chosen_tier,
-        "model": attempts[-1]["model"],
-        "effort": attempts[-1]["effort"],
+        **route_summary,
         "session_id": result.session_id,
-        "resumed": resumed_used,
         "resume_requested": cfg.resume_target,
         "home_dir": result.home_dir,
         "reviewed_sha": expected_sha,
@@ -644,17 +718,31 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "usage": result.usage or {},
         "duration_sec": duration_sec,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "validation_exit_code": None,
     }
     meta_path = output_path.with_suffix(".meta.json")
-    meta_path.write_text(json.dumps(meta_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (cfg.review_dir / "latest.meta.json").write_text(json.dumps(meta_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        write_json(output_path, payload, exclusive=cfg.output_path is not None)
+    except FileExistsError:
+        return 64, {"ok": False, "error": f"output path already exists: {output_path}"}
+    try:
+        write_json(meta_path, meta_record, exclusive=cfg.output_path is not None)
+    except FileExistsError:
+        output_path.unlink()
+        return 64, {"ok": False, "error": f"output companion path already exists: {meta_path}"}
+
+    digest_after = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
+    if digest_before and digest_after and digest_before != digest_after:
+        return 20, {
+            "ok": False, "exit_code": 20, "error": "worktree digest changed during read-only review; result rejected",
+            **route_summary,
+        }
 
     exit_code = 0
-    check_record: dict[str, Any] = {}
     check_path: Path | None = None
     if cfg.validate:
         prior_res = Path(prev_meta["output_path"]) if prev_meta.get("output_path") else None
-        rc, check_record, _ = run_validate_review(
+        exit_code, check_record, _ = run_validate_review(
             contract_dir=cfg.contract_dir,
             kind=cfg.kind,
             result_path=output_path,
@@ -662,19 +750,23 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             campaign_path=cfg.campaign_path,
             prior_path=prior_res,
         )
+        meta_record["validation_exit_code"] = exit_code
+        write_json(meta_path, meta_record)
         check_path = output_path.with_suffix(".check.json")
-        check_path.write_text(json.dumps(check_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        exit_code = rc
+        try:
+            write_json(check_path, check_record, exclusive=cfg.output_path is not None)
+        except FileExistsError:
+            return 64, {"ok": False, "error": f"output companion path already exists: {check_path}"}
+
+    if exit_code in (0, 10):
+        write_json(latest_path, meta_record)
 
     summary = {
         "ok": exit_code == 0,
-        "attempts": attempts,
         "exit_code": exit_code,
         "round": round_num,
         "kind": cfg.kind,
-        "provider": chosen_provider,
-        "billing_tier": chosen_tier,
-        "resumed": resumed_used,
+        **route_summary,
         "output_path": str(output_path),
         "meta_path": str(meta_path),
         "check_path": str(check_path) if check_path else None,
