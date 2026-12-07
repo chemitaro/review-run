@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,8 @@ class UserConfig:
     effort: str = "medium"
     inline_limit_kb: int = 120
     config_path: Path | None = None
+    provider_models: dict[str, str] = field(default_factory=dict)
+    provider_efforts: dict[str, str] = field(default_factory=dict)
 
 
 def default_config_path() -> Path:
@@ -97,12 +99,30 @@ def load_user_config(explicit_config: Path | None = None, explicit_env_file: Pat
         cfg.provider = defaults["provider"]
     if isinstance(defaults.get("billing"), str) and defaults["billing"] in ("auto", "api-only", "sub-only"):
         cfg.billing = defaults["billing"]
-    if isinstance(defaults.get("effort"), str) and defaults["effort"].strip():
-        cfg.effort = defaults["effort"].strip()
+    if "effort" in defaults:
+        cfg.effort = _nonempty_string(defaults["effort"], "defaults.effort")
     if isinstance(defaults.get("inline_limit_kb"), int) and defaults["inline_limit_kb"] > 0:
         cfg.inline_limit_kb = defaults["inline_limit_kb"]
 
+    providers = data.get("providers", {})
+    if not isinstance(providers, dict):
+        raise RuntimeError("providers must be a table")
+    for provider in ("anthropic", "openai"):
+        settings = providers.get(provider, {})
+        if not isinstance(settings, dict):
+            raise RuntimeError(f"providers.{provider} must be a table")
+        if "model" in settings:
+            cfg.provider_models[provider] = _nonempty_string(settings["model"], f"providers.{provider}.model")
+        if "effort" in settings:
+            cfg.provider_efforts[provider] = _nonempty_string(settings["effort"], f"providers.{provider}.effort")
+
     return cfg
+
+
+def _nonempty_string(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError(f"{name} must be a non-empty string")
+    return value
 
 
 def resolve_secret_value(var_name: str, env_file: Path | None = None) -> str:

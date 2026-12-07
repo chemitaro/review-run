@@ -44,7 +44,37 @@ anthropic_key_env = "REVIEW_RUN_ANTHROPIC_API_KEY"
 openai_key_env = "REVIEW_RUN_OPENAI_API_KEY"
 # 必要に応じて .env ファイルを指定（既定: ~/.config/review-run/.env が存在すれば自動読込）
 # env_file = "~/.config/review-run/.env"
+
+[defaults]
+effort = "medium"   # provider ごとの effort がないときに使う
+
+[providers.anthropic]
+model = "claude-opus-5-5"
+effort = "medium"
+
+[providers.openai]
+model = "gpt-6.2-sol"
+effort = "high"
 ```
+
+## モデルと推論レベル（effort）
+
+- 既定のモデルと effort は、`[providers.anthropic]`・`[providers.openai]` で provider ごとに決めます。コードに固定した既定のモデルはありません。provider の `effort` がなければ `[defaults].effort`（それもなければ `medium`）を使います。
+- `model` のない provider は候補から外れ、そこへはフォールバックしません。許可された provider のどれにもモデルがなければ exit 64 です。値が文字列でない・空のときも exit 64 です。
+- `--model`・`--effort` を付けると、その値を推定や変換をせずに、試すすべての provider へそのまま渡します。provider に合わない値なら、その CLI のエラーとして試行が失敗し、`attempts` に残ります。
+- `review-run status` は、provider ごとに設定ファイルから解決したモデルと effort を表示します。
+
+## フォールバックの記録
+
+候補は「API クレジットの枠 → サブスクリプションの枠」の順で、各枠の中では provider の順（`auto` は anthropic → openai）に試します。機械的に失敗した候補は、`--billing` の値にかかわらず次の候補へ進みます。
+
+- 標準出力の要約と `round-<n>.meta.json` に、`model`・`effort`・`fallback`・`fallback_reason`・`attempts` を出します。`attempts` は候補ごとの `{provider, billing_tier, model, effort, mode, outcome, reason_code, cli_exit_code}` で、候補から外したもの（`missing_model`・`missing_api_key`・`circuit_open`）も `skipped` として残ります。
+- 最優先の経路以外で結果を得たとき（resume に失敗して白紙で得たときを含む）は `fallback: true` になり、標準エラーに `review-run: WARNING: fallback <provider>/<tier> -> <provider>/<tier> (<reason_code>)` を1行出します。標準出力は JSON だけです。
+- 子プロセス（claude・codex）の stdout・stderr の生の文字列は、要約・meta・circuit のファイルに残しません。失敗の詳細は、API キーを伏せて1行に縮め、標準エラーにだけ出します。
+- すべての候補が失敗したとき（exit 20）は、`attempts` を要約と `<review-dir>/failed-runs/` に残し、round の番号と `latest.meta.json` は進めません。
+- `latest.meta.json` は、`validate-review.py` が exit 0 か 10 のとき（または `--no-validate` のとき）だけ更新します。meta の `validation_exit_code` に検証の終了コードを残します。
+- `--output` に既にあるファイル（または付随する `.meta.json`・`.check.json`）を指定すると、上書きせず exit 64 です。
+- `--resume <SESSION_ID>` は、review-dir の meta からその session の provider と枠を探し、その経路で resume します。見つからず `--provider auto` なら exit 64 です。
 
 ## 導入
 
