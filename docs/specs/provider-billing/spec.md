@@ -96,3 +96,14 @@ ID: "provider-billing"
 - 仕様レビュー: `light` のため独立のレビューはしない。要件との自己照合（R1〜R8 が設計の表と AC1〜AC8 に対応し、各ステップが6つの欄を持つ）で合格とする。
 
 ### 実装の記録
+| ステップ | コミット | 実行したコマンド | 結果 |
+|---|---|---|---|
+| S1 | `67c9631` | `uvx pytest -q tests -k codex_api_credit`、`uvx pytest -q tests`、`ruff check src tests` | Red で `CODEX_API_KEY` が渡らないことを確認。Green は 21 passed、ruff 0件。 |
+| S2 | `daabdcc` | `uvx pytest -q tests`、`ruff check src tests` | Red で新しい5件の失敗を確認。Green は 26 passed、ruff 0件。キーの解決を絞った結果、使わない provider のキーが伏せの対象から外れる退行が既存の検査で見つかり、親の環境にあるキーは読み続けて伏せるよう直した（`.env` は読まない）。 |
+
+- 逸脱と判断: AC3 は「両方の provider がサブスクリプションまで失敗する」mock の代わりに、Anthropic が両方の枠で失敗し OpenAI のサブスクリプションが成功する mock で、同じ順序と Codex の呼び出し（1回、キーなし）を確かめた。AC5 の「読めない `.env`」は、ディレクトリでは既存の `is_file()` で読まれないため、権限のないファイル（`chmod 0`）で確かめた。
+
+### 最終品質ゲート
+- 合格したコミット: `daabdcce73662c211c026266097689fcc0027611`（1回目で合格）。closure: `.workbench/final-quality-gate/fqg-provider-billing/closure.md`。
+- レビューのレーン: 導入済みの review-run 0.1.1（anthropic/subscription、claude-opus-5-5 / medium）pass、P0/P1 0、P3×2（exit 3 の文言、config.example.toml の CODEX_API_KEY の記載）。
+- テストのレーン: `uvx pytest -q tests` exit 0（26 passed）、`ruff check src tests` exit 0。
