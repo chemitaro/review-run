@@ -17,6 +17,9 @@ ID: "field-trial-provider-model"
 ## 実装の記録
 | ステップ | コミット | 実行したコマンド | 結果 |
 |---|---|---|---|
+| 開始時の基準 | `b10815d55987e2f161524c59c9a368269951ce73` | `uvx pytest -q tests`、`ruff check src tests` | pytest 2 passed（exit 0）、ruff 既存9件（F541 ×1、E741 ×8、exit 1）。pytest の初回は既定の uv tool dir への書き込み制限で exit 2。書き込み可能な `UV_TOOL_DIR` と `UV_CACHE_DIR` を指定して再実行した。 |
+
+| S1 | この行を追加したコミット | `uvx pytest -q tests -k top_level_schema`、`uvx pytest -q tests -k 'structured_output or invalid_contract'`、`uvx pytest -q tests`、`ruff check src tests` | Red で mock の schema 拒否と構造化出力なしの誤受理を再現。Green は pytest 5 passed（exit 0）、ruff 0件（exit 0）。 |
 
 ## コードレビュー
 区切りなし。

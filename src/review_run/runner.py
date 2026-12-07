@@ -50,6 +50,25 @@ class RunConfig:
     inline_limit_bytes: int = 120_000
 
 
+@dataclass
+class InvokeResult:
+    payload: dict[str, Any] | None = None
+    session_id: str | None = None
+    usage: dict[str, Any] | None = None
+    home_dir: str | None = None
+    reason_code: str | None = None
+    cli_exit_code: int | None = None
+    detail: str = ""
+
+
+def classify_failure(text: str) -> str:
+    if is_quota_exhausted_error(text):
+        return "quota_exhausted"
+    if "json-schema" in text.lower():
+        return "schema_rejected"
+    return "cli_failed"
+
+
 def git_head(repo_root: Path) -> str:
     proc = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -59,6 +78,20 @@ def git_head(repo_root: Path) -> str:
         check=False,
     )
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def load_contract_schema(path: Path) -> dict[str, Any]:
+    try:
+        schema = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"could not read JSON schema: {path}") from exc
+    if not isinstance(schema, dict):
+        raise RuntimeError(f"schema must be a JSON object: {path}")
+    return schema
+
+
+def anthropic_schema_text(schema: dict[str, Any]) -> str:
+    return json.dumps({key: value for key, value in schema.items() if key != "$schema"})
 
 
 def next_round_output(review_dir: Path) -> tuple[int, Path]:
@@ -251,13 +284,13 @@ def _invoke_anthropic(
     prompt: str,
     schema_text: str,
     resume_session_id: str | None,
-) -> tuple[bool, dict[str, Any] | None, dict[str, Any], str]:
+) -> InvokeResult:
     env = os.environ.copy()
     home_dir: Path | None = None
     if billing_tier == "api_credit":
         key = resolve_secret_value(cfg.anthropic_key_env, cfg.env_file)
         if not key:
-            return False, None, {}, f"missing key {cfg.anthropic_key_env}"
+            return InvokeResult(reason_code="missing_api_key")
         home_dir = cfg.review_dir / ".review-home" / "anthropic"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CLAUDE_CONFIG_DIR"] = str(home_dir)
@@ -300,34 +333,24 @@ def _invoke_anthropic(
     )
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
-        return False, None, {"home_dir": str(home_dir) if home_dir else None}, combined_err.strip()
+        return InvokeResult(
+            reason_code=classify_failure(combined_err), cli_exit_code=proc.returncode, detail=combined_err,
+        )
 
     wrapper = _extract_json_object(proc.stdout)
-    if not wrapper:
-        return False, None, {}, f"claude output was not valid JSON: {proc.stdout[:300]}"
-
-    session_id = wrapper.get("session_id") or wrapper.get("sessionId") or resume_session_id
-    usage = wrapper.get("usage") or {}
-    payload: dict[str, Any] | None = None
-    if isinstance(wrapper.get("structured_output"), dict):
-        payload = wrapper["structured_output"]
-    elif isinstance(wrapper.get("result"), dict):
-        payload = wrapper["result"]
-    elif isinstance(wrapper.get("result"), str):
-        payload = _extract_json_object(wrapper["result"])
-    elif "verdict" in wrapper or "findings" in wrapper:
-        payload = wrapper
-
+    if wrapper is None:
+        return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail=proc.stdout)
+    payload = wrapper.get("structured_output")
     if not isinstance(payload, dict):
-        return False, None, {"session_id": session_id}, f"could not extract review JSON object from claude output"
+        return InvokeResult(reason_code="missing_structured_output", cli_exit_code=0, detail=proc.stdout)
 
-    meta = {
-        "session_id": session_id,
-        "model": model,
-        "usage": usage,
-        "home_dir": str(home_dir) if home_dir else None,
-    }
-    return True, payload, meta, ""
+    return InvokeResult(
+        payload=payload,
+        session_id=wrapper.get("session_id") or wrapper.get("sessionId") or resume_session_id,
+        usage=wrapper.get("usage") or {},
+        home_dir=str(home_dir) if home_dir else None,
+        cli_exit_code=0,
+    )
 
 
 def _invoke_openai(
@@ -336,13 +359,13 @@ def _invoke_openai(
     prompt: str,
     output_path: Path,
     resume_session_id: str | None,
-) -> tuple[bool, dict[str, Any] | None, dict[str, Any], str]:
+) -> InvokeResult:
     env = os.environ.copy()
     home_dir: Path | None = None
     if billing_tier == "api_credit":
         key = resolve_secret_value(cfg.openai_key_env, cfg.env_file)
         if not key:
-            return False, None, {}, f"missing key {cfg.openai_key_env}"
+            return InvokeResult(reason_code="missing_api_key")
         home_dir = cfg.review_dir / ".review-home" / "openai"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CODEX_HOME"] = str(home_dir)
@@ -398,12 +421,14 @@ def _invoke_openai(
     )
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
-        return False, None, {"home_dir": str(home_dir) if home_dir else None}, combined_err.strip()
+        return InvokeResult(
+            reason_code=classify_failure(combined_err), cli_exit_code=proc.returncode, detail=combined_err,
+        )
 
     raw_out = output_path.read_text(encoding="utf-8") if output_path.is_file() else proc.stdout
     payload = _extract_json_object(raw_out)
     if not isinstance(payload, dict):
-        return False, None, {}, f"codex output was not valid JSON: {raw_out[:300]}"
+        return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail=raw_out)
 
     # Best-effort session id extraction from stderr/stdout
     sid = resume_session_id
@@ -411,13 +436,9 @@ def _invoke_openai(
     if m:
         sid = m.group(1)
 
-    meta = {
-        "session_id": sid,
-        "model": model,
-        "usage": {},
-        "home_dir": str(home_dir) if home_dir else None,
-    }
-    return True, payload, meta, ""
+    return InvokeResult(
+        payload=payload, session_id=sid, home_dir=str(home_dir) if home_dir else None, cli_exit_code=0,
+    )
 
 
 def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[tuple[str, str]]:
@@ -453,9 +474,10 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         return 64, {"ok": False, "error": "could not determine expected_sha (pass --expected-sha or run inside Git repo)"}
 
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
-    if not schema_file.is_file():
-        return 64, {"ok": False, "error": f"schema not found: {schema_file}"}
-    schema_text = schema_file.read_text(encoding="utf-8")
+    try:
+        schema_text = anthropic_schema_text(load_contract_schema(schema_file))
+    except RuntimeError as exc:
+        return 64, {"ok": False, "error": str(exc)}
 
     prev_meta = load_latest_meta(cfg.review_dir)
     if cfg.output_path:
@@ -486,12 +508,12 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     if not candidates:
         return 3, {"ok": False, "error": "no available billing tier (API key unset or circuit open with --billing api-only)"}
 
-    last_err = ""
+    attempts: list[dict[str, Any]] = []
     chosen_provider = ""
     chosen_tier = ""
     resumed_used = False
     payload: dict[str, Any] | None = None
-    exec_meta: dict[str, Any] = {}
+    result = InvokeResult()
 
     for provider, tier in candidates:
         can_resume = False
@@ -509,32 +531,38 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             can_resume = True
             resume_sid = cfg.resume_target
 
-        include_prior = (not can_resume) and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
-
-        prompt = build_prompt(cfg, expected_sha, prev_meta, is_resuming=can_resume, include_prior_handoff=include_prior, spec_docs=spec_docs)
-        if provider == "anthropic":
-            ok, payload, exec_meta, err = _invoke_anthropic(cfg, tier, prompt, schema_text, resume_sid)
-        else:
-            ok, payload, exec_meta, err = _invoke_openai(cfg, tier, prompt, output_path, resume_sid)
-
-        # If resume itself failed for a non-quota reason, retry fresh with structured handoff on same (provider, tier)
-        if not ok and can_resume and not is_quota_exhausted_error(err):
-            prompt_fb = build_prompt(cfg, expected_sha, prev_meta, is_resuming=False, include_prior_handoff=True, spec_docs=spec_docs)
+        mode = "resume" if can_resume else "fresh"
+        while True:
+            include_prior = not can_resume and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
+            prompt = build_prompt(
+                cfg, expected_sha, prev_meta, is_resuming=can_resume,
+                include_prior_handoff=include_prior, spec_docs=spec_docs,
+            )
             if provider == "anthropic":
-                ok, payload, exec_meta, err = _invoke_anthropic(cfg, tier, prompt_fb, schema_text, None)
+                result = _invoke_anthropic(cfg, tier, prompt, schema_text, resume_sid)
             else:
-                ok, payload, exec_meta, err = _invoke_openai(cfg, tier, prompt_fb, output_path, None)
+                result = _invoke_openai(cfg, tier, prompt, output_path, resume_sid)
+            model = cfg.model or ("claude-opus-5-5" if provider == "anthropic" else "gpt-6.2-astra")
+            attempts.append({
+                "provider": provider, "billing_tier": tier, "model": model, "effort": cfg.effort,
+                "mode": mode, "outcome": "succeeded" if result.payload is not None else "failed",
+                "reason_code": result.reason_code, "cli_exit_code": result.cli_exit_code,
+            })
+            if result.payload is not None or not can_resume or result.reason_code == "quota_exhausted":
+                break
             can_resume = False
+            resume_sid = None
+            mode = "fresh"
 
-        if ok and payload is not None:
+        if result.payload is not None:
+            payload = result.payload
             chosen_provider = provider
             chosen_tier = tier
             resumed_used = can_resume
             break
 
-        last_err = err
-        if tier == "api_credit" and is_quota_exhausted_error(err):
-            trip_circuit(provider, err)
+        if tier == "api_credit" and result.reason_code == "quota_exhausted":
+            trip_circuit(provider, result.reason_code)
             continue
         # If API credit failed due to missing binary or auth error, still allow next candidate in auto mode
         if cfg.billing == "auto":
@@ -542,7 +570,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         break
 
     if payload is None:
-        return 20, {"ok": False, "error": f"review execution failed: {last_err[:500]}"}
+        return 20, {"ok": False, "error": "review execution failed: all candidates failed", "attempts": attempts}
 
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -556,17 +584,17 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "kind": cfg.kind,
         "provider": chosen_provider,
         "billing_tier": chosen_tier,
-        "model": exec_meta.get("model"),
+        "model": attempts[-1]["model"],
         "effort": cfg.effort,
-        "session_id": exec_meta.get("session_id"),
+        "session_id": result.session_id,
         "resumed": resumed_used,
         "resume_requested": cfg.resume_target,
-        "home_dir": exec_meta.get("home_dir"),
+        "home_dir": result.home_dir,
         "reviewed_sha": expected_sha,
         "spec_scope": resolved_scope_id,
         "spec_bindings": [d.to_binding() for d in spec_docs],
         "output_path": str(output_path),
-        "usage": exec_meta.get("usage") or {},
+        "usage": result.usage or {},
         "duration_sec": duration_sec,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -593,6 +621,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
 
     summary = {
         "ok": exit_code == 0,
+        "attempts": attempts,
         "exit_code": exit_code,
         "round": round_num,
         "kind": cfg.kind,

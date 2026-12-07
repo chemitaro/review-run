@@ -38,6 +38,10 @@ rec = {{
 with open({str(log_file)!r}, "a", encoding="utf-8") as f:
     f.write(json.dumps(rec) + "\\n")
 
+if "$schema" in json.loads(args[args.index("--json-schema") + 1]):
+    sys.stderr.write("Error: json-schema contains $schema\\n")
+    sys.exit(1)
+
 if mode == "quota_fail_api" and rec["has_api_key"]:
     sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
     sys.exit(1)
@@ -51,6 +55,8 @@ out = {{
         "findings": [],
     }},
 }}
+if mode == "unstructured":
+    out["result"] = json.dumps(out.pop("structured_output"))
 print(json.dumps(out))
 """,
         encoding="utf-8",
@@ -81,6 +87,65 @@ print("digest-clean-123")
         encoding="utf-8",
     )
     return cdir
+
+
+def run_mock_review(tmp, *args):
+    mode = tmp / "mode.txt"
+    if not mode.exists():
+        mode.write_text("ok", encoding="utf-8")
+    claude = make_mock_claude(tmp, mode, tmp / "calls.jsonl")
+    return main([
+        "run", "--kind", "spec", "--repo", str(tmp), "--review-dir", str(tmp.parent / (tmp.name + "-review")),
+        "--expected-sha", "current-sha", "--no-auto-spec",
+        "--contract-dir", str(tmp / "contracts"),
+        "--config", str(tmp / "config.toml"), "--env-file", str(tmp / ".env"),
+        "--claude-cmd", str(claude), "--codex-cmd", str(tmp / "mock-codex"),
+        *args,
+    ])
+
+
+def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, capsys):
+    schema = make_fake_contracts(tmp_path) / "schemas" / "spec-review.schema.json"
+    contract = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:test:review",
+        "$defs": {"value": {"type": "object", "$schema": "nested"}},
+        "$ref": "#/$defs/value",
+    }
+    original = json.dumps(contract)
+    schema.write_text(original, encoding="utf-8")
+
+    code = run_mock_review(tmp_path, "--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    assert code == 0, capsys.readouterr()
+    call = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))
+    args = call["args"]
+    del contract["$schema"]
+    assert json.loads(args[args.index("--json-schema") + 1]) == contract
+    assert schema.read_text(encoding="utf-8") == original
+
+
+def test_invalid_contract_schemas_never_launch_reviewer(tmp_path, capsys):
+    schema = make_fake_contracts(tmp_path) / "schemas" / "spec-review.schema.json"
+    for invalid in (b"{", b"[]", b"\xff", None):
+        if invalid is None:
+            schema.unlink()
+        else:
+            schema.write_bytes(invalid)
+        assert run_mock_review(tmp_path, "--provider", "anthropic", "--model", "test") == 64
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+def test_anthropic_requires_structured_output(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    (tmp_path / "mode.txt").write_text("unstructured", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--provider", "anthropic", "--billing", "sub-only", "--model", "test") == 20
+    attempts = json.loads(capsys.readouterr().out)["attempts"]
+    assert attempts == [{
+        "provider": "anthropic", "billing_tier": "subscription", "model": "test",
+        "effort": "medium", "mode": "fresh", "outcome": "failed",
+        "reason_code": "missing_structured_output", "cli_exit_code": 0,
+    }]
 
 
 def test_end_to_end_flows() -> None:
@@ -126,7 +191,7 @@ def test_end_to_end_flows() -> None:
             st = subprocess.run(["git", "status", "--short"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
             assert st == "", f"git status must stay clean, got: {st}"
 
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 1
             assert calls[0]["has_api_key"] is True and calls[0]["bare"] is True
             assert "共通レビュー規約" in calls[0]["prompt_head"], calls[0]["prompt_head"]
@@ -141,7 +206,7 @@ def test_end_to_end_flows() -> None:
             ])
             assert rc == 0, rc
             assert (wb_dir / "round-2.json").is_file()
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 2
             assert calls[1]["resume"] == "sess-anthropic-001", calls[1]
             assert "再レビュー指示" in calls[1]["prompt_head"], calls[1]["prompt_head"]
@@ -155,7 +220,7 @@ def test_end_to_end_flows() -> None:
                 "--claude-cmd", str(mock_claude), "--with-prior",
             ])
             assert rc == 0, rc
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 3
             assert calls[2]["resume"] is None
 
@@ -166,7 +231,7 @@ def test_end_to_end_flows() -> None:
                 "--claude-cmd", str(mock_claude), "--resume", "sess-explicit-999",
             ])
             assert rc == 0, rc
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert calls[-1]["resume"] == "sess-explicit-999", calls[-1]
 
             # 4. Round 5: API quota exhausted -> trips circuit breaker + auto-falls back to subscription!
@@ -179,7 +244,7 @@ def test_end_to_end_flows() -> None:
             assert rc == 0, rc
             meta5 = json.loads((wb_dir / "round-5.meta.json").read_text(encoding="utf-8"))
             assert meta5["billing_tier"] == "subscription", meta5
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert calls[-1]["has_api_key"] is False and calls[-1]["bare"] is False
 
             # 5. Round 6 with --resume: Circuit breaker is OPEN -> skips API immediately (1 call only, straight to subscription + resumes!)
@@ -190,7 +255,7 @@ def test_end_to_end_flows() -> None:
                 "--claude-cmd", str(mock_claude), "--resume",
             ])
             assert rc == 0, rc
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == prev_call_count + 1, "circuit breaker should skip API call"
             assert calls[-1]["has_api_key"] is False and calls[-1]["resume"] == "sess-anthropic-001"
 
@@ -268,7 +333,7 @@ elif args[:2] == ["scope", "show"]:
             assert meta1["spec_scope"] == "iss-00123", meta1
             assert len(meta1["spec_bindings"]) == 3
             assert all(b["delivery"] == "inline" and len(b["sha256"]) == 64 for b in meta1["spec_bindings"])
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert 'R1: "要件1"' in calls[0]["prompt_full"]
             assert 'S1: "手順1"' in calls[0]["prompt_full"]
 
@@ -280,7 +345,7 @@ elif args[:2] == ["scope", "show"]:
                 "--claude-cmd", str(mock_claude), "--spec-dock-cmd", str(mock_sd), "--resume",
             ])
             assert rc == 0, rc
-            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert "前回から変更なし" in calls[1]["prompt_full"]
             assert 'R1: "要件1"' not in calls[1]["prompt_full"]
             assert 'S1: "手順1-更新"' in calls[1]["prompt_full"]
