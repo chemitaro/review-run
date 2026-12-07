@@ -1,0 +1,192 @@
+"""Unit tests for review-run (isolation, fallback, circuit breaker, auto-resume, --fresh, workbench)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC_DIR))
+
+from review_run.cli import main  # noqa: E402
+
+
+def make_mock_claude(tmp: Path, mode_file: Path, log_file: Path) -> Path:
+    script = tmp / "mock-claude"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+rec = {{
+    "args": args,
+    "has_api_key": bool(os.environ.get("ANTHROPIC_API_KEY")),
+    "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+    "bare": "--bare" in args,
+    "resume": args[args.index("--resume") + 1] if "--resume" in args else None,
+}}
+with open({str(log_file)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\\n")
+
+if mode == "quota_fail_api" and rec["has_api_key"]:
+    sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
+    sys.exit(1)
+
+out = {{
+    "session_id": rec["resume"] or "sess-anthropic-001",
+    "usage": {{"input_tokens": 100, "output_tokens": 50}},
+    "structured_output": {{
+        "verdict": "pass",
+        "reviewed_sha": "deadbeef",
+        "findings": [],
+    }},
+}}
+print(json.dumps(out))
+""",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+def make_fake_contracts(tmp: Path) -> Path:
+    cdir = tmp / "contracts"
+    (cdir / "schemas").mkdir(parents=True)
+    for name in ("spec-review.schema.json", "code-review.schema.json", "quality-gate.schema.json"):
+        (cdir / "schemas" / name).write_text('{"type": "object"}\n', encoding="utf-8")
+    for name in ("spec-review-method.md", "code-review-method.md", "quality-gate-method.md"):
+        (cdir / name).write_text("# method\n", encoding="utf-8")
+    (cdir / "validate-review.py").write_text(
+        """#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"ok": True, "exit_code": 0}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    (cdir / "worktree-digest.py").write_text(
+        """#!/usr/bin/env python3
+print("digest-clean-123")
+""",
+        encoding="utf-8",
+    )
+    return cdir
+
+
+def test_end_to_end_flows() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+        (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+        cdir = make_fake_contracts(tmp)
+        mode_file = tmp / "mode.txt"
+        log_file = tmp / "calls.jsonl"
+        mock_claude = make_mock_claude(tmp, mode_file, log_file)
+        state_dir = tmp / "state"
+
+        old_env = os.environ.copy()
+        try:
+            os.environ["REVIEW_RUN_STATE_DIR"] = str(state_dir)
+            os.environ["ANTHROPIC_SUB_CREDIT_API_KEY"] = "sk-ant-test-dummy"
+            os.environ.pop("OPENAI_SUB_CREDIT_API_KEY", None)
+
+            # 1. Round 1: API credit isolated mode + safe .workbench creation
+            mode_file.write_text("ok", encoding="utf-8")
+            rc = main([
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude),
+            ])
+            assert rc == 0, rc
+            wb_dir = repo / ".workbench" / "spec-review" / "demo"
+            assert (wb_dir / "round-1.json").is_file()
+            assert (wb_dir / "round-1.meta.json").is_file()
+            assert (wb_dir / "round-1.check.json").is_file()
+            assert (wb_dir / "latest.meta.json").is_file()
+            # Ensure git status stayed clean!
+            st = subprocess.run(["git", "status", "--short"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            assert st == "", f"git status must stay clean, got: {st}"
+
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            assert len(calls) == 1
+            assert calls[0]["has_api_key"] is True and calls[0]["bare"] is True
+            assert ".review-home/anthropic" in (calls[0]["config_dir"] or "")
+            assert calls[0]["resume"] is None
+
+            # 2. Round 2 (same command) -> AUTOMATIC RESUME!
+            rc = main([
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude),
+            ])
+            assert rc == 0, rc
+            assert (wb_dir / "round-2.json").is_file()
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            assert len(calls) == 2
+            assert calls[1]["resume"] == "sess-anthropic-001", calls[1]
+            meta2 = json.loads((wb_dir / "round-2.meta.json").read_text(encoding="utf-8"))
+            assert meta2["resumed"] is True and meta2["billing_tier"] == "api_credit"
+
+            # 3. Round 3 with --fresh -> NO resume!
+            rc = main([
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude), "--fresh", "--with-prior",
+            ])
+            assert rc == 0, rc
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            assert len(calls) == 3
+            assert calls[2]["resume"] is None
+
+            # 4. Round 4: API quota exhausted -> trips circuit breaker + auto-falls back to subscription!
+            mode_file.write_text("quota_fail_api", encoding="utf-8")
+            rc = main([
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude),
+            ])
+            assert rc == 0, rc
+            meta4 = json.loads((wb_dir / "round-4.meta.json").read_text(encoding="utf-8"))
+            assert meta4["billing_tier"] == "subscription", meta4
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            # Call 4 failed on API, Call 5 succeeded on subscription (no API key, no --bare)
+            assert calls[-1]["has_api_key"] is False and calls[-1]["bare"] is False
+
+            # 5. Round 5: Circuit breaker is OPEN -> skips API immediately (1 call only, straight to subscription + resumes!)
+            prev_call_count = len(calls)
+            rc = main([
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude),
+            ])
+            assert rc == 0, rc
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            assert len(calls) == prev_call_count + 1, "circuit breaker should skip API call"
+            assert calls[-1]["has_api_key"] is False
+
+            # 6. reset-circuit clears circuit breaker
+            rc = main(["reset-circuit", "--provider", "anthropic"])
+            assert rc == 0
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    print("PASS: review-run unit tests")
+
+
+if __name__ == "__main__":
+    test_end_to_end_flows()
