@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from uuid import uuid4
 
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
@@ -136,9 +136,13 @@ def git_head(repo_root: Path) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _reject_json_constant(constant: str) -> NoReturn:
+    raise ValueError(f"invalid JSON constant: {constant}")
+
+
 def load_contract_schema(path: Path) -> dict[str, Any]:
     try:
-        schema = json.loads(path.read_text(encoding="utf-8"))
+        schema = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"could not read JSON schema: {path}") from exc
     if not isinstance(schema, dict):
@@ -563,12 +567,17 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         output_path = cfg.output_path
         if os.path.lexists(output_path):
             return 64, {"ok": False, "error": f"output path already exists: {output_path}"}
-        if output_path.stem == "latest" or output_path.resolve() == latest_path:
-            return 64, {"ok": False, "error": f"reserved output path: {output_path}"}
-        for existing in (output_path.with_suffix(".meta.json"), output_path.with_suffix(".check.json")):
+        companions = (output_path.with_suffix(".meta.json"), output_path.with_suffix(".check.json"))
+        output_dir = output_path.parent.resolve()
+        for artifact in (output_path, *companions):
+            if artifact.name.casefold() == latest_path.name:
+                review_dir = latest_path.parent.resolve()
+                if output_dir == review_dir or (output_dir.exists() and output_dir.samefile(review_dir)):
+                    return 64, {"ok": False, "error": f"reserved output path: {artifact}"}
+        for existing in companions:
             if os.path.lexists(existing):
                 return 64, {"ok": False, "error": f"output companion path already exists: {existing}"}
-        output_path = output_path.resolve()
+        output_path = output_dir / output_path.name
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:

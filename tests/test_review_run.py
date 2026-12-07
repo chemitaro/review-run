@@ -449,24 +449,42 @@ def test_explicit_output_collision_never_launches_reviewer(tmp_path, capsys):
         ("existing.json", "existing.json"),
         ("with-meta.json", "with-meta.meta.json"),
         ("with-check.json", "with-check.check.json"),
-        ("latest.json", None),
     ]
     for output_name, existing_name in outputs:
-        if existing_name:
-            existing = tmp_path / existing_name
-            existing.write_text("keep this", encoding="utf-8")
+        existing = tmp_path / existing_name
+        existing.write_text("keep this", encoding="utf-8")
         assert run_mock_review(tmp_path, *args, "--output", str(tmp_path / output_name)) == 64
         assert "output" in json.loads(capsys.readouterr().out)["error"]
-        if existing_name:
-            assert existing.read_text(encoding="utf-8") == "keep this"
-    review_dir = tmp_path.parent / (tmp_path.name + "-review")
-    assert run_mock_review(tmp_path, *args, "--output", str(review_dir / "latest.meta.json")) == 64
-    assert "reserved output" in json.loads(capsys.readouterr().out)["error"]
+        assert existing.read_text(encoding="utf-8") == "keep this"
     dangling = tmp_path / "dangling.json"
     dangling.symlink_to(tmp_path / "missing.json")
     assert run_mock_review(tmp_path, *args, "--output", str(dangling)) == 64
     assert dangling.is_symlink()
     assert not (tmp_path / "calls.jsonl").exists()
+
+
+def test_latest_meta_output_collision_is_case_insensitive(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    review_dir = tmp_path.parent / (tmp_path.name + "-review")
+    for name in ("latest.meta.json", "LATEST.json", "LATEST.meta.json"):
+        assert run_mock_review(tmp_path, *args, "--output", str(review_dir / name)) == 64
+        assert "reserved output" in json.loads(capsys.readouterr().out)["error"]
+    assert not (review_dir / "latest.meta.json").exists()
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+def test_latest_named_output_outside_review_dir_is_allowed(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    output = tmp_path / "other-dir" / "latest.json"
+    assert run_mock_review(
+        tmp_path, "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+        "--output", str(output),
+    ) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert Path(summary["output_path"]) == output
+    assert json.loads(output.read_text(encoding="utf-8"))["verdict"] == "pass"
+    assert (tmp_path / "calls.jsonl").is_file()
 
 
 def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
@@ -550,7 +568,8 @@ def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, caps
 
 def test_invalid_contract_schemas_never_launch_reviewer(tmp_path, capsys):
     schema = make_fake_contracts(tmp_path) / "schemas" / "spec-review.schema.json"
-    for invalid in (b"{", b"[]", b"\xff", None):
+    for invalid in (b"{", b"[]", b"\xff", b'{"minimum": NaN}', b'{"maximum": Infinity}',
+                    b'{"minimum": -Infinity}', None):
         if invalid is None:
             schema.unlink()
         else:

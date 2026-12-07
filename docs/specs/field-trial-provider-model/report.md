@@ -25,9 +25,9 @@ ID: "field-trial-provider-model"
 | S5 | `a29de460b0f5cfe4ba8803b81abbbf1101932438` | `uvx pytest -q tests -k fresh_handoff`、`uvx pytest -q tests`、`uvx --python /opt/homebrew/bin/python3.11 pytest -q tests`、`ruff check src tests` | Red で整数の priority が欠落することを確認。Green は通常実行・Python 3.11 とも pytest 18 passed（各 exit 0）、ruff 0件（exit 0）。 |
 | S6 | `9487281` | `uvx pytest -q tests`、`ruff check src tests`、`uv run --project . review-run --version` | pytest 18 passed（exit 0）、ruff 0件（exit 0）、`review-run 0.1.1`。README・config.example.toml・version を更新（same-session、Opus 5.5）。`uv run` が作った `uv.lock` は範囲外のため削除。 |
 | AC18（実 CLI） | `9487281` | 使い捨てのリポジトリで `uv run --project <repo> review-run run --kind quality-gate --provider anthropic --billing sub-only --model haiku --effort low --no-validate --no-auto-spec`（契約の実物の `~/.agents/libexec/review-contracts`、API キーの環境変数は未設定） | exit 0。attempts は anthropic/subscription/haiku/low の fresh・succeeded の1件、`fallback: false`、round-1.json と meta ができた（`structured_output` を取得）。 |
+| 最終品質ゲート第1回の指摘修正 | この行を追加したコミット | `uvx pytest -q tests -k 'latest_meta_output_collision or latest_named_output or invalid_contract_schemas'`、`uvx pytest -q tests`、`ruff check src tests` | 回帰テスト3件で修正前の失敗を確認（exit 1）。修正後は対象3件と全20件が成功（各 exit 0）、ruff 0件（exit 0）。 |
 
 ## コードレビュー
-区切りなし。
 区切りなし。
 
 ## 最終品質ゲート
@@ -38,5 +38,6 @@ ID: "field-trial-provider-model"
 - S3 の明示 ID は R10 に従い `round-*.meta.json` と `latest.meta.json` を検索する。所属が provider または billing の指定で許可されない場合は exit 64 とした。
 - S3 の AC20 は `unittest.mock` で resume の呼び出しだけに `OSError` を起こし、白紙の試行が成功する場合を確認した。
 - S4 の meta は R16 に従い `validation_exit_code` を使用する。検証なしでは `null` とする。
-- S4 の `--output` は、出力本体か同名の `.meta.json`・`.check.json` が既に存在する場合、または stem が `latest` の場合に exit 64 とする。review-dir の `latest.meta.json` 自体も専用の出力先として予約する。
-- AC18 の実 CLI 試験と AC19 の文書・version は後続担当へ引き継ぐ。
+- S4 では、既存の出力本体と同名の `.meta.json`・`.check.json` の上書きを拒否し、stem が `latest` のパスも一律に拒否していた。
+- 最終品質ゲート第1回の指摘を受け、stem による一律拒否を、出力本体・meta・check のいずれかが review-dir と同じディレクトリにあり、ファイル名が大文字小文字を無視して `latest.meta.json` に一致するときに exit 64 とする規則に変更した。review-dir の外の `latest.json` は出力先として使える。
+- S6 の文書・version 更新と AC18 の実 CLI 試験はタスクオーナーが完了した。結果は「実装の記録」に記載した。
