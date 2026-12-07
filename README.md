@@ -15,6 +15,19 @@
 4. **JSON 正本出力 ＋ `validate-review.py` 自動検証**
    - `round-<n>.json`・`round-<n>.meta.json`・`round-<n>.check.json` を自動生成し、終了コード（`0` 合格 / `10` 指摘あり / `20` 機械失敗 / `64` 入力不備）を返します。
 
+## 組み込みプロンプト（Markdown で直接メンテナンス可能）
+
+プロンプト本文は Python コードへハードコードせず、`src/review_run/prompts/` に Markdown として同梱しています。
+
+- `src/review_run/prompts/common-role.md`: 全レビュー種別共通の規約（独立性・読み取り専用・証拠境界・P0〜P3基準・JSON出力）
+- `src/review_run/prompts/spec-review.md`: 仕様レビュー固有の観点
+- `src/review_run/prompts/code-review.md`: コードレビュー固有の観点（`axis: both`）
+- `src/review_run/prompts/quality-gate.md`: 最終品質ゲート固有の観点
+- `src/review_run/prompts/re-review-resume.md`: 2回目自動レジュメ時のフォーカス指示
+- `src/review_run/prompts/re-review-handoff.md`: 枠切替等で白紙フォールバックした際の構造化引き継ぎ指示
+
+実行時には上記 Markdown に加え、`--contract-dir`（既定 `~/.agents/libexec/review-contracts/`）にある詳細メソッド・JSON Schema・`quality-gate` の `active_perspectives` 観点本文を自動で合成します。プロンプトを修正した場合は Markdown を編集して `uv tool install --force` で再導入するだけで反映されます。
+
 ## 導入
 
 ```sh

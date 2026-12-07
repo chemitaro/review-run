@@ -24,9 +24,11 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+prompt_in = sys.stdin.read()
 mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
 rec = {{
     "args": args,
+    "prompt_head": prompt_in[:120],
     "has_api_key": bool(os.environ.get("ANTHROPIC_API_KEY")),
     "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
     "bare": "--bare" in args,
@@ -124,6 +126,7 @@ def test_end_to_end_flows() -> None:
             calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 1
             assert calls[0]["has_api_key"] is True and calls[0]["bare"] is True
+            assert "共通レビュー規約" in calls[0]["prompt_head"], calls[0]["prompt_head"]
             assert ".review-home/anthropic" in (calls[0]["config_dir"] or "")
             assert calls[0]["resume"] is None
 
@@ -138,6 +141,7 @@ def test_end_to_end_flows() -> None:
             calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 2
             assert calls[1]["resume"] == "sess-anthropic-001", calls[1]
+            assert "再レビュー指示" in calls[1]["prompt_head"], calls[1]["prompt_head"]
             meta2 = json.loads((wb_dir / "round-2.meta.json").read_text(encoding="utf-8"))
             assert meta2["resumed"] is True and meta2["billing_tier"] == "api_credit"
 
