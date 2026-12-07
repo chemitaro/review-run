@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
+from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import SpecDoc, render_spec_section, resolve_spec_documents
 
@@ -40,6 +41,7 @@ class RunConfig:
     codex_cmd: str
     anthropic_key_env: str
     openai_key_env: str
+    env_file: Path | None = None
     spec_scope: str | None = None
     spec_dir: Path | None = None
     authority_paths: list[Path] | None = None
@@ -253,9 +255,9 @@ def _invoke_anthropic(
     env = os.environ.copy()
     home_dir: Path | None = None
     if billing_tier == "api_credit":
-        key = env.get(cfg.anthropic_key_env, "").strip()
+        key = resolve_secret_value(cfg.anthropic_key_env, cfg.env_file)
         if not key:
-            return False, None, {}, f"missing env {cfg.anthropic_key_env}"
+            return False, None, {}, f"missing key {cfg.anthropic_key_env}"
         home_dir = cfg.review_dir / ".review-home" / "anthropic"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CLAUDE_CONFIG_DIR"] = str(home_dir)
@@ -338,9 +340,9 @@ def _invoke_openai(
     env = os.environ.copy()
     home_dir: Path | None = None
     if billing_tier == "api_credit":
-        key = env.get(cfg.openai_key_env, "").strip()
+        key = resolve_secret_value(cfg.openai_key_env, cfg.env_file)
         if not key:
-            return False, None, {}, f"missing env {cfg.openai_key_env}"
+            return False, None, {}, f"missing key {cfg.openai_key_env}"
         home_dir = cfg.review_dir / ".review-home" / "openai"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CODEX_HOME"] = str(home_dir)
@@ -436,7 +438,7 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[tuple[str, 
         for p in providers:
             key_env = cfg.anthropic_key_env if p == "anthropic" else cfg.openai_key_env
             open_flag, _ = is_circuit_open(p)
-            if os.environ.get(key_env, "").strip() and not open_flag:
+            if resolve_secret_value(key_env, cfg.env_file) and not open_flag:
                 candidates.append((p, "api_credit"))
     if cfg.billing in ("auto", "sub-only"):
         for p in providers:

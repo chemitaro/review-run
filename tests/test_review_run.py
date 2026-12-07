@@ -104,8 +104,10 @@ def test_end_to_end_flows() -> None:
         old_env = os.environ.copy()
         try:
             os.environ["REVIEW_RUN_STATE_DIR"] = str(state_dir)
-            os.environ["ANTHROPIC_SUB_CREDIT_API_KEY"] = "sk-ant-test-dummy"
-            os.environ.pop("OPENAI_SUB_CREDIT_API_KEY", None)
+            os.environ["REVIEW_RUN_CONFIG"] = str(tmp / "nonexistent-config.toml")
+            os.environ["REVIEW_RUN_ENV_FILE"] = str(tmp / "nonexistent.env")
+            os.environ["REVIEW_RUN_ANTHROPIC_API_KEY"] = "sk-ant-test-dummy"
+            os.environ.pop("REVIEW_RUN_OPENAI_API_KEY", None)
 
             # 1. Round 1: API credit isolated mode + safe .workbench creation
             mode_file.write_text("ok", encoding="utf-8")
@@ -246,7 +248,13 @@ elif args[:2] == ["scope", "show"]:
         old_env = os.environ.copy()
         try:
             os.environ["REVIEW_RUN_STATE_DIR"] = str(state_dir)
-            os.environ["ANTHROPIC_SUB_CREDIT_API_KEY"] = "sk-ant-test-dummy"
+            cfg_file = tmp / "config.toml"
+            env_file = tmp / ".env"
+            cfg_file.write_text('[auth]\nanthropic_key_env = "CUSTOM_TEST_ANTHROPIC_KEY"\n', encoding="utf-8")
+            env_file.write_text('CUSTOM_TEST_ANTHROPIC_KEY="sk-ant-from-dotenv"\n', encoding="utf-8")
+            os.environ["REVIEW_RUN_CONFIG"] = str(cfg_file)
+            os.environ["REVIEW_RUN_ENV_FILE"] = str(env_file)
+            os.environ.pop("CUSTOM_TEST_ANTHROPIC_KEY", None)
 
             # 1. Omit --spec-scope & --spec-dir -> auto-resolves via `spec-dock active show --json` & inlines!
             rc = main([

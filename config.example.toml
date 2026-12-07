@@ -1,0 +1,16 @@
+# Copy to ~/.config/review-run/config.toml (chmod 600)
+# Never commit real API keys to Git.
+
+[auth]
+# Environment variable names (or keys inside env_file) holding your API-credit keys.
+anthropic_key_env = "REVIEW_RUN_ANTHROPIC_API_KEY"
+openai_key_env = "REVIEW_RUN_OPENAI_API_KEY"
+
+# Optional: path to a chmod 600 .env file (default: ~/.config/review-run/.env if it exists).
+# env_file = "~/.config/review-run/.env"
+
+[defaults]
+provider = "auto"       # auto | anthropic | openai
+billing = "auto"        # auto | api-only | sub-only
+effort = "medium"       # low | medium | high | xhigh
+inline_limit_kb = 120

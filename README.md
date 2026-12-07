@@ -5,7 +5,7 @@
 ## 特徴
 
 1. **APIクレジット優先 → 枯渇時はサブスクリプション枠へ自動フォールバック**
-   - `ANTHROPIC_SUB_CREDIT_API_KEY` / `OPENAI_SUB_CREDIT_API_KEY` を隔離設定ディレクトリ（`.workbench/.../.review-home/`）で実行し、サブスクOAuth枠との混線を物理的に防ぎます。
+   - 設定ファイル（`~/.config/review-run/config.toml`）および `.env`（`~/.config/review-run/.env`）でAPIキーの環境変数名・値を管理し、隔離設定ディレクトリ（`.workbench/.../.review-home/`）で実行することでサブスクOAuth枠との混線を物理的に防ぎます。
    - 残高切れ・クォータ超過を検知すると月次サーキットブレーカーを開き、自動的に通常サブスク枠へ切り替えて続行します。
 2. **既定は常にフレッシュ起動、`--resume [SESSION_ID]` で明示的に継続**
    - 引数なしで実行すると常に新しい白紙レビュアーで起動します（別のレビューへ誤って前回セッションを引き継ぐ事故を防止）。
@@ -34,9 +34,22 @@
 
 実行時には上記 Markdown に加え、`--contract-dir`（既定 `~/.agents/libexec/review-contracts/`）にある詳細メソッド・JSON Schema・`quality-gate` の `active_perspectives` 観点本文を自動で合成します。プロンプトを修正した場合は Markdown を編集して `uv tool install --force` で再導入するだけで反映されます。
 
+## 設定ファイル（`~/.config/review-run/config.toml` / `.env`）
+
+`config.example.toml` を `~/.config/review-run/config.toml` へコピーして利用します。
+
+```toml
+[auth]
+anthropic_key_env = "REVIEW_RUN_ANTHROPIC_API_KEY"
+openai_key_env = "REVIEW_RUN_OPENAI_API_KEY"
+# 必要に応じて .env ファイルを指定（既定: ~/.config/review-run/.env が存在すれば自動読込）
+# env_file = "~/.config/review-run/.env"
+```
+
 ## 導入
 
 ```sh
-uv tool install --force /Volumes/990p2t/workspace/tools/review-run
+uv tool install --force .
 review-run --help
+review-run status
 ```

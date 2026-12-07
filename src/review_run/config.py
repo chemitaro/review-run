@@ -1,0 +1,115 @@
+"""User configuration (`~/.config/review-run/config.toml`) and `.env` loader."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_ANTHROPIC_KEY_ENV = "REVIEW_RUN_ANTHROPIC_API_KEY"
+DEFAULT_OPENAI_KEY_ENV = "REVIEW_RUN_OPENAI_API_KEY"
+
+
+@dataclass
+class UserConfig:
+    anthropic_key_env: str = DEFAULT_ANTHROPIC_KEY_ENV
+    openai_key_env: str = DEFAULT_OPENAI_KEY_ENV
+    env_file: Path | None = None
+    provider: str = "auto"
+    billing: str = "auto"
+    effort: str = "medium"
+    inline_limit_kb: int = 120
+    config_path: Path | None = None
+
+
+def default_config_path() -> Path:
+    env = os.environ.get("REVIEW_RUN_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "review-run" / "config.toml"
+
+
+def default_env_file_path() -> Path:
+    env = os.environ.get("REVIEW_RUN_ENV_FILE")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "review-run" / ".env"
+
+
+def parse_dotenv(path: Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines from a .env file without mutating os.environ."""
+    result: dict[str, str] = {}
+    if not path.is_file():
+        return result
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        if k:
+            result[k] = v
+    return result
+
+
+def load_user_config(explicit_config: Path | None = None, explicit_env_file: Path | None = None) -> UserConfig:
+    cfg = UserConfig()
+    cpath = explicit_config.expanduser() if explicit_config else default_config_path()
+    data: dict[str, Any] = {}
+    if cpath.is_file():
+        try:
+            data = tomllib.loads(cpath.read_text(encoding="utf-8"))
+            cfg.config_path = cpath
+        except Exception as exc:
+            raise RuntimeError(f"Failed to parse config file {cpath}: {exc}") from exc
+
+    auth = data.get("auth") if isinstance(data.get("auth"), dict) else {}
+    defaults = data.get("defaults") if isinstance(data.get("defaults"), dict) else {}
+
+    if isinstance(auth.get("anthropic_key_env"), str) and auth["anthropic_key_env"].strip():
+        cfg.anthropic_key_env = auth["anthropic_key_env"].strip()
+    if isinstance(auth.get("openai_key_env"), str) and auth["openai_key_env"].strip():
+        cfg.openai_key_env = auth["openai_key_env"].strip()
+
+    if explicit_env_file:
+        cfg.env_file = explicit_env_file.expanduser()
+    elif isinstance(auth.get("env_file"), str) and auth["env_file"].strip():
+        cfg.env_file = Path(auth["env_file"].strip()).expanduser()
+    else:
+        cand = default_env_file_path()
+        if cand.is_file():
+            cfg.env_file = cand
+
+    if isinstance(defaults.get("provider"), str) and defaults["provider"] in ("auto", "anthropic", "openai"):
+        cfg.provider = defaults["provider"]
+    if isinstance(defaults.get("billing"), str) and defaults["billing"] in ("auto", "api-only", "sub-only"):
+        cfg.billing = defaults["billing"]
+    if isinstance(defaults.get("effort"), str) and defaults["effort"].strip():
+        cfg.effort = defaults["effort"].strip()
+    if isinstance(defaults.get("inline_limit_kb"), int) and defaults["inline_limit_kb"] > 0:
+        cfg.inline_limit_kb = defaults["inline_limit_kb"]
+
+    return cfg
+
+
+def resolve_secret_value(var_name: str, env_file: Path | None = None) -> str:
+    """Resolve an API key from process env first, then optional .env file. Never logged."""
+    val = os.environ.get(var_name, "").strip()
+    if val:
+        return val
+    if env_file and env_file.is_file():
+        return parse_dotenv(env_file).get(var_name, "").strip()
+    return ""
