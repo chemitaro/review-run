@@ -204,6 +204,84 @@ def test_codex_api_credit_receives_codex_api_key_and_subscription_strips_it(tmp_
     assert (sub_call["codex_api_key"], sub_call["openai_api_key"]) == (None, None)
 
 
+def test_invalid_provider_billing_is_input_error(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    for value in ('"monthly"', "1"):
+        write_models(tmp_path, f"billing = {value}\n")
+        assert run_mock_review(tmp_path) == 64
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+        assert main(["status", "--config", str(tmp_path / "config.toml"),
+                     "--env-file", str(tmp_path / ".env")]) == 64
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert not (tmp_path / "calls.jsonl").exists()
+    assert codex_calls(tmp_path) == []
+
+
+def test_provider_billing_limits_tiers_per_provider(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    write_models(tmp_path, 'billing = "sub-only"\n')
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("REVIEW_RUN_ANTHROPIC_API_KEY", "sample-claude-key")
+    monkeypatch.setenv("REVIEW_RUN_OPENAI_API_KEY", "sample-codex-key")
+    (tmp_path / "mode.txt").write_text("secret-failure", encoding="utf-8")
+    assert run_mock_review(tmp_path) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert [(row["provider"], row["billing_tier"]) for row in summary["attempts"]] == [
+        ("anthropic", "api_credit"), ("anthropic", "subscription"), ("openai", "subscription"),
+    ]
+    assert [call["codex_api_key"] for call in codex_calls(tmp_path)] == [None]
+    assert [call["openai_api_key"] for call in codex_calls(tmp_path)] == [None]
+
+    assert run_mock_review(tmp_path, "--provider", "openai", "--billing", "api-only") == 3
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert len(codex_calls(tmp_path)) == 1
+
+
+def test_provider_without_api_tier_does_not_read_env_file(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    write_models(tmp_path, 'billing = "sub-only"\n')
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("REVIEW_RUN_OPENAI_API_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("REVIEW_RUN_OPENAI_API_KEY=sample-codex-key\n", encoding="utf-8")
+    env_file.chmod(0)
+    try:
+        assert run_mock_review(tmp_path, "--provider", "openai") == 0
+    finally:
+        env_file.chmod(0o600)
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["provider"], summary["billing_tier"]) == ("openai", "subscription")
+
+
+def test_resume_owner_tier_disallowed_by_provider_billing(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    write_models(tmp_path, 'billing = "sub-only"\n')
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    review_dir = tmp_path.parent / (tmp_path.name + "-review")
+    review_dir.mkdir()
+    (review_dir / "round-1.meta.json").write_text(
+        json.dumps({"round": 1, "session_id": "sess-openai-api", "provider": "openai",
+                    "billing_tier": "api_credit"}),
+        encoding="utf-8",
+    )
+    assert run_mock_review(tmp_path, "--provider", "openai", "--resume", "sess-openai-api") == 64
+    assert "incompatible" in json.loads(capsys.readouterr().out)["error"]
+    assert codex_calls(tmp_path) == []
+
+
+def test_status_shows_provider_billing(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path))
+    write_models(tmp_path, 'billing = "sub-only"\n')
+    assert main(["status", "--config", str(tmp_path / "config.toml"), "--env-file", str(tmp_path / ".env")]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert (status["anthropic"]["billing"], status["openai"]["billing"]) == ("auto", "sub-only")
+
+
 def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys, monkeypatch):
     make_fake_contracts(tmp_path)
     make_mock_codex(tmp_path)

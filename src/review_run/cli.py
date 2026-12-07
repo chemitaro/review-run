@@ -147,6 +147,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "circuit_info": {key: value for key, value in anth_info.items() if key != "reason"} if anth_open else None,
             "model": ucfg.provider_models.get("anthropic"),
             "effort": ucfg.provider_efforts.get("anthropic", ucfg.effort),
+            "billing": ucfg.provider_billing.get("anthropic", "auto"),
         },
         "openai": {
             "api_key_set": bool(resolve_secret_value(oai_env, ucfg.env_file)),
@@ -155,6 +156,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "circuit_info": {key: value for key, value in oai_info.items() if key != "reason"} if oai_open else None,
             "model": ucfg.provider_models.get("openai"),
             "effort": ucfg.provider_efforts.get("openai", ucfg.effort),
+            "billing": ucfg.provider_billing.get("openai", "auto"),
         },
     }
     if args.review_dir:
@@ -214,6 +216,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         default_effort=ucfg.effort,
         provider_models=ucfg.provider_models,
         provider_efforts=ucfg.provider_efforts,
+        provider_billing=ucfg.provider_billing,
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,
