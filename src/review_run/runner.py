@@ -30,6 +30,7 @@ class RunConfig:
     model: str | None
     effort: str
     fresh: bool
+    resume_target: str | None  # None (default: fresh), "latest", or explicit session_id
     with_prior: bool
     response_note: Path | None
     expected_sha: str | None
@@ -406,8 +407,8 @@ def _invoke_openai(
 def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[tuple[str, str]]:
     """Return ordered list of (provider, billing_tier) candidates to try."""
     if cfg.provider == "auto":
-        # Prefer previous provider on auto-resume if available
-        if not cfg.fresh and prev_meta.get("provider") in ("anthropic", "openai"):
+        # Prefer previous provider when explicitly resuming if available
+        if cfg.resume_target and prev_meta.get("provider") in ("anthropic", "openai"):
             first = prev_meta["provider"]
             second = "openai" if first == "anthropic" else "anthropic"
             providers = [first, second]
@@ -461,14 +462,22 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     exec_meta: dict[str, Any] = {}
 
     for provider, tier in candidates:
-        can_resume = (
-            not cfg.fresh
-            and bool(prev_meta.get("session_id"))
-            and prev_meta.get("provider") == provider
-            and prev_meta.get("billing_tier") == tier
-        )
-        resume_sid = str(prev_meta["session_id"]) if can_resume else None
-        include_prior = (not can_resume) and bool(prev_meta) and (not cfg.fresh or cfg.with_prior)
+        can_resume = False
+        resume_sid: str | None = None
+        if cfg.resume_target == "latest":
+            if (
+                bool(prev_meta.get("session_id"))
+                and prev_meta.get("provider") == provider
+                and prev_meta.get("billing_tier") == tier
+            ):
+                can_resume = True
+                resume_sid = str(prev_meta["session_id"])
+        elif cfg.resume_target:
+            # Explicit session_id supplied via --resume <session_id>
+            can_resume = True
+            resume_sid = cfg.resume_target
+
+        include_prior = (not can_resume) and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
 
         prompt = build_prompt(cfg, expected_sha, prev_meta, is_resuming=can_resume, include_prior_handoff=include_prior)
         if provider == "anthropic":
@@ -519,7 +528,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "effort": cfg.effort,
         "session_id": exec_meta.get("session_id"),
         "resumed": resumed_used,
-        "fresh_requested": cfg.fresh,
+        "resume_requested": cfg.resume_target,
         "home_dir": exec_meta.get("home_dir"),
         "reviewed_sha": expected_sha,
         "output_path": str(output_path),

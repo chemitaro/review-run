@@ -28,14 +28,17 @@ Exit codes (aligned with validate-review.py):
   64  Usage or input error (missing files, unsafe workbench, etc.)
 
 Examples:
-  # Round 1 (spec review; auto-creates safe .workbench and writes round-1.json + meta + check)
+  # Default (no --resume): always starts a FRESH reviewer session
   review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml
 
-  # Round 2 (same command automatically resumes the Round 1 reviewer session!)
-  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml
+  # Re-review (same reviewer session): pass --resume to continue the latest session in review-dir
+  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml --resume
 
-  # Force a fresh reviewer session (optionally carrying prior P0/P1)
-  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml --fresh --with-prior
+  # Re-review from a specific session ID
+  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml --resume <session_id>
+
+  # Fresh reviewer session that still carries prior P0/P1 findings/obligations
+  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml --with-prior
 
   # Check API key availability, circuit-breaker state, and latest review round
   review-run status --repo . --kind spec --slug iss-123
@@ -48,7 +51,7 @@ Examples:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="review-run",
-        description="Vendor-agnostic CLI reviewer (spec, code, quality-gate) with API-credit-first execution, automatic subscription fallback, safe .workbench resolution, and automatic session resume.",
+        description="Vendor-agnostic CLI reviewer (spec, code, quality-gate) with API-credit-first execution, automatic subscription fallback, safe .workbench resolution, and explicit --resume [SESSION_ID] continuity (fresh by default).",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -58,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     # run
     sp_run = sub.add_parser(
         "run",
-        help="Run a review, emit JSON + meta + check files, and auto-resume on follow-up rounds.",
+        help="Run a review (fresh by default; pass --resume [SESSION_ID] to continue a reviewer session).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=EPILOG,
     )
@@ -75,8 +78,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--billing", default="auto", choices=("auto", "api-only", "sub-only"), help="Billing tier policy (default: auto = API credit -> subscription fallback)")
     sp_run.add_argument("--model", default=None, help="Explicit model name")
     sp_run.add_argument("--effort", default="medium", help="Reasoning effort (low, medium, high, xhigh; default: medium)")
-    sp_run.add_argument("--fresh", action="store_true", help="Do not resume previous reviewer session; start a fresh session")
-    sp_run.add_argument("--with-prior", action="store_true", help="When --fresh is set, still inject prior P0/P1 findings/obligations")
+    sp_run.add_argument(
+        "--resume",
+        nargs="?",
+        const="latest",
+        default=None,
+        metavar="SESSION_ID",
+        help="Continue a previous reviewer session: bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. Omit for a fresh session (default).",
+    )
+    sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject prior P0/P1 findings/obligations from latest.meta.json")
     sp_run.add_argument("--contract-dir", default=None, help="Path to review-contracts directory")
     sp_run.add_argument("--no-validate", action="store_true", help="Skip automatic validate-review.py check")
     sp_run.add_argument("--claude-cmd", default="claude", help="Claude CLI executable (default: claude)")
@@ -162,7 +172,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         billing=args.billing,
         model=args.model,
         effort=args.effort,
-        fresh=args.fresh,
+        fresh=args.resume is None,
+        resume_target=args.resume,
         with_prior=args.with_prior,
         response_note=Path(args.response_note).expanduser().resolve() if args.response_note else None,
         expected_sha=args.expected_sha,

@@ -130,11 +130,11 @@ def test_end_to_end_flows() -> None:
             assert ".review-home/anthropic" in (calls[0]["config_dir"] or "")
             assert calls[0]["resume"] is None
 
-            # 2. Round 2 (same command) -> AUTOMATIC RESUME!
+            # 2. Round 2 with bare --resume -> resumes latest.meta.json!
             rc = main([
                 "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude),
+                "--claude-cmd", str(mock_claude), "--resume",
             ])
             assert rc == 0, rc
             assert (wb_dir / "round-2.json").is_file()
@@ -145,18 +145,28 @@ def test_end_to_end_flows() -> None:
             meta2 = json.loads((wb_dir / "round-2.meta.json").read_text(encoding="utf-8"))
             assert meta2["resumed"] is True and meta2["billing_tier"] == "api_credit"
 
-            # 3. Round 3 with --fresh -> NO resume!
+            # 3. Round 3 WITHOUT --resume (default) -> FRESH session (no resume)!
             rc = main([
                 "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude), "--fresh", "--with-prior",
+                "--claude-cmd", str(mock_claude), "--with-prior",
             ])
             assert rc == 0, rc
             calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 3
             assert calls[2]["resume"] is None
 
-            # 4. Round 4: API quota exhausted -> trips circuit breaker + auto-falls back to subscription!
+            # 3b. Explicit --resume <session_id> -> resumes that exact ID!
+            rc = main([
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude), "--resume", "sess-explicit-999",
+            ])
+            assert rc == 0, rc
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            assert calls[-1]["resume"] == "sess-explicit-999", calls[-1]
+
+            # 4. Round 5: API quota exhausted -> trips circuit breaker + auto-falls back to subscription!
             mode_file.write_text("quota_fail_api", encoding="utf-8")
             rc = main([
                 "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
@@ -164,23 +174,22 @@ def test_end_to_end_flows() -> None:
                 "--claude-cmd", str(mock_claude),
             ])
             assert rc == 0, rc
-            meta4 = json.loads((wb_dir / "round-4.meta.json").read_text(encoding="utf-8"))
-            assert meta4["billing_tier"] == "subscription", meta4
+            meta5 = json.loads((wb_dir / "round-5.meta.json").read_text(encoding="utf-8"))
+            assert meta5["billing_tier"] == "subscription", meta5
             calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
-            # Call 4 failed on API, Call 5 succeeded on subscription (no API key, no --bare)
             assert calls[-1]["has_api_key"] is False and calls[-1]["bare"] is False
 
-            # 5. Round 5: Circuit breaker is OPEN -> skips API immediately (1 call only, straight to subscription + resumes!)
+            # 5. Round 6 with --resume: Circuit breaker is OPEN -> skips API immediately (1 call only, straight to subscription + resumes!)
             prev_call_count = len(calls)
             rc = main([
                 "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude),
+                "--claude-cmd", str(mock_claude), "--resume",
             ])
             assert rc == 0, rc
             calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == prev_call_count + 1, "circuit breaker should skip API call"
-            assert calls[-1]["has_api_key"] is False
+            assert calls[-1]["has_api_key"] is False and calls[-1]["resume"] == "sess-anthropic-001"
 
             # 6. reset-circuit clears circuit breaker
             rc = main(["reset-circuit", "--provider", "anthropic"])
