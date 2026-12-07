@@ -30,7 +30,10 @@ class RunConfig:
     provider: str  # auto | anthropic | openai
     billing: str  # auto | api-only | sub-only
     model: str | None
-    effort: str
+    effort: str | None
+    default_effort: str
+    provider_models: dict[str, str]
+    provider_efforts: dict[str, str]
     fresh: bool
     resume_target: str | None  # None (default: fresh), "latest", or explicit session_id
     with_prior: bool
@@ -48,6 +51,21 @@ class RunConfig:
     auto_spec: bool = True
     spec_dock_cmd: str = "spec-dock"
     inline_limit_bytes: int = 120_000
+
+
+@dataclass(frozen=True)
+class Candidate:
+    provider: str
+    billing_tier: str
+    model: str | None
+    effort: str
+    skip_reason: str | None = None
+
+    def record(self, mode: str | None, outcome: str, reason: str | None, exit_code: int | None) -> dict[str, Any]:
+        return {
+            "provider": self.provider, "billing_tier": self.billing_tier, "model": self.model, "effort": self.effort,
+            "mode": mode, "outcome": outcome, "reason_code": reason, "cli_exit_code": exit_code,
+        }
 
 
 @dataclass
@@ -106,13 +124,15 @@ def next_round_output(review_dir: Path) -> tuple[int, Path]:
 
 
 def load_latest_meta(review_dir: Path) -> dict[str, Any]:
-    lm = review_dir / "latest.meta.json"
-    if not lm.is_file():
-        return {}
+    return load_meta(review_dir / "latest.meta.json")
+
+
+def load_meta(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(lm.read_text(encoding="utf-8"))
-    except Exception:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {}
+    return meta if isinstance(meta, dict) else {}
 
 
 def extract_prior_summary(prev_result_path: Path | None) -> str:
@@ -280,14 +300,14 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
 
 def _invoke_anthropic(
     cfg: RunConfig,
-    billing_tier: str,
+    candidate: Candidate,
     prompt: str,
     schema_text: str,
     resume_session_id: str | None,
 ) -> InvokeResult:
     env = os.environ.copy()
     home_dir: Path | None = None
-    if billing_tier == "api_credit":
+    if candidate.billing_tier == "api_credit":
         key = resolve_secret_value(cfg.anthropic_key_env, cfg.env_file)
         if not key:
             return InvokeResult(reason_code="missing_api_key")
@@ -300,7 +320,6 @@ def _invoke_anthropic(
         env.pop("ANTHROPIC_API_KEY", None)
         env.pop(cfg.anthropic_key_env, None)
 
-    model = cfg.model or "claude-opus-5-5"
     cmd = [
         cfg.claude_cmd,
         "-p",
@@ -311,11 +330,11 @@ def _invoke_anthropic(
         "--json-schema",
         schema_text,
         "--model",
-        model,
+        candidate.model,
         "--effort",
-        cfg.effort,
+        candidate.effort,
     ]
-    if billing_tier == "api_credit":
+    if candidate.billing_tier == "api_credit":
         cmd.append("--bare")
     else:
         cmd.extend(["--permission-mode", "plan"])
@@ -355,14 +374,14 @@ def _invoke_anthropic(
 
 def _invoke_openai(
     cfg: RunConfig,
-    billing_tier: str,
+    candidate: Candidate,
     prompt: str,
     output_path: Path,
     resume_session_id: str | None,
 ) -> InvokeResult:
     env = os.environ.copy()
     home_dir: Path | None = None
-    if billing_tier == "api_credit":
+    if candidate.billing_tier == "api_credit":
         key = resolve_secret_value(cfg.openai_key_env, cfg.env_file)
         if not key:
             return InvokeResult(reason_code="missing_api_key")
@@ -374,7 +393,6 @@ def _invoke_openai(
         env.pop("OPENAI_API_KEY", None)
         env.pop(cfg.openai_key_env, None)
 
-    model = cfg.model or "gpt-6.2-astra"
     if resume_session_id:
         cmd = [
             cfg.codex_cmd,
@@ -382,9 +400,9 @@ def _invoke_openai(
             "resume",
             resume_session_id,
             "-m",
-            model,
+            candidate.model,
             "-c",
-            f"model_reasoning_effort={cfg.effort}",
+            f"model_reasoning_effort={candidate.effort}",
             "-s",
             "read-only",
             "-C",
@@ -398,9 +416,9 @@ def _invoke_openai(
             cfg.codex_cmd,
             "exec",
             "-m",
-            model,
+            candidate.model,
             "-c",
-            f"model_reasoning_effort={cfg.effort}",
+            f"model_reasoning_effort={candidate.effort}",
             "-s",
             "read-only",
             "-C",
@@ -441,29 +459,45 @@ def _invoke_openai(
     )
 
 
-def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[tuple[str, str]]:
-    """Return ordered list of (provider, billing_tier) candidates to try."""
-    if cfg.provider == "auto":
-        # Prefer previous provider when explicitly resuming if available
-        if cfg.resume_target and prev_meta.get("provider") in ("anthropic", "openai"):
-            first = prev_meta["provider"]
-            second = "openai" if first == "anthropic" else "anthropic"
-            providers = [first, second]
-        else:
-            providers = ["anthropic", "openai"]
-    else:
-        providers = [cfg.provider]
+def find_session_meta(review_dir: Path, session_id: str) -> dict[str, Any]:
+    paths = [review_dir / "latest.meta.json", *sorted(review_dir.glob("round-*.meta.json"), reverse=True)]
+    for path in paths:
+        meta = load_meta(path)
+        if meta.get("session_id") == session_id:
+            return meta
+    return {}
 
-    candidates: list[tuple[str, str]] = []
-    if cfg.billing in ("auto", "api-only"):
-        for p in providers:
-            key_env = cfg.anthropic_key_env if p == "anthropic" else cfg.openai_key_env
-            open_flag, _ = is_circuit_open(p)
-            if resolve_secret_value(key_env, cfg.env_file) and not open_flag:
-                candidates.append((p, "api_credit"))
-    if cfg.billing in ("auto", "sub-only"):
-        for p in providers:
-            candidates.append((p, "subscription"))
+
+def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[Candidate]:
+    providers = ["anthropic", "openai"] if cfg.provider == "auto" else [cfg.provider]
+    previous_provider = prev_meta.get("provider")
+    if cfg.resume_target and previous_provider in providers:
+        providers.remove(previous_provider)
+        providers.insert(0, previous_provider)
+
+    models = {provider: cfg.model if cfg.model is not None else cfg.provider_models.get(provider)
+              for provider in providers}
+    efforts = {provider: cfg.effort if cfg.effort is not None else cfg.provider_efforts.get(provider, cfg.default_effort)
+               for provider in providers}
+    candidates = []
+    tiers = []
+    if cfg.billing != "sub-only":
+        tiers.append("api_credit")
+    if cfg.billing != "api-only":
+        tiers.append("subscription")
+    for tier in tiers:
+        for provider in providers:
+            model = models[provider]
+            reason = None
+            if model is None:
+                reason = "missing_model"
+            elif tier == "api_credit":
+                key_env = cfg.anthropic_key_env if provider == "anthropic" else cfg.openai_key_env
+                if not resolve_secret_value(key_env, cfg.env_file):
+                    reason = "missing_api_key"
+                elif is_circuit_open(provider)[0]:
+                    reason = "circuit_open"
+            candidates.append(Candidate(provider, tier, model, efforts[provider], reason))
     return candidates
 
 
@@ -480,6 +514,9 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         return 64, {"ok": False, "error": str(exc)}
 
     prev_meta = load_latest_meta(cfg.review_dir)
+    if cfg.resume_target and cfg.resume_target != "latest":
+        if not find_session_meta(cfg.review_dir, cfg.resume_target) and cfg.provider == "auto":
+            return 64, {"ok": False, "error": "unknown resume session ID; specify a provider"}
     if cfg.output_path:
         output_path = cfg.output_path.resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -505,17 +542,24 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         return 20, {"ok": False, "error": str(exc)}
 
     candidates = plan_attempts(cfg, prev_meta)
-    if not candidates:
-        return 3, {"ok": False, "error": "no available billing tier (API key unset or circuit open with --billing api-only)"}
+    skipped = [c.record(None, "skipped", c.skip_reason, None) for c in candidates if c.skip_reason]
+    if all(c.model is None for c in candidates):
+        return 64, {"ok": False, "error": "no model configured for the permitted providers", "attempts": skipped}
+    if all(c.skip_reason for c in candidates):
+        return 3, {"ok": False, "error": "no available billing tier (API key unset or circuit open with --billing api-only)",
+                   "attempts": skipped}
 
-    attempts: list[dict[str, Any]] = []
+    attempts = skipped.copy()
     chosen_provider = ""
     chosen_tier = ""
     resumed_used = False
     payload: dict[str, Any] | None = None
     result = InvokeResult()
 
-    for provider, tier in candidates:
+    for candidate in candidates:
+        if candidate.skip_reason:
+            continue
+        provider, tier = candidate.provider, candidate.billing_tier
         can_resume = False
         resume_sid: str | None = None
         if cfg.resume_target == "latest":
@@ -539,15 +583,13 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 include_prior_handoff=include_prior, spec_docs=spec_docs,
             )
             if provider == "anthropic":
-                result = _invoke_anthropic(cfg, tier, prompt, schema_text, resume_sid)
+                result = _invoke_anthropic(cfg, candidate, prompt, schema_text, resume_sid)
             else:
-                result = _invoke_openai(cfg, tier, prompt, output_path, resume_sid)
-            model = cfg.model or ("claude-opus-5-5" if provider == "anthropic" else "gpt-6.2-astra")
-            attempts.append({
-                "provider": provider, "billing_tier": tier, "model": model, "effort": cfg.effort,
-                "mode": mode, "outcome": "succeeded" if result.payload is not None else "failed",
-                "reason_code": result.reason_code, "cli_exit_code": result.cli_exit_code,
-            })
+                result = _invoke_openai(cfg, candidate, prompt, output_path, resume_sid)
+            attempts.append(candidate.record(
+                mode, "succeeded" if result.payload is not None else "failed",
+                result.reason_code, result.cli_exit_code,
+            ))
             if result.payload is not None or not can_resume or result.reason_code == "quota_exhausted":
                 break
             can_resume = False
@@ -585,7 +627,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "provider": chosen_provider,
         "billing_tier": chosen_tier,
         "model": attempts[-1]["model"],
-        "effort": cfg.effort,
+        "effort": attempts[-1]["effort"],
         "session_id": result.session_id,
         "resumed": resumed_used,
         "resume_requested": cfg.resume_target,

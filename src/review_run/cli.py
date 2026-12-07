@@ -79,8 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--response-note", default=None, help="Author response note (default: auto-detect review-response.md in review-dir)")
     sp_run.add_argument("--provider", default=None, choices=("auto", "anthropic", "openai"), help="Reviewer provider (default: from config.toml or auto)")
     sp_run.add_argument("--billing", default=None, choices=("auto", "api-only", "sub-only"), help="Billing tier policy (default: from config.toml or auto)")
-    sp_run.add_argument("--model", default=None, help="Explicit model name")
-    sp_run.add_argument("--effort", default=None, help="Reasoning effort (low, medium, high, xhigh; default: from config.toml or medium)")
+    sp_run.add_argument("--model", default=None, help="Override the model for every selected provider (passed as supplied)")
+    sp_run.add_argument("--effort", default=None, help="Override the reasoning effort for every selected provider (passed as supplied)")
     sp_run.add_argument(
         "--resume",
         nargs="?",
@@ -124,10 +124,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    ucfg = load_user_config(
-        Path(args.config) if args.config else None,
-        Path(args.env_file) if args.env_file else None,
-    )
+    try:
+        ucfg = load_user_config(
+            Path(args.config) if args.config else None,
+            Path(args.env_file) if args.env_file else None,
+        )
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 64
     anth_env = args.anthropic_key_env or ucfg.anthropic_key_env
     oai_env = args.openai_key_env or ucfg.openai_key_env
     anth_open, anth_info = is_circuit_open("anthropic")
@@ -140,13 +144,17 @@ def cmd_status(args: argparse.Namespace) -> int:
             "api_key_set": bool(resolve_secret_value(anth_env, ucfg.env_file)),
             "api_key_env": anth_env,
             "circuit_open": anth_open,
-            "circuit_info": anth_info if anth_open else None,
+            "circuit_info": {key: value for key, value in anth_info.items() if key != "reason"} if anth_open else None,
+            "model": ucfg.provider_models.get("anthropic"),
+            "effort": ucfg.provider_efforts.get("anthropic", ucfg.effort),
         },
         "openai": {
             "api_key_set": bool(resolve_secret_value(oai_env, ucfg.env_file)),
             "api_key_env": oai_env,
             "circuit_open": oai_open,
-            "circuit_info": oai_info if oai_open else None,
+            "circuit_info": {key: value for key, value in oai_info.items() if key != "reason"} if oai_open else None,
+            "model": ucfg.provider_models.get("openai"),
+            "effort": ucfg.provider_efforts.get("openai", ucfg.effort),
         },
     }
     if args.review_dir:
@@ -202,7 +210,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         provider=args.provider or ucfg.provider,
         billing=args.billing or ucfg.billing,
         model=args.model,
-        effort=args.effort or ucfg.effort,
+        effort=args.effort,
+        default_effort=ucfg.effort,
+        provider_models=ucfg.provider_models,
+        provider_efforts=ucfg.provider_efforts,
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,

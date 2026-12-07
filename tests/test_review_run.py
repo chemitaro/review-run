@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import stat
@@ -104,6 +105,111 @@ def run_mock_review(tmp, *args):
     ])
 
 
+def make_mock_codex(tmp: Path) -> Path:
+    script = tmp / "mock-codex"
+    script.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+root = Path(__file__).parent
+with (root / "codex.jsonl").open("a", encoding="utf-8") as log:
+    log.write(json.dumps({"args": args, "prompt_full": prompt,
+                          "has_api_key": bool(os.environ.get("OPENAI_API_KEY"))}) + "\\n")
+Path(args[args.index("-o") + 1]).write_text('{"verdict":"pass","findings":[]}', encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+def test_provider_model_and_effort_resolution(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    (tmp_path / "config.toml").write_text(
+        '[defaults]\neffort = "default-effort"\n'
+        '[providers.anthropic]\nmodel = "anthropic-configured"\neffort = "provider-effort"\n'
+        '[providers.openai]\nmodel = "openai-configured"\n',
+        encoding="utf-8",
+    )
+    for override in ([], ["--model", "X", "--effort", "Y"]):
+        for provider in ("anthropic", "openai"):
+            assert run_mock_review(tmp_path, "--provider", provider, "--billing", "sub-only", *override) == 0
+            capsys.readouterr()
+    for provider, filename, model_flag in (
+        ("anthropic", "calls.jsonl", "--model"),
+        ("openai", "codex.jsonl", "-m"),
+    ):
+        configured, overridden = [
+            json.loads(line)["args"]
+            for line in (tmp_path / filename).read_text(encoding="utf-8").splitlines()
+        ]
+        assert configured[configured.index(model_flag) + 1] == f"{provider}-configured"
+        assert overridden[overridden.index(model_flag) + 1] == "X"
+        if provider == "anthropic":
+            assert configured[configured.index("--effort") + 1] == "provider-effort"
+            assert overridden[overridden.index("--effort") + 1] == "Y"
+        else:
+            assert configured[configured.index("-c") + 1] == "model_reasoning_effort=default-effort"
+            assert overridden[overridden.index("-c") + 1] == "model_reasoning_effort=Y"
+
+
+def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    for key in ("REVIEW_RUN_ANTHROPIC_API_KEY", "REVIEW_RUN_OPENAI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    config = tmp_path / "config.toml"
+    assert run_mock_review(tmp_path, "--billing", "api-only") == 64
+    assert {row["reason_code"] for row in json.loads(capsys.readouterr().out)["attempts"]} == {"missing_model"}
+    config.write_text('[providers.openai]\nmodel = "test-codex"\n', encoding="utf-8")
+    assert run_mock_review(tmp_path, "--billing", "api-only", "--resume", "unknown") == 64
+    assert "unknown resume session" in json.loads(capsys.readouterr().out)["error"]
+    assert run_mock_review(tmp_path, "--billing", "api-only") == 3
+    assert "missing_api_key" in {row["reason_code"] for row in json.loads(capsys.readouterr().out)["attempts"]}
+    assert run_mock_review(tmp_path, "--billing", "sub-only") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["provider"] == "openai"
+    assert summary["attempts"][0] == {
+        "provider": "anthropic", "billing_tier": "subscription", "model": None, "effort": "medium",
+        "mode": None, "outcome": "skipped", "reason_code": "missing_model", "cli_exit_code": None,
+    }
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+def test_status_resolves_settings_without_legacy_circuit_reason(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path))
+    (tmp_path / "circuit-anthropic.json").write_text(
+        json.dumps({"month": datetime.now(timezone.utc).strftime("%Y-%m"), "open": True,
+                    "reason": "legacy secret"}),
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.toml"
+    args = ["status", "--config", str(config), "--env-file", str(tmp_path / ".env")]
+    config.write_text(
+        '[defaults]\neffort = "low"\n'
+        '[providers.anthropic]\nmodel = "test-claude"\n'
+        '[providers.openai]\nmodel = "test-codex"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    assert main(args) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert (status["anthropic"]["model"], status["anthropic"]["effort"]) == ("test-claude", "low")
+    assert (status["openai"]["model"], status["openai"]["effort"]) == ("test-codex", "high")
+    assert status["anthropic"]["circuit_open"] is True
+    assert "reason" not in status["anthropic"]["circuit_info"]
+    for setting in ('model = 1', 'model = ""', 'effort = false', 'effort = ""'):
+        config.write_text(f"[providers.anthropic]\n{setting}\n", encoding="utf-8")
+        assert main(args) == 64
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+        assert run_mock_review(tmp_path, "--billing", "api-only") == 64
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
 def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, capsys):
     schema = make_fake_contracts(tmp_path) / "schemas" / "spec-review.schema.json"
     contract = {
@@ -169,7 +275,9 @@ def test_end_to_end_flows() -> None:
         old_env = os.environ.copy()
         try:
             os.environ["REVIEW_RUN_STATE_DIR"] = str(state_dir)
-            os.environ["REVIEW_RUN_CONFIG"] = str(tmp / "nonexistent-config.toml")
+            config = tmp / "config.toml"
+            config.write_text('[providers.anthropic]\nmodel = "test-claude"\n', encoding="utf-8")
+            os.environ["REVIEW_RUN_CONFIG"] = str(config)
             os.environ["REVIEW_RUN_ENV_FILE"] = str(tmp / "nonexistent.env")
             os.environ["REVIEW_RUN_ANTHROPIC_API_KEY"] = "sk-ant-test-dummy"
             os.environ.pop("REVIEW_RUN_OPENAI_API_KEY", None)
@@ -315,7 +423,11 @@ elif args[:2] == ["scope", "show"]:
             os.environ["REVIEW_RUN_STATE_DIR"] = str(state_dir)
             cfg_file = tmp / "config.toml"
             env_file = tmp / ".env"
-            cfg_file.write_text('[auth]\nanthropic_key_env = "CUSTOM_TEST_ANTHROPIC_KEY"\n', encoding="utf-8")
+            cfg_file.write_text(
+                '[auth]\nanthropic_key_env = "CUSTOM_TEST_ANTHROPIC_KEY"\n'
+                '[providers.anthropic]\nmodel = "test-claude"\n',
+                encoding="utf-8",
+            )
             env_file.write_text('CUSTOM_TEST_ANTHROPIC_KEY="sk-ant-from-dotenv"\n', encoding="utf-8")
             os.environ["REVIEW_RUN_CONFIG"] = str(cfg_file)
             os.environ["REVIEW_RUN_ENV_FILE"] = str(env_file)
