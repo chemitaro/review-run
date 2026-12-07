@@ -22,7 +22,7 @@ ID: "field-trial-provider-model"
 | S2 | `f3079b6f9b17a3523c7b29b19e989e0ea6a16a53` | `uvx pytest -q tests -k provider_model_and_effort`、`uvx pytest -q tests`、`ruff check src tests`、固定モデル名を `rg` で検索 | Red で設定モデルが無視されることを確認。Green は pytest 8 passed（exit 0）、ruff 0件（exit 0）、固定モデル名なし（rg exit 1）。 |
 | S3 | `de111a80381f757faef8fc3f526699b499a589b3` | `uvx pytest -q tests -k launch_failure_reaches`、`uvx pytest -q tests -k codex_resume_command`、`uvx pytest -q tests -k explicit_resume_uses`、`uvx pytest -q tests`、`ruff check src tests` | Red で起動例外、古い出力の誤受理、所有経路以外での resume を再現。Green は pytest 12 passed（exit 0）、ruff 0件（exit 0）。 |
 | S4 | `a2cda10792a250c267204cc2b8e0e3e9d3ebe9ab` | `uvx pytest -q tests -k 'quota_fallback_is_visible or test_resume_launch_failure'`、`uvx pytest -q tests -k failed_run_persists`、`uvx pytest -q tests -k 'latest_only_advances or explicit_output_collision'`、`uvx pytest -q tests`、`ruff check src tests` | Red で fallback・failed-runs・検証コードの欠落と出力の上書きを再現。Green は pytest 17 passed（exit 0）、ruff 0件（exit 0）。 |
-| S5 | この行を追加したコミット | `uvx pytest -q tests -k fresh_handoff`、`uvx pytest -q tests`、`uvx --python /opt/homebrew/bin/python3.11 pytest -q tests`、`ruff check src tests` | Red で整数の priority が欠落することを確認。Green は通常実行・Python 3.11 とも pytest 18 passed（各 exit 0）、ruff 0件（exit 0）。 |
+| S5 | `a29de460b0f5cfe4ba8803b81abbbf1101932438` | `uvx pytest -q tests -k fresh_handoff`、`uvx pytest -q tests`、`uvx --python /opt/homebrew/bin/python3.11 pytest -q tests`、`ruff check src tests` | Red で整数の priority が欠落することを確認。Green は通常実行・Python 3.11 とも pytest 18 passed（各 exit 0）、ruff 0件（exit 0）。 |
 
 ## コードレビュー
 区切りなし。
