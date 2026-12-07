@@ -24,6 +24,10 @@ class UserConfig:
     config_path: Path | None = None
     provider_models: dict[str, str] = field(default_factory=dict)
     provider_efforts: dict[str, str] = field(default_factory=dict)
+    provider_billing: dict[str, str] = field(default_factory=dict)
+
+
+BILLING_CHOICES = ("auto", "api-only", "sub-only")
 
 
 def default_config_path() -> Path:
@@ -115,6 +119,10 @@ def load_user_config(explicit_config: Path | None = None, explicit_env_file: Pat
             cfg.provider_models[provider] = _nonempty_string(settings["model"], f"providers.{provider}.model")
         if "effort" in settings:
             cfg.provider_efforts[provider] = _nonempty_string(settings["effort"], f"providers.{provider}.effort")
+        if "billing" in settings:
+            if settings["billing"] not in BILLING_CHOICES:
+                raise RuntimeError(f"providers.{provider}.billing must be one of {', '.join(BILLING_CHOICES)}")
+            cfg.provider_billing[provider] = settings["billing"]
 
     return cfg
 

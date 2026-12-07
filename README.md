@@ -55,6 +55,7 @@ effort = "medium"
 [providers.openai]
 model = "gpt-6.2-sol"
 effort = "high"
+billing = "sub-only" # この provider は API の枠を試さない（既定は auto）
 ```
 
 ## モデルと推論レベル（effort）
@@ -62,7 +63,15 @@ effort = "high"
 - 既定のモデルと effort は、`[providers.anthropic]`・`[providers.openai]` で provider ごとに決めます。コードに固定した既定のモデルはありません。provider の `effort` がなければ `[defaults].effort`（それもなければ `medium`）を使います。
 - `model` のない provider は候補から外れ、そこへはフォールバックしません。許可された provider のどれにもモデルがなければ exit 64 です。値が文字列でない・空のときも exit 64 です。
 - `--model`・`--effort` を付けると、その値を推定や変換をせずに、試すすべての provider へそのまま渡します。provider に合わない値なら、その CLI のエラーとして試行が失敗し、`attempts` に残ります。
-- `review-run status` は、provider ごとに設定ファイルから解決したモデルと effort を表示します。
+- `review-run status` は、provider ごとに設定ファイルから解決したモデル・effort・billing を表示します。
+
+## provider ごとの billing
+
+- `[providers.<provider>].billing`（`auto`・`api-only`・`sub-only`、既定は `auto`）で、その provider が試す枠を絞れます。試すのは、全体の billing（`--billing`、なければ `[defaults].billing`）とこの設定の両方が許す枠だけです。許されない枠は候補にせず、`attempts` にも残しません。候補が1つもなければ exit 3、値が正しくなければ exit 64 です。
+- API の枠を試さない provider の API キーは解決しません（`.env` も読みません）。
+- `--resume <SESSION_ID>` の session の枠がこの設定で許されないときは exit 64 です。
+- OpenAI の API の枠では、Codex に `CODEX_API_KEY`（と互換のための `OPENAI_API_KEY`）でキーを渡します。サブスクリプションの枠では、どちらも子プロセスの環境から除きます。
+- 例: API クレジットを Codex に使えない OpenAI の組織（ChatGPT サブスクリプションの月額 API クレジットの特典に登録されたもの）では、`[providers.openai] billing = "sub-only"` にすると、失敗が決まっている試行を省けます。
 
 ## フォールバックの記録
 

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -54,6 +54,7 @@ class RunConfig:
     auto_spec: bool = True
     spec_dock_cmd: str = "spec-dock"
     inline_limit_bytes: int = 120_000
+    provider_billing: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -436,10 +437,12 @@ def _invoke_openai(
         home_dir = cfg.review_dir / ".review-home" / "openai"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CODEX_HOME"] = str(home_dir)
+        # codex exec reads CODEX_API_KEY; OPENAI_API_KEY is kept for older Codex versions.
+        env["CODEX_API_KEY"] = api_key
         env["OPENAI_API_KEY"] = api_key
     else:
-        env.pop("OPENAI_API_KEY", None)
-        env.pop(cfg.openai_key_env, None)
+        for name in ("CODEX_API_KEY", "OPENAI_API_KEY", cfg.openai_key_env):
+            env.pop(name, None)
 
     cmd = [
         cfg.codex_cmd, "exec",
@@ -518,8 +521,25 @@ def resolve_resume(
     return None
 
 
+_BILLING_TIERS = {
+    "auto": ("api_credit", "subscription"),
+    "api-only": ("api_credit",),
+    "sub-only": ("subscription",),
+}
+
+
+def allowed_tiers(cfg: RunConfig, provider: str) -> list[str]:
+    """Tiers permitted by both the run's billing policy and the provider's own billing setting."""
+    provider_tiers = _BILLING_TIERS[cfg.provider_billing.get(provider, "auto")]
+    return [tier for tier in _BILLING_TIERS[cfg.billing] if tier in provider_tiers]
+
+
+def permitted_providers(cfg: RunConfig) -> list[str]:
+    return ["anthropic", "openai"] if cfg.provider == "auto" else [cfg.provider]
+
+
 def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str, str]) -> list[Candidate]:
-    providers = ["anthropic", "openai"] if cfg.provider == "auto" else [cfg.provider]
+    providers = permitted_providers(cfg)
     previous_provider = prev_meta.get("provider")
     if cfg.resume_target and previous_provider in providers:
         providers.remove(previous_provider)
@@ -530,13 +550,10 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
     efforts = {provider: cfg.effort if cfg.effort is not None else cfg.provider_efforts.get(provider, cfg.default_effort)
                for provider in providers}
     candidates = []
-    tiers = []
-    if cfg.billing != "sub-only":
-        tiers.append("api_credit")
-    if cfg.billing != "api-only":
-        tiers.append("subscription")
-    for tier in tiers:
+    for tier in ("api_credit", "subscription"):
         for provider in providers:
+            if tier not in allowed_tiers(cfg, provider):
+                continue
             model = models[provider]
             reason = None
             if model is None:
@@ -595,6 +612,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 or tier not in ("api_credit", "subscription")
                 or (cfg.billing == "api-only" and tier != "api_credit")
                 or (cfg.billing == "sub-only" and tier != "subscription")
+                or tier not in allowed_tiers(cfg, provider)
             ):
                 return 64, {"ok": False, "error": "resume session owner is incompatible with --provider or --billing"}
             explicit_owner = (provider, tier)
@@ -623,16 +641,20 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     except RuntimeError as exc:
         return 20, {"ok": False, "error": str(exc)}
 
+    key_envs = {"anthropic": cfg.anthropic_key_env, "openai": cfg.openai_key_env}
     api_keys = {
-        "anthropic": resolve_secret_value(cfg.anthropic_key_env, cfg.env_file),
-        "openai": resolve_secret_value(cfg.openai_key_env, cfg.env_file),
+        provider: resolve_secret_value(env_name, cfg.env_file)
+        if provider in permitted_providers(cfg) and "api_credit" in allowed_tiers(cfg, provider) else ""
+        for provider, env_name in key_envs.items()
     }
-    secrets = sorted({key for key in api_keys.values() if key}, key=len, reverse=True)
+    # Children inherit os.environ, so redact keys present there even when this run does not use them.
+    inherited = [os.environ.get(name, "").strip() for name in key_envs.values()]
+    secrets = sorted({key for key in [*api_keys.values(), *inherited] if key}, key=len, reverse=True)
     candidates = plan_attempts(cfg, prev_meta, api_keys)
     if explicit_owner is not None:
         candidates.sort(key=lambda c: (c.provider, c.billing_tier) != explicit_owner)
     skipped = [c.record(None, "skipped", c.skip_reason, None) for c in candidates if c.skip_reason]
-    if all(c.model is None for c in candidates):
+    if all(cfg.model is None and not cfg.provider_models.get(p) for p in permitted_providers(cfg)):
         return 64, {"ok": False, "error": "no model configured for the permitted providers", "attempts": skipped}
     if all(c.skip_reason for c in candidates):
         return 3, {"ok": False, "error": "no available billing tier (API key unset or circuit open with --billing api-only)",
