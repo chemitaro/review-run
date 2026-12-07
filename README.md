@@ -16,6 +16,11 @@
 4. **JSON 正本出力 ＋ `validate-review.py` 自動検証**
    - `round-<n>.json`・`round-<n>.meta.json`・`round-<n>.check.json` を自動生成し、終了コード（`0` 合格 / `10` 指摘あり / `20` 機械失敗 / `64` 入力不備）を返します。
 
+5. **SpecDock 仕様書の自動取り込み＋`sha256` 自動封印（120KB閾値ハイブリッド）**
+   - `spec-dock work start` でスコープがアクティブな worktree では、`--spec-scope` や `--spec-dir` を省略しても内部で `spec-dock active show --json` を実行して `requirement.{cue,md}` / `design.{cue,md}` / `plan.{cue,md}` を自動解決します（`spec-dock/active/` シンボリックリンクは直接読みません）。
+   - 通常サイズ（合計 ≦ 120KB）は本文をプロンプトへ直接インライン展開し、120KB 超の大型仕様書は `.workbench/.../spec-snapshot/` へ物理コピーして渡します（サンドボックス越えの読取失敗ゼロ）。
+   - `sha256` は自動計算して `round-<n>.meta.json` の `spec_bindings` へ自動記録し、`--resume` 時は未変更の仕様書の本文再送を省略します。
+
 ## 組み込みプロンプト（Markdown で直接メンテナンス可能）
 
 プロンプト本文は Python コードへハードコードせず、`src/review_run/prompts/` に Markdown として同梱しています。

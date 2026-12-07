@@ -87,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Continue a previous reviewer session: bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. Omit for a fresh session (default).",
     )
     sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject prior P0/P1 findings/obligations from latest.meta.json")
+    sp_run.add_argument("--spec-scope", default=None, help="SpecDock Scope ID (e.g. iss-00123); resolved via `spec-dock scope show --json`")
+    sp_run.add_argument("--spec-dir", default=None, help="Explicit specification directory (e.g. docs/specs/<slug>)")
+    sp_run.add_argument("--authority", action="append", default=[], help="Additional authority/decision file to include (repeatable)")
+    sp_run.add_argument("--no-auto-spec", action="store_true", help="Disable automatic `spec-dock active show --json` spec resolution")
+    sp_run.add_argument("--spec-dock-cmd", default="spec-dock", help="SpecDock CLI executable (default: spec-dock)")
+    sp_run.add_argument("--inline-limit-kb", type=int, default=120, help="Inline spec size ceiling in KB before switching to .workbench snapshot (default: 120)")
     sp_run.add_argument("--contract-dir", default=None, help="Path to review-contracts directory")
     sp_run.add_argument("--no-validate", action="store_true", help="Skip automatic validate-review.py check")
     sp_run.add_argument("--claude-cmd", default="claude", help="Claude CLI executable (default: claude)")
@@ -182,6 +188,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         codex_cmd=args.codex_cmd,
         anthropic_key_env=args.anthropic_key_env,
         openai_key_env=args.openai_key_env,
+        spec_scope=args.spec_scope,
+        spec_dir=Path(args.spec_dir).expanduser() if args.spec_dir else None,
+        authority_paths=[Path(a).expanduser() for a in (args.authority or [])],
+        auto_spec=not args.no_auto_spec,
+        spec_dock_cmd=args.spec_dock_cmd,
+        inline_limit_bytes=max(1, args.inline_limit_kb) * 1024,
     )
     rc, summary = execute_review(cfg)
     print(json.dumps(summary, ensure_ascii=False, indent=2))

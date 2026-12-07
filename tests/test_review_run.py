@@ -29,6 +29,7 @@ mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
 rec = {{
     "args": args,
     "prompt_head": prompt_in[:120],
+    "prompt_full": prompt_in,
     "has_api_key": bool(os.environ.get("ANTHROPIC_API_KEY")),
     "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
     "bare": "--bare" in args,
@@ -201,5 +202,99 @@ def test_end_to_end_flows() -> None:
     print("PASS: review-run unit tests")
 
 
+def test_spec_dock_auto_resolution_and_hybrid_delivery() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+        (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+        # Simulate external SpecDock canonical dir linked via spec-dock/
+        ext_spec = tmp / "canonical" / "iss-00123"
+        ext_spec.mkdir(parents=True)
+        (ext_spec / "requirement.cue").write_text('package spec\nR1: "要件1"\n', encoding="utf-8")
+        (ext_spec / "design.cue").write_text('package spec\nD1: "設計1"\n', encoding="utf-8")
+        (ext_spec / "plan.cue").write_text('package spec\nS1: "手順1"\n', encoding="utf-8")
+        (repo / "spec-dock").mkdir()
+
+        mock_sd = tmp / "mock-spec-dock"
+        mock_sd.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["active", "show"]:
+    print(json.dumps({{"status": "succeeded", "data": {{"selection": {{"status": "active", "scope_id": "iss-00123"}}, "scope": {{"id": "iss-00123", "path": {str(ext_spec)!r}}}}}}}))
+elif args[:2] == ["scope", "show"]:
+    print(json.dumps({{"status": "succeeded", "data": {{"result": {{"path": {str(ext_spec)!r}}}}}}}))
+""",
+            encoding="utf-8",
+        )
+        mock_sd.chmod(mock_sd.stat().st_mode | stat.S_IEXEC)
+
+        cdir = make_fake_contracts(tmp)
+        mode_file = tmp / "mode.txt"
+        mode_file.write_text("ok", encoding="utf-8")
+        log_file = tmp / "calls.jsonl"
+        mock_claude = make_mock_claude(tmp, mode_file, log_file)
+        state_dir = tmp / "state"
+
+        old_env = os.environ.copy()
+        try:
+            os.environ["REVIEW_RUN_STATE_DIR"] = str(state_dir)
+            os.environ["ANTHROPIC_SUB_CREDIT_API_KEY"] = "sk-ant-test-dummy"
+
+            # 1. Omit --spec-scope & --spec-dir -> auto-resolves via `spec-dock active show --json` & inlines!
+            rc = main([
+                "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude), "--spec-dock-cmd", str(mock_sd),
+            ])
+            assert rc == 0, rc
+            wb_dir = repo / ".workbench" / "code-review" / "sd-demo"
+            meta1 = json.loads((wb_dir / "round-1.meta.json").read_text(encoding="utf-8"))
+            assert meta1["spec_scope"] == "iss-00123", meta1
+            assert len(meta1["spec_bindings"]) == 3
+            assert all(b["delivery"] == "inline" and len(b["sha256"]) == 64 for b in meta1["spec_bindings"])
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            assert 'R1: "要件1"' in calls[0]["prompt_full"]
+            assert 'S1: "手順1"' in calls[0]["prompt_full"]
+
+            # 2. Modify only plan.cue, run --resume -> unchanged files omitted, changed plan.cue re-inlined!
+            (ext_spec / "plan.cue").write_text('package spec\nS1: "手順1-更新"\n', encoding="utf-8")
+            rc = main([
+                "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude), "--spec-dock-cmd", str(mock_sd), "--resume",
+            ])
+            assert rc == 0, rc
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            assert "前回から変更なし" in calls[1]["prompt_full"]
+            assert 'R1: "要件1"' not in calls[1]["prompt_full"]
+            assert 'S1: "手順1-更新"' in calls[1]["prompt_full"]
+
+            # 3. Exceed inline limit (--inline-limit-kb 1) -> switches to .workbench/.../spec-snapshot/!
+            (ext_spec / "design.cue").write_text("X" * 3000, encoding="utf-8")
+            rc = main([
+                "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
+                "--provider", "anthropic", "--contract-dir", str(cdir),
+                "--claude-cmd", str(mock_claude), "--spec-dock-cmd", str(mock_sd),
+                "--inline-limit-kb", "1",
+            ])
+            assert rc == 0, rc
+            meta3 = json.loads((wb_dir / "round-3.meta.json").read_text(encoding="utf-8"))
+            assert all(b["delivery"] == "snapshot" and Path(b["snapshot_path"]).is_file() for b in meta3["spec_bindings"])
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    print("PASS: spec-dock auto resolution & hybrid delivery tests")
+
+
 if __name__ == "__main__":
     test_end_to_end_flows()
+    test_spec_dock_auto_resolution_and_hybrid_delivery()

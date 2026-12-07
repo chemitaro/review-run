@@ -14,6 +14,7 @@ from typing import Any
 
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
+from .spec_loader import SpecDoc, render_spec_section, resolve_spec_documents
 
 
 @dataclass
@@ -39,6 +40,12 @@ class RunConfig:
     codex_cmd: str
     anthropic_key_env: str
     openai_key_env: str
+    spec_scope: str | None = None
+    spec_dir: Path | None = None
+    authority_paths: list[Path] | None = None
+    auto_spec: bool = True
+    spec_dock_cmd: str = "spec-dock"
+    inline_limit_bytes: int = 120_000
 
 
 def git_head(repo_root: Path) -> str:
@@ -129,6 +136,7 @@ def build_prompt(
     prev_meta: dict[str, Any],
     is_resuming: bool,
     include_prior_handoff: bool,
+    spec_docs: list[SpecDoc] | None = None,
 ) -> str:
     method_file = method_path_for(cfg.contract_dir, cfg.kind)
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
@@ -154,6 +162,9 @@ def build_prompt(
         ]
         if response_text:
             sections.append(f"## 著者回答メモ ({resp_path.name})\n{response_text}")
+        spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=True)
+        if spec_sec:
+            sections.append(spec_sec)
         if packet_text:
             sections.append(f"## 更新パケット\n{packet_text}")
         return "\n\n".join(sections)
@@ -180,6 +191,9 @@ def build_prompt(
             sections.append(f"## 有効な品質ゲート観点（active_perspectives）\n{persp_text}")
     if packet_text:
         sections.append(f"## レビューパケット\n{packet_text.strip()}")
+    spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=False)
+    if spec_sec:
+        sections.append(spec_sec)
 
     if include_prior_handoff and prev_meta:
         handoff_tpl = load_prompt_file("re-review-handoff.md").format(
@@ -450,6 +464,22 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         round_num, output_path = next_round_output(cfg.review_dir)
 
     digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
+    try:
+        spec_docs, resolved_scope_id = resolve_spec_documents(
+            repo_root=cfg.repo_root,
+            review_dir=cfg.review_dir,
+            spec_scope=cfg.spec_scope,
+            spec_dir=cfg.spec_dir,
+            authority_paths=cfg.authority_paths,
+            packet_path=cfg.packet_path,
+            campaign_path=cfg.campaign_path,
+            auto_spec=cfg.auto_spec,
+            spec_dock_cmd=cfg.spec_dock_cmd,
+            inline_limit_bytes=cfg.inline_limit_bytes,
+        )
+    except RuntimeError as exc:
+        return 20, {"ok": False, "error": str(exc)}
+
     candidates = plan_attempts(cfg, prev_meta)
     if not candidates:
         return 3, {"ok": False, "error": "no available billing tier (API key unset or circuit open with --billing api-only)"}
@@ -479,7 +509,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
 
         include_prior = (not can_resume) and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
 
-        prompt = build_prompt(cfg, expected_sha, prev_meta, is_resuming=can_resume, include_prior_handoff=include_prior)
+        prompt = build_prompt(cfg, expected_sha, prev_meta, is_resuming=can_resume, include_prior_handoff=include_prior, spec_docs=spec_docs)
         if provider == "anthropic":
             ok, payload, exec_meta, err = _invoke_anthropic(cfg, tier, prompt, schema_text, resume_sid)
         else:
@@ -487,7 +517,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
 
         # If resume itself failed for a non-quota reason, retry fresh with structured handoff on same (provider, tier)
         if not ok and can_resume and not is_quota_exhausted_error(err):
-            prompt_fb = build_prompt(cfg, expected_sha, prev_meta, is_resuming=False, include_prior_handoff=True)
+            prompt_fb = build_prompt(cfg, expected_sha, prev_meta, is_resuming=False, include_prior_handoff=True, spec_docs=spec_docs)
             if provider == "anthropic":
                 ok, payload, exec_meta, err = _invoke_anthropic(cfg, tier, prompt_fb, schema_text, None)
             else:
@@ -531,6 +561,8 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "resume_requested": cfg.resume_target,
         "home_dir": exec_meta.get("home_dir"),
         "reviewed_sha": expected_sha,
+        "spec_scope": resolved_scope_id,
+        "spec_bindings": [d.to_binding() for d in spec_docs],
         "output_path": str(output_path),
         "usage": exec_meta.get("usage") or {},
         "duration_sec": duration_sec,
