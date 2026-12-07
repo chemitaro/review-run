@@ -49,7 +49,11 @@ openai_key_env = "REVIEW_RUN_OPENAI_API_KEY"
 ## 導入
 
 ```sh
-uv tool install --force .
+uv tool install --force git+https://github.com/chemitaro/review-run.git
 review-run --help
 review-run status
 ```
+
+## ライセンス
+
+MIT License（詳細は [LICENSE](LICENSE) を参照）。
