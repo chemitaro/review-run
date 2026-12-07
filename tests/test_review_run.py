@@ -124,7 +124,9 @@ prompt = sys.stdin.read()
 root = Path(__file__).parent
 with (root / "codex.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps({"args": args, "prompt_full": prompt,
-                          "has_api_key": bool(os.environ.get("OPENAI_API_KEY"))}) + "\\n")
+                          "has_api_key": bool(os.environ.get("OPENAI_API_KEY")),
+                          "codex_api_key": os.environ.get("CODEX_API_KEY"),
+                          "openai_api_key": os.environ.get("OPENAI_API_KEY")}) + "\\n")
 mode_file = root / "codex-mode.txt"
 mode = mode_file.read_text(encoding="utf-8") if mode_file.exists() else "ok"
 if mode != "resume-stale" or "resume" in args:
@@ -168,6 +170,38 @@ def test_provider_model_and_effort_resolution(tmp_path, capsys):
         else:
             assert configured[configured.index("-c") + 1] == "model_reasoning_effort=default-effort"
             assert overridden[overridden.index("-c") + 1] == "model_reasoning_effort=Y"
+
+
+def codex_calls(tmp: Path) -> list[dict]:
+    path = tmp / "codex.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def write_models(tmp: Path, extra: str = "") -> None:
+    (tmp / "config.toml").write_text(
+        '[providers.anthropic]\nmodel = "test-claude"\n'
+        '[providers.openai]\nmodel = "test-codex"\n' + extra,
+        encoding="utf-8",
+    )
+
+
+def test_codex_api_credit_receives_codex_api_key_and_subscription_strips_it(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    write_models(tmp_path)
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("REVIEW_RUN_OPENAI_API_KEY", "sample-openai-key")
+    monkeypatch.setenv("CODEX_API_KEY", "parent-codex-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "parent-openai-key")
+    assert run_mock_review(tmp_path, "--provider", "openai", "--billing", "api-only") == 0
+    capsys.readouterr()
+    assert run_mock_review(tmp_path, "--provider", "openai", "--billing", "sub-only") == 0
+    capsys.readouterr()
+    api_call, sub_call = codex_calls(tmp_path)
+    assert (api_call["codex_api_key"], api_call["openai_api_key"]) == ("sample-openai-key", "sample-openai-key")
+    assert (sub_call["codex_api_key"], sub_call["openai_api_key"]) == (None, None)
 
 
 def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys, monkeypatch):

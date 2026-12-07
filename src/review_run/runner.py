@@ -436,10 +436,12 @@ def _invoke_openai(
         home_dir = cfg.review_dir / ".review-home" / "openai"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CODEX_HOME"] = str(home_dir)
+        # codex exec reads CODEX_API_KEY; OPENAI_API_KEY is kept for older Codex versions.
+        env["CODEX_API_KEY"] = api_key
         env["OPENAI_API_KEY"] = api_key
     else:
-        env.pop("OPENAI_API_KEY", None)
-        env.pop(cfg.openai_key_env, None)
+        for name in ("CODEX_API_KEY", "OPENAI_API_KEY", cfg.openai_key_env):
+            env.pop(name, None)
 
     cmd = [
         cfg.codex_cmd, "exec",
