@@ -42,13 +42,14 @@ review-run の Anthropic の経路が実際に動き、利用者が決めたモ�
 - R7: CLI の起動の失敗（OSError）は、その試行の失敗として記録し、次の候補へ進む。
 - R8: Codex の出力は試行ごとの一時ファイルへ書き、その試行が書いたものだけを読む。
 - R9: Codex の resume は `codex exec -m … -c … -s read-only -C <repo> resume <ID> -o … -` の形で呼ぶ。
-- R10: `--resume <SESSION_ID>` の ID が review-dir の `round-*.meta.json` にあれば、その provider と枠の候補でだけ resume する。なく、provider が1つに固定されていれば、その provider の候補で resume する。なく、provider が `auto` なら exit 64。`--resume`（latest）は今と同じく、provider と枠が一致する候補でだけ resume する。
-- R11: 試行ごとに `{provider, billing_tier, model, effort, mode, outcome, reason_code, cli_exit_code}` を記録する（mode は `fresh`・`resume`・`null`。outcome は `skipped`・`failed`・`succeeded`）。候補から外したものも `skipped` として記録する。resume の失敗の後の白紙の試行は、別の1件として記録する。
+- R10: `--resume <SESSION_ID>` の ID を、review-dir の `round-*.meta.json` と `latest.meta.json` から探す。見つかれば、その (provider, 枠) の候補を先頭に置いて、その候補でだけ resume し、再レビューのプロンプトの比較の基準（前回の SHA・spec_bindings・前回の結果）にもその meta を使う。見つからず、provider が1つに固定されていれば、その provider の候補で resume する（比較の基準は今と同じく `latest.meta.json`）。見つからず、provider が `auto` なら exit 64。`--resume`（latest）は今と同じく、provider と枠が一致する候補でだけ resume する。
+- R11: 試行ごとに `{provider, billing_tier, model, effort, mode, outcome, reason_code, cli_exit_code}` を記録する（mode は `fresh`・`resume`・`null`。outcome は `skipped`・`failed`・`succeeded`）。候補から外したものも `skipped` として記録する。resume の試行が失敗して同じ候補で白紙の試行をするときは、`mode: resume` の失敗（reason_code はその失敗の本当の原因）と `mode: fresh` の試行の2件として記録する。
 - R12: 標準出力の要約と `round-N.meta.json` に、`attempts`・`fallback`・`fallback_reason`・`model`・`effort` を出す。`fallback` は、最優先の経路（設定と引数が許す候補の先頭。API キーがない・circuit が開いているために外した候補も含む）以外で結果を得たとき、または resume の失敗の後に白紙で結果を得たときに true。
 - R13: フォールバックしたときは、標準エラーに `review-run: WARNING: fallback <provider>/<tier> -> <provider>/<tier> (<reason_code>)` の1行を出す。標準出力は JSON だけのまま。
-- R14: 標準出力・meta・circuit のファイルには、子プロセスの stdout・stderr の生の文字列を残さない。理由は決まった `reason_code` で残す。生の詳細は、既知の秘密の値（解決した API キー）を伏せ、制御文字を除き、1行・200文字以内にして、標準エラーにだけ出す。
+- R14: 標準出力・meta・failed-runs・circuit のファイルには、レビュアーの CLI（claude・codex）の stdout・stderr の生の文字列を残さない。理由は決まった `reason_code` で残す。生の詳細は、既知の秘密の値（解決した API キー）を伏せ、制御文字を除き、1行・200文字以内にして、標準エラーにだけ出す。`status` は circuit のファイルの `reason` を表示しない（旧版が保存した生の理由も表示しない）。use-workbench・spec-dock・validate-review.py の出力の扱いは対象外（今のまま）。
 - R15: すべての候補が失敗したとき（exit 20）は、要約に `attempts` を出し、`<review-dir>/failed-runs/<UTC時刻>-<短いID>.json` に attempts を保存する。round の番号と `latest.meta.json` は進めない。
-- R16: `latest.meta.json` は、外部の検証が exit 0 か 10 のとき、または `--no-validate` のときだけ更新する。`--no-validate` のときは meta に `validated: false` を書く。
+- R16: `latest.meta.json` は、外部の検証が exit 0 か 10 のとき、または `--no-validate` のときだけ更新する。meta には `validation_exit_code`（検証の終了コード。`--no-validate` のときは null）を書く。`--output` に既にあるファイルを指定したときは、CLI を起動せず exit 64（前の結果を上書きしない）。
+- R20: 入力の誤り（exit 64）の判定は、枠の不足（exit 3）の判定より先に行う。不正な設定で `review-run status` を実行したときも exit 64 と JSON の誤りを返し、Python の例外で終わらない。
 - R17: 前回の P0/P1 の引き継ぎは、`priority` が整数の 0・1、文字列の `"P0"`・`"P1"`、`severity` が `"P0"`・`"P1"` の指摘を拾う。
 - R18: `review-run status` は、provider ごとに解決したモデルと effort（設定ファイルの値）を表示する。circuit の情報は、生の理由の文字列を表示しない。
 - R19: `config.example.toml` と README に、provider ごとの設定、`--model` の意味、フォールバックの記録を書く。version を 0.1.1 にする。
@@ -75,14 +76,15 @@ review-run の Anthropic の経路が実際に動き、利用者が決めたモ�
 - AC8: 存在しない CLI のパスを渡しても例外で落ちず、`cli_launch_failed` として記録されて次の候補へ進む。（R7）
 - AC9: 前の試行が出力先に古い JSON を残しても、出力を書かずに exit 0 で終わる Codex の試行は失敗になる。（R8）
 - AC10: Codex の resume の引数で、`-s`・`-C` が `resume` より前にある。（R9）
-- AC11: 既知の session ID は所属の provider・枠でだけ resume し、未知の ID は provider 固定ならその provider で resume、auto なら exit 64。（R10）
+- AC11: 既知の session ID は所属の provider・枠の候補を先頭にしてその候補でだけ resume し、プロンプトの前回の SHA がその meta の値になる。未知の ID は provider 固定ならその provider で resume、auto なら exit 64。（R10）
 - AC12: Anthropic の API の枠がクォータで失敗し、別の経路で成功すると、要約と meta に `fallback: true`・`fallback_reason: "quota_exhausted"` と全試行の `attempts` が出て、標準エラーに WARNING の1行が出て、標準出力は1つの JSON として読める。最初の候補で成功すると `fallback: false`。（R11〜R13）
 - AC13: mock の CLI が API キーと複数行の文字列を stderr に出して失敗しても、標準出力・meta・failed-runs・circuit のファイルにそのキーと生の文字列がない。（R14）
 - AC14: すべての候補が失敗すると exit 20 で、要約に `attempts` があり、`failed-runs/` に1件増え、`latest.meta.json` と round の番号は変わらない。（R15）
-- AC15: 外部の検証が exit 20 のとき `latest.meta.json` は更新されない。exit 10 のときは更新される。`--no-validate` のときは更新され `validated: false`。（R16）
+- AC15: 外部の検証が exit 20 のとき `latest.meta.json` は更新されない。exit 10 のときは更新される。`--no-validate` のときは更新され `validation_exit_code: null`。既にあるファイルを `--output` に指定すると exit 64 で、そのファイルは変わらない。（R16）
+- AC20: 未知の ID・auto と、api-only・キーなしが重なると exit 64。`[providers.anthropic] model = 1` の設定で `status` が exit 64。resume の試行が `cli_launch_failed` で失敗して白紙で成功すると、attempts に `mode: resume`/`cli_launch_failed` と `mode: fresh`/`succeeded` の2件があり `fallback: true`。（R11、R20）
 - AC16: spec・code（整数の `priority`）と quality-gate（`severity`）の P0/P1 が、白紙の起動の引き継ぎに入る。（R17）
 - AC17: `status` に provider ごとのモデルと effort が出て、circuit の生の理由が出ない。（R18）
-- AC18: 実際の `claude` CLI（haiku、サブスクリプションの枠）で、契約の実物の quality-gate の schema を使った review-run の実行が、CLI の段階で成功する（`structured_output` を得る）。（R1、実 CLI）
+- AC18: 実際の `claude` CLI（haiku、サブスクリプションの枠）で、契約の実物の quality-gate の schema を使った、作業ツリーのコード（`uv run --project <repo> review-run`。導入済みの版ではない）の実行が、CLI の段階で成功する（`structured_output` を得る）。（R1、実 CLI）
 - AC19: README・`config.example.toml`・version が更新されている。（R19）
 
 ## 制約・前提
