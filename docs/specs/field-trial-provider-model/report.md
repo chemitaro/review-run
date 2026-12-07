@@ -31,9 +31,16 @@ ID: "field-trial-provider-model"
 区切りなし。
 
 ## 最終品質ゲート
-（未）
+- 合格したコミット: `d7bad6a79883e42b38240bbcf0ea2e4c6263761a`（2回目の試行で合格。上限は2回）。開始のコミット: `b10815d`。
+- closure: `.workbench/final-quality-gate/fqg-field-trial-provider-model/closure.md`
+- レビューのレーン（Claude quality-gate-reviewer、Opus 5.5 / medium。導入済みの review-run 0.1.0 は直す対象の P1 を持つため、サブエージェントを直接起動）: 1回目 pass（P3×1）、2回目 pass（指摘 0）。
+- 2人目（ChatGPT Strict のコードレビュー、Latest / Extra High、モデルの選択の証拠は verified）: 1回目 fail（P1×1 = 大文字小文字を区別しない FS で latest.meta.json の保護を迂回できる、P2×2 = NaN を含む schema、review-dir の外の latest.json まで拒む）。3件とも手元で確かめて `d7bad6a` で修正。2回目 pass（P2×2）。
+- テストのレーン（2回目、`d7bad6a`）: `uvx pytest -q tests` exit 0（20 passed）、`ruff check src tests` exit 0、AC18 の実 CLI の試験（`ac18.sh`、`uvx --no-cache --from <repo>` で作業ツリーのコード、haiku、サブスクリプションの枠、契約の実物の schema）exit 0。
+- 残る P2（情報。今回は直さない）: (1) `--billing sub-only` でも両方の API キーを解決するため、読めない `.env` があると例外で落ちる（runner.py:626-630、config.parse_dotenv）。(2) `[defaults].effort` などの設定値の前後の空白を除かなくなった（config.py:102-103）。
 
 ## 逸脱と判断
+- AC18 の試験の起動は、計画の `uv run --project` ではなく `uvx --no-cache --from <repo>` にした（`uv run` が範囲外の `uv.lock` をリポジトリに作るため。作業ツリーのコードを使う点は同じ）。判断: タスク担当、2026-12-07。
+- 仕様レビューと最終品質ゲートの Claude のレビュアーは、導入済みの review-run（0.1.0）が P1 で Anthropic の経路を使えないため、手順のフォールバックでサブエージェントを直接起動した。判断: タスク担当、2026-12-07。
 - S2 の候補計画は除外理由も保持した順序付きのリストとした。実行対象が除外された場合も経路の順序を後続ステップで参照できる。
 - S3 の明示 ID は R10 に従い `round-*.meta.json` と `latest.meta.json` を検索する。所属が provider または billing の指定で許可されない場合は exit 64 とした。
 - S3 の AC20 は `unittest.mock` で resume の呼び出しだけに `OSError` を起こし、白紙の試行が成功する場合を確認した。
