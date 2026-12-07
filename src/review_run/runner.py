@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -341,15 +342,18 @@ def _invoke_anthropic(
     if resume_session_id:
         cmd.extend(["--resume", resume_session_id])
 
-    proc = subprocess.run(
-        cmd,
-        input=prompt,
-        cwd=str(cfg.repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            cwd=str(cfg.repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
@@ -376,7 +380,6 @@ def _invoke_openai(
     cfg: RunConfig,
     candidate: Candidate,
     prompt: str,
-    output_path: Path,
     resume_session_id: str | None,
 ) -> InvokeResult:
     env = os.environ.copy()
@@ -393,57 +396,39 @@ def _invoke_openai(
         env.pop("OPENAI_API_KEY", None)
         env.pop(cfg.openai_key_env, None)
 
+    cmd = [
+        cfg.codex_cmd, "exec",
+        "-m", candidate.model,
+        "-c", f"model_reasoning_effort={candidate.effort}",
+        "-s", "read-only",
+        "-C", str(cfg.repo_root),
+    ]
     if resume_session_id:
-        cmd = [
-            cfg.codex_cmd,
-            "exec",
-            "resume",
-            resume_session_id,
-            "-m",
-            candidate.model,
-            "-c",
-            f"model_reasoning_effort={candidate.effort}",
-            "-s",
-            "read-only",
-            "-C",
-            str(cfg.repo_root),
-            "-o",
-            str(output_path),
-            "-",
-        ]
-    else:
-        cmd = [
-            cfg.codex_cmd,
-            "exec",
-            "-m",
-            candidate.model,
-            "-c",
-            f"model_reasoning_effort={candidate.effort}",
-            "-s",
-            "read-only",
-            "-C",
-            str(cfg.repo_root),
-            "-o",
-            str(output_path),
-            "-",
-        ]
+        cmd.extend(["resume", resume_session_id])
+    with tempfile.TemporaryDirectory(prefix="review-run-codex-") as tmpdir:
+        output_path = Path(tmpdir) / "output.json"
+        cmd.extend(["-o", str(output_path), "-"])
+        try:
+            proc = subprocess.run(
+                cmd, input=prompt, cwd=str(cfg.repo_root), env=env,
+                capture_output=True, text=True, check=False,
+            )
+        except OSError as exc:
+            return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
+        if proc.returncode == 0:
+            try:
+                raw_out = output_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                raw_out = proc.stdout
+            except (OSError, ValueError) as exc:
+                return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail=str(exc))
 
-    proc = subprocess.run(
-        cmd,
-        input=prompt,
-        cwd=str(cfg.repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
             reason_code=classify_failure(combined_err), cli_exit_code=proc.returncode, detail=combined_err,
         )
 
-    raw_out = output_path.read_text(encoding="utf-8") if output_path.is_file() else proc.stdout
     payload = _extract_json_object(raw_out)
     if not isinstance(payload, dict):
         return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail=raw_out)
@@ -460,12 +445,32 @@ def _invoke_openai(
 
 
 def find_session_meta(review_dir: Path, session_id: str) -> dict[str, Any]:
-    paths = [review_dir / "latest.meta.json", *sorted(review_dir.glob("round-*.meta.json"), reverse=True)]
-    for path in paths:
+    def round_number(path: Path) -> int:
+        match = re.fullmatch(r"round-(\d+)\.meta\.json", path.name)
+        return int(match.group(1)) if match else -1
+
+    rounds = sorted(review_dir.glob("round-*.meta.json"), key=round_number, reverse=True)
+    for path in [review_dir / "latest.meta.json", *rounds]:
         meta = load_meta(path)
         if meta.get("session_id") == session_id:
             return meta
     return {}
+
+
+def resolve_resume(
+    cfg: RunConfig, prev_meta: dict[str, Any], candidate: Candidate, explicit_owner: tuple[str, str] | None,
+) -> str | None:
+    if not cfg.resume_target:
+        return None
+    route = (candidate.provider, candidate.billing_tier)
+    if cfg.resume_target == "latest":
+        if route == (prev_meta.get("provider"), prev_meta.get("billing_tier")):
+            session_id = prev_meta.get("session_id")
+            return str(session_id) if session_id else None
+        return None
+    if explicit_owner is None or route == explicit_owner:
+        return cfg.resume_target
+    return None
 
 
 def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any]) -> list[Candidate]:
@@ -513,14 +518,29 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     except RuntimeError as exc:
         return 64, {"ok": False, "error": str(exc)}
 
-    prev_meta = load_latest_meta(cfg.review_dir)
+    latest_meta = load_latest_meta(cfg.review_dir)
+    prev_meta = latest_meta
+    explicit_owner = None
     if cfg.resume_target and cfg.resume_target != "latest":
-        if not find_session_meta(cfg.review_dir, cfg.resume_target) and cfg.provider == "auto":
+        session_meta = find_session_meta(cfg.review_dir, cfg.resume_target)
+        if session_meta:
+            provider, tier = session_meta.get("provider"), session_meta.get("billing_tier")
+            if (
+                provider not in ("anthropic", "openai")
+                or cfg.provider not in ("auto", provider)
+                or tier not in ("api_credit", "subscription")
+                or (cfg.billing == "api-only" and tier != "api_credit")
+                or (cfg.billing == "sub-only" and tier != "subscription")
+            ):
+                return 64, {"ok": False, "error": "resume session owner is incompatible with --provider or --billing"}
+            explicit_owner = (provider, tier)
+            prev_meta = session_meta
+        elif cfg.provider == "auto":
             return 64, {"ok": False, "error": "unknown resume session ID; specify a provider"}
     if cfg.output_path:
         output_path = cfg.output_path.resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        round_num = int(prev_meta.get("round") or 0) + 1
+        round_num = int(latest_meta.get("round") or 0) + 1
     else:
         round_num, output_path = next_round_output(cfg.review_dir)
 
@@ -542,6 +562,8 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         return 20, {"ok": False, "error": str(exc)}
 
     candidates = plan_attempts(cfg, prev_meta)
+    if explicit_owner is not None:
+        candidates.sort(key=lambda c: (c.provider, c.billing_tier) != explicit_owner)
     skipped = [c.record(None, "skipped", c.skip_reason, None) for c in candidates if c.skip_reason]
     if all(c.model is None for c in candidates):
         return 64, {"ok": False, "error": "no model configured for the permitted providers", "attempts": skipped}
@@ -560,21 +582,8 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         if candidate.skip_reason:
             continue
         provider, tier = candidate.provider, candidate.billing_tier
-        can_resume = False
-        resume_sid: str | None = None
-        if cfg.resume_target == "latest":
-            if (
-                bool(prev_meta.get("session_id"))
-                and prev_meta.get("provider") == provider
-                and prev_meta.get("billing_tier") == tier
-            ):
-                can_resume = True
-                resume_sid = str(prev_meta["session_id"])
-        elif cfg.resume_target:
-            # Explicit session_id supplied via --resume <session_id>
-            can_resume = True
-            resume_sid = cfg.resume_target
-
+        resume_sid = resolve_resume(cfg, prev_meta, candidate, explicit_owner)
+        can_resume = resume_sid is not None
         mode = "resume" if can_resume else "fresh"
         while True:
             include_prior = not can_resume and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
@@ -585,7 +594,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             if provider == "anthropic":
                 result = _invoke_anthropic(cfg, candidate, prompt, schema_text, resume_sid)
             else:
-                result = _invoke_openai(cfg, candidate, prompt, output_path, resume_sid)
+                result = _invoke_openai(cfg, candidate, prompt, resume_sid)
             attempts.append(candidate.record(
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,
@@ -606,10 +615,6 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         if tier == "api_credit" and result.reason_code == "quota_exhausted":
             trip_circuit(provider, result.reason_code)
             continue
-        # If API credit failed due to missing binary or auth error, still allow next candidate in auto mode
-        if cfg.billing == "auto":
-            continue
-        break
 
     if payload is None:
         return 20, {"ok": False, "error": "review execution failed: all candidates failed", "attempts": attempts}

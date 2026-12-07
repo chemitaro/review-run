@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_DIR))
@@ -118,7 +119,13 @@ root = Path(__file__).parent
 with (root / "codex.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps({"args": args, "prompt_full": prompt,
                           "has_api_key": bool(os.environ.get("OPENAI_API_KEY"))}) + "\\n")
-Path(args[args.index("-o") + 1]).write_text('{"verdict":"pass","findings":[]}', encoding="utf-8")
+mode_file = root / "codex-mode.txt"
+mode = mode_file.read_text(encoding="utf-8") if mode_file.exists() else "ok"
+if mode != "resume-stale" or "resume" in args:
+    Path(args[args.index("-o") + 1]).write_text('{"verdict":"pass","findings":[]}', encoding="utf-8")
+if mode == "resume-stale" and "resume" in args:
+    sys.stderr.write("resume rejected\\n")
+    sys.exit(1)
 """,
         encoding="utf-8",
     )
@@ -208,6 +215,120 @@ def test_status_resolves_settings_without_legacy_circuit_reason(tmp_path, capsys
         assert run_mock_review(tmp_path, "--billing", "api-only") == 64
         assert json.loads(capsys.readouterr().out)["ok"] is False
     assert not (tmp_path / "calls.jsonl").exists()
+
+
+def test_launch_failure_reaches_next_provider_for_fixed_billing(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    for provider in ("ANTHROPIC", "OPENAI"):
+        monkeypatch.setenv(f"REVIEW_RUN_{provider}_API_KEY", "mock-key")
+    for billing in ("sub-only", "api-only"):
+        assert run_mock_review(
+            tmp_path, "--billing", billing, "--model", "test",
+            "--claude-cmd", str(tmp_path / "missing-claude"),
+        ) == 0
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["provider"] == "openai"
+        assert [(a["provider"], a["reason_code"], a["cli_exit_code"]) for a in summary["attempts"]] == [
+            ("anthropic", "cli_launch_failed", None), ("openai", None, 0),
+        ]
+
+
+def test_codex_resume_command_and_isolated_output(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    (tmp_path / "codex-mode.txt").write_text("resume-stale", encoding="utf-8")
+    assert run_mock_review(
+        tmp_path, "--provider", "openai", "--billing", "sub-only", "--model", "test",
+        "--resume", "unlisted",
+    ) == 20
+    summary = json.loads(capsys.readouterr().out)
+    assert [(a["mode"], a["reason_code"], a["cli_exit_code"]) for a in summary["attempts"]] == [
+        ("resume", "cli_failed", 1), ("fresh", "invalid_output", 0),
+    ]
+    resumed, fresh = [
+        json.loads(line)["args"]
+        for line in (tmp_path / "codex.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert resumed[:11] == [
+        "exec", "-m", "test", "-c", "model_reasoning_effort=medium",
+        "-s", "read-only", "-C", str(tmp_path), "resume", "unlisted",
+    ]
+    assert resumed[-3] == fresh[-3] == "-o"
+    resume_output, fresh_output = Path(resumed[-2]), Path(fresh[-2])
+    assert resume_output != fresh_output
+    assert not resume_output.exists()
+    assert not fresh_output.exists()
+    assert not list((tmp_path.parent / (tmp_path.name + "-review")).glob("round-*.json"))
+
+
+def test_explicit_resume_uses_matching_round_and_routes_only_to_owner(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    (tmp_path / "codex-mode.txt").write_text("resume-stale", encoding="utf-8")
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("REVIEW_RUN_ANTHROPIC_API_KEY", "dummy")
+    monkeypatch.delenv("REVIEW_RUN_OPENAI_API_KEY", raising=False)
+    review_dir = tmp_path.parent / (tmp_path.name + "-review")
+    review_dir.mkdir()
+    prior = review_dir / "round-1.json"
+    prior.write_text('{"findings":[{"priority":"P1","title":"matching result"}]}', encoding="utf-8")
+    owner = {
+        "provider": "openai", "billing_tier": "subscription", "session_id": "chosen-session",
+        "reviewed_sha": "matching-sha", "output_path": str(prior),
+    }
+    (review_dir / "round-1.meta.json").write_text(json.dumps(owner), encoding="utf-8")
+    latest = {**owner, "provider": "anthropic", "session_id": "different-session", "reviewed_sha": "latest-sha"}
+    (review_dir / "latest.meta.json").write_text(json.dumps(latest), encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--model", "test", "--resume", "chosen-session") == 0
+    summary = json.loads(capsys.readouterr().out)
+    executed = [a for a in summary["attempts"] if a["mode"]]
+    assert [(a["provider"], a["billing_tier"], a["mode"]) for a in executed] == [
+        ("openai", "subscription", "resume"), ("openai", "subscription", "fresh"),
+        ("anthropic", "api_credit", "fresh"),
+    ]
+    resume, fresh = [
+        json.loads(line)
+        for line in (tmp_path / "codex.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "matching-sha" in resume["prompt_full"] and "latest-sha" not in resume["prompt_full"]
+    assert "matching result" in fresh["prompt_full"]
+    assert "chosen-session" in resume["args"] and "chosen-session" not in fresh["args"]
+    claude = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))
+    assert claude["resume"] is None
+
+    for incompatible in (("--provider", "anthropic"), ("--billing", "api-only")):
+        assert run_mock_review(tmp_path, "--model", "test", "--resume", "chosen-session", *incompatible) == 64
+        assert "resume" in json.loads(capsys.readouterr().out)["error"]
+
+    (review_dir / "round-1.meta.json").unlink()
+    (review_dir / "latest.meta.json").write_text(json.dumps(owner), encoding="utf-8")
+    (tmp_path / "codex-mode.txt").write_text("ok", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--model", "test", "--resume", "chosen-session") == 0
+    assert json.loads(capsys.readouterr().out)["resumed"] is True
+
+
+def test_resume_launch_failure_is_recorded_before_fresh_success(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    real_run = subprocess.run
+
+    def fail_resume(cmd, **kwargs):
+        if "--resume" in cmd:
+            raise OSError("mock failed to launch")
+        return real_run(cmd, **kwargs)
+
+    with patch("review_run.runner.subprocess.run", side_effect=fail_resume):
+        assert run_mock_review(
+            tmp_path, "--model", "test", "--provider", "anthropic", "--billing", "sub-only",
+            "--resume", "unlisted",
+        ) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["resumed"] is False
+    assert [(a["mode"], a["outcome"], a["reason_code"], a["cli_exit_code"]) for a in summary["attempts"]] == [
+        ("resume", "failed", "cli_launch_failed", None), ("fresh", "succeeded", None, 0),
+    ]
 
 
 def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, capsys):
