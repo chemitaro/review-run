@@ -490,6 +490,44 @@ def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
     assert latest_path.read_bytes() == original
 
 
+def test_fresh_handoff_includes_only_prior_p0_p1_across_review_kinds(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    review_dir = tmp_path.parent / (tmp_path.name + "-review")
+    review_dir.mkdir()
+    prior_path = review_dir / "previous-result.json"
+    latest_path = review_dir / "latest.meta.json"
+    for kind in ("spec", "code", "quality-gate"):
+        latest_path.write_text(json.dumps({"kind": kind, "output_path": str(prior_path)}), encoding="utf-8")
+        if kind == "quality-gate":
+            findings = [
+                {"severity": "P0", "title": "first blocker"},
+                {"severity": "P1", "title": "second blocker"},
+                {"severity": "P2", "title": "non-blocking finding"},
+            ]
+        else:
+            findings = [
+                {"priority": 0, "title": "first blocker"},
+                {"priority": 1, "title": "second blocker"},
+                {"priority": "P1", "title": "legacy blocker"},
+                {"priority": 2, "title": "non-blocking finding"},
+                {"priority": True, "title": "invalid boolean priority"},
+            ]
+        prior_path.write_text(json.dumps({"findings": findings}), encoding="utf-8")
+        assert run_mock_review(
+            tmp_path, "--kind", kind, "--provider", "anthropic", "--billing", "sub-only",
+            "--model", "test", "--with-prior", "--no-validate",
+        ) == 0
+        capsys.readouterr()
+        calls = (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+        call = json.loads(calls[-1])
+        assert call["resume"] is None
+        assert "first blocker" in call["prompt_full"] and "second blocker" in call["prompt_full"]
+        assert "non-blocking finding" not in call["prompt_full"]
+        assert "invalid boolean priority" not in call["prompt_full"]
+        if kind != "quality-gate":
+            assert "legacy blocker" in call["prompt_full"]
+
+
 def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, capsys):
     schema = make_fake_contracts(tmp_path) / "schemas" / "spec-review.schema.json"
     contract = {

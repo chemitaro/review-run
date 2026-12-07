@@ -174,14 +174,22 @@ def load_meta(path: Path) -> dict[str, Any]:
 
 
 def extract_prior_summary(prev_result_path: Path | None) -> str:
-    if not prev_result_path or not prev_result_path.is_file():
+    if prev_result_path is None:
         return ""
-    try:
-        data = json.loads(prev_result_path.read_text(encoding="utf-8"))
-    except Exception:
-        return ""
-    findings = data.get("findings") or []
-    blockers = [f for f in findings if isinstance(f, dict) and str(f.get("priority", "")).upper() in ("P0", "P1")]
+    data = load_meta(prev_result_path)
+    findings = data.get("findings")
+    blockers = []
+    if isinstance(findings, list):
+        for finding in findings:
+            if not isinstance(finding, dict):
+                continue
+            priority = finding.get("priority")
+            if (
+                (type(priority) is int and priority in (0, 1))
+                or (isinstance(priority, str) and priority.upper() in ("P0", "P1"))
+                or finding.get("severity") in ("P0", "P1")
+            ):
+                blockers.append(finding)
     obligations = data.get("next_obligations") or []
     parts = []
     if blockers:

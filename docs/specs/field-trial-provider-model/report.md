@@ -21,7 +21,8 @@ ID: "field-trial-provider-model"
 | S1 | `0c3834e10c9e6409ec5509329db0e49374e9caed` | `uvx pytest -q tests -k top_level_schema`、`uvx pytest -q tests -k 'structured_output or invalid_contract'`、`uvx pytest -q tests`、`ruff check src tests` | Red で mock の schema 拒否と構造化出力なしの誤受理を再現。Green は pytest 5 passed（exit 0）、ruff 0件（exit 0）。 |
 | S2 | `f3079b6f9b17a3523c7b29b19e989e0ea6a16a53` | `uvx pytest -q tests -k provider_model_and_effort`、`uvx pytest -q tests`、`ruff check src tests`、固定モデル名を `rg` で検索 | Red で設定モデルが無視されることを確認。Green は pytest 8 passed（exit 0）、ruff 0件（exit 0）、固定モデル名なし（rg exit 1）。 |
 | S3 | `de111a80381f757faef8fc3f526699b499a589b3` | `uvx pytest -q tests -k launch_failure_reaches`、`uvx pytest -q tests -k codex_resume_command`、`uvx pytest -q tests -k explicit_resume_uses`、`uvx pytest -q tests`、`ruff check src tests` | Red で起動例外、古い出力の誤受理、所有経路以外での resume を再現。Green は pytest 12 passed（exit 0）、ruff 0件（exit 0）。 |
-| S4 | この行を追加したコミット | `uvx pytest -q tests -k 'quota_fallback_is_visible or test_resume_launch_failure'`、`uvx pytest -q tests -k failed_run_persists`、`uvx pytest -q tests -k 'latest_only_advances or explicit_output_collision'`、`uvx pytest -q tests`、`ruff check src tests` | Red で fallback・failed-runs・検証コードの欠落と出力の上書きを再現。Green は pytest 17 passed（exit 0）、ruff 0件（exit 0）。 |
+| S4 | `a2cda10792a250c267204cc2b8e0e3e9d3ebe9ab` | `uvx pytest -q tests -k 'quota_fallback_is_visible or test_resume_launch_failure'`、`uvx pytest -q tests -k failed_run_persists`、`uvx pytest -q tests -k 'latest_only_advances or explicit_output_collision'`、`uvx pytest -q tests`、`ruff check src tests` | Red で fallback・failed-runs・検証コードの欠落と出力の上書きを再現。Green は pytest 17 passed（exit 0）、ruff 0件（exit 0）。 |
+| S5 | この行を追加したコミット | `uvx pytest -q tests -k fresh_handoff`、`uvx pytest -q tests`、`uvx --python /opt/homebrew/bin/python3.11 pytest -q tests`、`ruff check src tests` | Red で整数の priority が欠落することを確認。Green は通常実行・Python 3.11 とも pytest 18 passed（各 exit 0）、ruff 0件（exit 0）。 |
 
 ## コードレビュー
 区切りなし。
@@ -35,3 +36,4 @@ ID: "field-trial-provider-model"
 - S3 の AC20 は `unittest.mock` で resume の呼び出しだけに `OSError` を起こし、白紙の試行が成功する場合を確認した。
 - S4 の meta は R16 に従い `validation_exit_code` を使用する。検証なしでは `null` とする。
 - S4 の `--output` は、出力本体か同名の `.meta.json`・`.check.json` が既に存在する場合、または stem が `latest` の場合に exit 64 とする。review-dir の `latest.meta.json` 自体も専用の出力先として予約する。
+- AC18 の実 CLI 試験と AC19 の文書・version は後続担当へ引き継ぐ。
