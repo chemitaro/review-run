@@ -30,7 +30,7 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt_in = sys.stdin.read()
+prompt_in = sys.stdin.buffer.read().decode("utf-8")
 mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
 rec = {{
     "args": args,
@@ -50,6 +50,12 @@ if "$schema" in json.loads(args[args.index("--json-schema") + 1]):
 
 if mode == "quota_fail_api" and rec["has_api_key"]:
     sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
+    sys.exit(1)
+
+if mode == "mutate-before-fallback":
+    changes = Path({str(mode_file.with_name('mutations.json'))!r})
+    for path, new_contents in json.loads(changes.read_text(encoding="utf-8")).items():
+        Path(path).write_text(new_contents, encoding="utf-8")
     sys.exit(1)
 
 if mode == "secret-failure":
@@ -147,7 +153,7 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+prompt = sys.stdin.buffer.read().decode("utf-8")
 root = Path(__file__).parent
 with (root / "codex.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps({"args": args, "prompt_full": prompt,
@@ -1115,6 +1121,110 @@ def test_document_binding_accepts_committed_file_and_content_pinned_external_sym
     meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
     assert [entry["bytes"] for entry in meta["spec_bindings"]] == [0, len(external.read_bytes())]
     assert "Externally pinned requirement" in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
+
+
+def test_delivery_preserves_inline_utf8_and_snapshots_binary(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    text = tmp_path / "text.md"
+    raw = b" lead \r\n`````\r\n  last \r\n"
+    text.write_bytes(raw)
+    binary = tmp_path / "binary.cue"
+    binary.write_bytes(b"\x80\x00\xff\n")
+    packet = write_packet(tmp_path / "packet.json", content_ref(text), content_ref(binary, "design"))
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    result = json.loads(capsys.readouterr().out)
+    prompt = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))["prompt_full"]
+    assert "``````\n" + raw.decode() + "\n``````" in prompt
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    inline, snapshot = meta["spec_bindings"]
+    assert inline["delivery"] == "inline"
+    assert snapshot["delivery"] == "snapshot"
+    snapshot_path = Path(snapshot["snapshot_path"])
+    assert snapshot_path.read_bytes() == binary.read_bytes()
+    assert str(snapshot_path) in prompt
+
+
+def test_delivery_uses_original_inputs_after_provider_fallback(tmp_path, capsys):
+    contracts = make_fake_contracts(tmp_path)
+    (contracts / "perspectives").mkdir()
+    (contracts / "perspectives" / "initial.md").write_text("First perspective", encoding="utf-8")
+    (contracts / "perspectives" / "edited.md").write_text("Different perspective", encoding="utf-8")
+    make_mock_codex(tmp_path)
+    document = tmp_path / "spec.md"
+    document.write_text("Original specification\n", encoding="utf-8")
+    campaign_obj = {
+        "repository": str(tmp_path), "active_perspectives": ["initial"],
+        "authority_paths": [{"path": str(document), "sha256": sha256(document.read_bytes()).hexdigest()}],
+    }
+    campaign = tmp_path / "campaign.json"
+    original_campaign = "\n" + json.dumps(campaign_obj, indent=2) + "\n "
+    campaign.write_text(original_campaign, encoding="utf-8")
+    packet = tmp_path / "packet.json"
+    original_packet = ' \n{"packet_version": 2, "objective": "Original objective"}\n '
+    packet.write_text(original_packet, encoding="utf-8")
+    (tmp_path / "mode.txt").write_text("mutate-before-fallback", encoding="utf-8")
+    (tmp_path / "mutations.json").write_text(json.dumps({
+        str(document): "Changed specification",
+        str(packet): '{"packet_version": 2, "objective": "Changed objective"}',
+        str(campaign): json.dumps({**campaign_obj, "active_perspectives": ["edited"]}),
+    }), encoding="utf-8")
+    assert run_mock_review(
+        tmp_path, "--kind", "quality-gate", "--packet", str(packet), "--campaign", str(campaign),
+        "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    result = json.loads(capsys.readouterr().out)
+    calls = codex_calls(tmp_path)
+    assert result["provider"] == "openai" and len(calls) == 1
+    prompt = calls[0]["prompt_full"]
+    assert original_packet in prompt and original_campaign in prompt
+    assert "Original specification\n" in prompt and "First perspective" in prompt
+    for changed in ("Changed objective", "Changed specification", "Different perspective"):
+        assert changed not in prompt
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    assert meta["spec_bindings"][0]["sha256"] == sha256(b"Original specification\n").hexdigest()
+
+
+def test_delivery_keeps_previous_round_snapshot(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    document = tmp_path / "spec.md"
+    results = []
+    for contents in (b"original\n" * 200, b"updated\n" * 200):
+        document.write_bytes(contents)
+        packet = write_packet(tmp_path / "packet.json", content_ref(document))
+        assert run_mock_review(
+            tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only",
+            "--model", "test", "--inline-limit-kb", "1",
+        ) == 0, capsys.readouterr()
+        summary = json.loads(capsys.readouterr().out)
+        meta = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+        snapshot = Path(meta["spec_bindings"][0]["snapshot_path"])
+        assert snapshot.read_bytes() == contents
+        assert snapshot.parent.name.startswith(f"round-{summary['round']}-")
+        results.append((snapshot, snapshot.stat().st_mtime_ns))
+    first, first_mtime = results[0]
+    second, _ = results[1]
+    assert first.parent != second.parent
+    assert first.read_bytes() == b"original\n" * 200
+    assert first.stat().st_mtime_ns == first_mtime
+
+
+def test_delivery_failure_cleans_partial_snapshot(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    documents = [tmp_path / "one.md", tmp_path / "two.md"]
+    for document in documents:
+        document.write_bytes(b"text\n" * 300)
+    packet = write_packet(tmp_path / "packet.json", *(content_ref(doc) for doc in documents))
+    open_path = Path.open
+
+    def fail_second_snapshot(path, *args, **kwargs):
+        if path.name == "02-spec-two.md":
+            raise OSError("test snapshot write failure")
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_second_snapshot)
+    assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error="test snapshot write failure", code=20)
 
 
 def make_mock_spec_dock(tmp_path, payload):

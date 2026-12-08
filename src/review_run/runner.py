@@ -22,7 +22,7 @@ from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import (
     BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, campaign_documents,
-    packet_documents, prepare_legacy_delivery, read_spec_input, read_strict_json, render_spec_section,
+    packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section,
 )
 
 
@@ -284,9 +284,13 @@ def load_prompt_file(filename: str) -> str:
 
 
 def load_active_perspectives(contract_dir: Path, campaign: LoadedInput) -> str:
-    persp_ids = campaign.obj.get("active_perspectives") or []
+    persp_ids = campaign.obj.get("active_perspectives")
+    if not isinstance(persp_ids, list):
+        return ""
     sections: list[str] = []
     for pid in persp_ids:
+        if not isinstance(pid, str) or not re.fullmatch(r"[a-z0-9-]+", pid):
+            continue
         pf = contract_dir / "perspectives" / f"{pid}.md"
         if pf.is_file():
             sections.append(f"### Perspective: {pid}\n{pf.read_text(encoding='utf-8').strip()}")
@@ -308,7 +312,12 @@ def build_prompt(
     method_file = method_path_for(cfg.contract_dir, cfg.kind)
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
     packet_text = packet.text if packet else ""
-    campaign_text = campaign.text if campaign else ""
+    campaign_sections = []
+    if campaign is not None:
+        campaign_sections.append(f"## Campaign JSON\n```json\n{campaign.text}\n```")
+        persp_text = load_active_perspectives(cfg.contract_dir, campaign)
+        if persp_text:
+            campaign_sections.append(f"## 有効な品質ゲート観点（active_perspectives）\n{persp_text}")
 
     response_note_info = None
     response_text = ""
@@ -349,6 +358,7 @@ def build_prompt(
             sections.append(spec_sec)
         if packet_text:
             sections.append(f"## 更新パケット\n{packet_text}")
+        sections.extend(campaign_sections)
         return "\n\n".join(sections), response_note_info
 
     # Fresh prompt: assembled entirely from Markdown files in src/review_run/prompts/ + review-contracts
@@ -366,13 +376,9 @@ def build_prompt(
 
     if method_file.is_file():
         sections.append(f"## 詳細契約メソッド ({method_file.name})\n{method_file.read_text(encoding='utf-8').strip()}")
-    if campaign is not None:
-        sections.append(f"## Campaign JSON\n```json\n{campaign_text.strip()}\n```")
-        persp_text = load_active_perspectives(cfg.contract_dir, campaign)
-        if persp_text:
-            sections.append(f"## 有効な品質ゲート観点（active_perspectives）\n{persp_text}")
+    sections.extend(campaign_sections)
     if packet_text:
-        sections.append(f"## レビューパケット\n{packet_text.strip()}")
+        sections.append(f"## レビューパケット\n{packet_text}")
     spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=False)
     if spec_sec:
         sections.append(spec_sec)
@@ -473,7 +479,7 @@ def _invoke_anthropic(
             cwd=str(cfg.repo_root),
             env=env,
             capture_output=True,
-            text=True, errors="replace",
+            encoding="utf-8", errors="replace",
             check=False,
         )
     except OSError as exc:
@@ -535,7 +541,7 @@ def _invoke_openai(
         try:
             proc = subprocess.run(
                 cmd, input=prompt, cwd=str(cfg.repo_root), env=env,
-                capture_output=True, text=True, errors="replace", check=False,
+                capture_output=True, encoding="utf-8", errors="replace", check=False,
             )
         except OSError as exc:
             return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
@@ -712,6 +718,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 raise InputError("--campaign is required for quality-gate review")
             refs = campaign_documents(campaign, cfg.repo_root)
         spec_docs = bind_documents(refs, cfg.repo_root, expected_sha)
+        prepare_delivery(spec_docs, cfg.review_dir, round_num, uuid4().hex[:12], cfg.inline_limit_bytes)
     except SpecInputError as exc:
         return 64, {"ok": False, "error": str(exc)}
     except BindingError as exc:
@@ -722,7 +729,6 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             output_path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             return 64, {"ok": False, "error": f"could not create output directory: {exc}"}
-    prepare_legacy_delivery(spec_docs, cfg.review_dir, cfg.inline_limit_bytes)
     digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
 
     key_envs = {"anthropic": cfg.anthropic_key_env, "openai": cfg.openai_key_env}

@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -256,15 +258,37 @@ def bind_documents(refs: list[DocumentRef], repo_root: Path, expected_sha: str) 
     return docs
 
 
-def prepare_legacy_delivery(docs: list[BoundDoc], review_dir: Path, inline_limit_bytes: int) -> None:
-    if sum(len(doc.data) for doc in docs) > inline_limit_bytes:
-        snap_dir = review_dir / "spec-snapshot"
-        snap_dir.mkdir(parents=True, exist_ok=True)
-        for idx, doc in enumerate(docs, 1):
+def prepare_delivery(
+    docs: list[BoundDoc], review_dir: Path, round_num: int, run_id: str, inline_limit_bytes: int,
+) -> None:
+    snapshot_all = sum(len(doc.data) for doc in docs) > inline_limit_bytes
+    snapshots = [(idx, doc) for idx, doc in enumerate(docs, 1) if snapshot_all or doc.text is None]
+    if not snapshots:
+        return
+    root = review_dir / "spec-snapshot"
+    snap_dir = root / f"round-{round_num}-{run_id}"
+    created_root = created_dir = False
+    try:
+        try:
+            root.mkdir()
+            created_root = True
+        except FileExistsError:
+            pass
+        snap_dir.mkdir()
+        created_dir = True
+        for idx, doc in snapshots:
             dest = snap_dir / f"{idx:02d}-{doc.ref.role}-{doc.real_path.name}"
-            dest.write_bytes(doc.data)
+            with dest.open("xb") as stream:
+                stream.write(doc.data)
             doc.delivery = "snapshot"
             doc.snapshot_path = dest
+    except OSError as exc:
+        if created_dir:
+            shutil.rmtree(snap_dir, ignore_errors=True)
+        if created_root:
+            with suppress(OSError):
+                root.rmdir()
+        raise BindingError(f"could not prepare specification snapshot: {exc}") from exc
 
 
 def render_spec_section(
@@ -275,22 +299,22 @@ def render_spec_section(
     if not docs:
         return ""
     prev_by_path = {b.get("path"): b.get("sha256") for b in (prev_bindings or []) if isinstance(b, dict)}
-    lines = ["## 参照仕様書（正本・SHA256自動固定）"]
+    lines = ["## 参照仕様書（正本・固定済み）"]
 
     for d in docs:
         if is_resuming and prev_by_path.get(d.ref.path) == d.sha256:
             lines.append(f"- `{d.ref.path}` ({d.ref.role}, sha256=`{d.sha256[:12]}`): 前回から変更なし（再掲省略）")
             continue
-        if d.delivery == "snapshot" and d.snapshot_path:
+        if d.snapshot_path is not None:
             lines.append(
-                f"- `{d.ref.path}` ({d.ref.role}, {len(d.data):,} bytes, sha256=`{d.sha256[:12]}`): "
-                f"大型ファイルのためローカルスナップショット `{d.snapshot_path}` を `Read` で参照してください。"
+                f"- `{d.ref.path}` ({d.ref.role}, {len(d.data)} bytes, sha256=`{d.sha256}`): "
+                f"ローカルのスナップショット `{d.snapshot_path}` を Read で読む（このファイルが根拠）"
             )
-        else:
-            content = d.real_path.read_text(encoding="utf-8", errors="replace").strip()
-            ext = d.real_path.suffix.lstrip(".") or "text"
+        elif d.text is not None:
+            longest = max((len(run) for run in re.findall(r"`+", d.text)), default=0)
+            fence = "`" * max(3, longest + 1)
             lines.append(
-                f"### [{d.ref.role}] `{d.ref.path}` (sha256: `{d.sha256[:12]}`)\n"
-                f"```{ext}\n{content}\n```"
+                f"### [{d.ref.role}] `{d.ref.path}` (sha256: `{d.sha256}`, {d.pin})\n"
+                f"{fence}\n{d.text}\n{fence}"
             )
     return "\n\n".join(lines)
