@@ -46,3 +46,11 @@ ID: "input-contract-0.2.0"
 
 ## 逸脱と判断
 - merge: agent。merge_permission: 本人が「今、このツールについてはあくまでもサブのツールであるため、私の承認なくあなたの方で品質ゲートクリアしているものについてはマージをしながら進めてください。」と述べた。日付 2026-12-08、出典：統括の会話（本人の指示）。対象は review-run の repository。plan.md の `merge: owner` の本文は変えず、この記録で上書きする。マージは統括が行う。
+
+## 切り替え（S11、2026-12-08）
+- 本人の了承：「実施してください。」（2026-12-08、統括の会話）。統括が実施した。
+- 事前の確認：手元で動いている review-run は無かった。切り替え前の版は `review-run 0.1.2`（0.1.3 は導入していなかった）。戻し方は `uv tool install --force "review-run @ git+https://github.com/chemitaro/review-run.git@720544f"`。
+- 入れ替え：`uv tool install --force "review-run @ git+https://github.com/chemitaro/review-run.git@215b50f4b5f55b415c8c13ea5f2938fb2820d2ce"`、`review-run --version` は `review-run 0.2.0`。
+- 単位 B：`~/.agents`（`chemitaro/agents`）で `chemitaro/review-run-0.2.0-consumers`（`1dc6da4`）を main に `--no-ff` でマージ（`6fdbbb6`）し、push した。main で3つの skill の `tests/skill-contract.test.py` が合格。
+- 単位 C：`~/.claude`（`chemitaro/.claude`）で `chemitaro/review-run-0.2.0-agents`（`16b7076`）を手元の main に `--no-ff` でマージ（`bcab358`）。main には本人の未 push のコミットが元からあるため、push はしていない。
+- 確認（AC22）：`review-run pin --doc requirement=… --doc design=… --doc plan=…`（docs/specs/input-contract-0.2.0/ の3文書、Git 管理のため sha256 なし）→ `review-run run --kind spec --model claude-opus-5-5 --effort medium`。exit 0、validated true、`round-1.check.json` は valid・pass（P0 0・P1 0・P2 1）、meta に `spec_binding_version: 2` と3件の binding。API の枠が circuit_open のため subscription で実行。結果は `.workbench/spec-review/s11-switch-check/`（Git の外）。
