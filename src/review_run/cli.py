@@ -33,16 +33,17 @@ EPILOG = """Configuration & environment variables (secret values are never print
   USE_WORKBENCH_SCRIPT              Override default ~/.agents/skills/use-workbench/scripts/use-workbench
 
 Exit codes (aligned with validate-review.py):
-  0   Review passed (zero P0/P1 findings and schema valid)
+  0   Review passed, or an unvalidated result was written with --no-validate
   10  Valid review failed (P0/P1 findings present; fix and re-run with --resume)
-  20  Mechanical or validation failure (invalid JSON, binding mismatch, or CLI error)
+  20  HEAD or document binding mismatch, reviewer execution failure, or invalid review result
   3   No available API credit when --billing api-only is set
   64  Usage or input error (missing specification documents, invalid inputs, unsafe workbench)
 
 Specification inputs and review artifacts
   spec and code require a JSON packet (packet_version 2) with at least one documents entry.
   quality-gate requires a campaign with authority_paths. An optional packet cannot list documents.
-  Use review-run pin to build the document list. Invalid inputs produce exit 64.
+  Use review-run pin to build the document list. Legacy document selection options return
+  exit 64 with migration instructions. Missing documents and invalid inputs also return exit 64.
   Anthropic uses a schema copy with top-level $schema and $id removed, conditionals removed, and missing
   types inferred. Validation uses the original contract. A schema that cannot be converted produces exit 64.
 
@@ -52,8 +53,12 @@ Specification inputs and review artifacts
   with the path, source, and SHA-256. The field is null when no note is included.
   Output files are round-<n>.json, round-<n>.meta.json, and round-<n>.check.json (when validated).
   With --output, .meta.json and .check.json replace the requested output's extension.
+  --no-validate reports validated: false and leaves latest.meta.json unchanged.
 
 Examples:
+  # Pin reviewed documents to the current commit or to their content hash
+  review-run pin --repo . --dir docs/specs/iss-123 --packet packet.json
+
   # Default (no --resume): always starts a FRESH reviewer session
   review-run run --kind spec --repo . --slug iss-123 --packet packet.json
 
