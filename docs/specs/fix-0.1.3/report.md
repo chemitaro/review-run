@@ -28,7 +28,21 @@ ID: "fix-0.1.3"
 区切りなし。
 
 ## 最終品質ゲート
+- 合格。合格したコミット `c22ccb42aa158c1b938918d94de3432d629593ad`（範囲 `720544f..c22ccb4`）。2026-12-08、1回目（attempt 01）で合格。
+- campaign：`.workbench/final-quality-gate/fix-0.1.3/campaign.json`（schema v2、`standard`、second_opinion `none`）。観点は `functional-correctness`・`requirements-closure`・`test-adequacy`・`compatibility-regression`（plan.md の `compatibility` をこの観点として扱った）。
+- レビュー：導入済みの `review-run` 0.1.2 の `run --kind quality-gate`（anthropic、Claude Opus 5.5 / medium、新しいセッション）。`attempts/01/review.json`、`validate-review.py --kind quality-gate` exit 0（pass、coverage 完了、P0 0・P1 0・P2 0・P3 0）。
+- テスト：`uvx pytest -q -rs tests` exit 0（77 件合格、skip なし）、`ruff check src tests` exit 0。`attempts/01/tests/manifest.json`、`validate-review.py --kind test-lane` exit 0。
+- 前後で HEAD と作業ツリー（clean）は変わっていない。
 
 ## リリース前の実機確認
+2026-12-08、合格コミット `c22ccb4` の作業ツリーで実施（AC18）。成果物は scratchpad と `.workbench` に置き、Git に入れていない。
+1. schema の変換：`spec-review`・`code-review`・`quality-gate` の3つで `to_anthropic_output_schema` を実行し、いずれも exit 0（1542・1674・6210 バイト）。
+2. `claude -p --model haiku --effort low --output-format json --json-schema ...`：3つとも exit 0、`is_error: false`（schema の拒否なし）。
+   - quality-gate は手順どおりのプロンプト（"Return any minimal object."）で `structured_output` あり。
+   - spec・code は同じプロンプトでは `is_error: false`・`subtype: success` だが、haiku が「40 文字の `reviewed_sha` が分からず、値を作れない」と答えて `structured_output` を返さなかった（StructuredOutput の道具は提示されており、schema は受理されている）。schema の受理だけを見る確認のため、プロンプトに `reviewed_sha`（HEAD の完全な SHA）とダミーの値で埋める旨を足して再実行し、2つとも `is_error: false`・`structured_output` あり。
+3. `uv run review-run run --kind spec --repo . --slug fix-0.1.3-release-check --spec-dir docs/specs/fix-0.1.3 --provider anthropic --billing sub-only --model claude-opus-5-5 --effort low`（`review-run 0.1.3`）：exit 0。`round-1.check.json` は `valid: true`（pass、P0 0・P1 0・P2 0・P3 1）。subscription の経路で fallback なし。requirement・design・plan などが仕様書として渡された（`spec_bindings`）。結果は `.workbench/spec-review/fix-0.1.3-release-check/`。
+- 判定：合格（20・64 なし、schema の拒否なし）。
 
 ## 逸脱と判断
+- AC18 の手順2で、spec・code はプロンプトを補って再実行した（上の記録）。原因はモデルが架空の SHA を作るのを拒んだことで、schema の拒否ではない。実装の修正は要らないと判断した。
+- `uv run` が作った追跡外の `uv.lock` は、実機確認の後に消した（この版では lock を管理しない）。
