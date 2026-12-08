@@ -36,5 +36,13 @@ ID: "input-contract-0.2.0"
 ## コードレビュー
 
 ## 最終品質ゲート
+- 合格（2026-12-08、1回目）。合格したコミット `e0674bfb4adacc30b4623a7180ffc4a488d0e306`（範囲 `8221893..e0674bf`、S0 の取り込み `153ff49` から S8 まで）。この記録は report.md だけを変える record-only コミットで追加した。
+- campaign `.workbench/final-quality-gate/input-contract-0.2.0/campaign.json`（`validate-review.py --kind campaign` exit 0）。観点 functional-correctness・requirements-closure・test-adequacy、second_opinion none。closure は同じディレクトリの `closure.md`。
+- レビュー: 導入済みの `review-run` 0.1.2 `--kind quality-gate`、Claude Opus 5.5 / medium（anthropic、API の枠が circuit_open のため subscription にフォールバック）、2人目なし。結果 `attempts/01/review.json`、検証 `review.check.json`（exit 0、coverage_complete、P0 0・P1 0・P2 1・P3 1）。レビュー前後の worktree digest は同じ（`fbcc3d00…`）。
+- テスト: `uvx pytest -q tests` exit 0（134件合格）、`ruff check src tests` exit 0。manifest の検証（`--kind test-lane`）exit 0。
+- P2（直さず、情報）: 未知の SESSION_ID を明示し provider を固定した `--resume <SID>` で、latest の記録を基準に文書本文を省略しうる（`src/review_run/runner.py:670-690`）。既定の `--resume` と provider auto では起きない。
+- P3（直さず、情報）: 配信の準備の後の起動前エラー（`--output` の作成失敗・モデル未設定・枠なし）で使われないスナップショットのディレクトリが残る（`runner.py:712-743`）。
+- 0.1.2 の review-run は版2の packet を読めないため、レビューの packet は 0.1.2 の YAML の形式で渡し、正本は campaign の authority_paths（requirement・design・plan と本人の決定 `review-run-fix-plan.md` の sha256 固定）にした。
 
 ## 逸脱と判断
+- merge: agent。merge_permission: 本人が「今、このツールについてはあくまでもサブのツールであるため、私の承認なくあなたの方で品質ゲートクリアしているものについてはマージをしながら進めてください。」と述べた。日付 2026-12-08、出典：統括の会話（本人の指示）。対象は review-run の repository。plan.md の `merge: owner` の本文は変えず、この記録で上書きする。マージは統括が行う。
