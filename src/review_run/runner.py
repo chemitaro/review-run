@@ -20,7 +20,10 @@ from uuid import uuid4
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
-from .spec_loader import SpecDoc, SpecInputError, read_spec_input, render_spec_section, resolve_spec_documents
+from .spec_loader import (
+    InputError, LoadedInput, SpecDoc, SpecInputError, campaign_documents, packet_documents, read_spec_input,
+    read_strict_json, render_spec_section, resolve_spec_documents,
+)
 
 
 @dataclass
@@ -284,14 +287,8 @@ def load_prompt_file(filename: str) -> str:
     return p.read_text(encoding="utf-8").strip()
 
 
-def load_active_perspectives(contract_dir: Path, campaign_path: Path | None) -> str:
-    if not campaign_path or not campaign_path.is_file():
-        return ""
-    try:
-        camp = json.loads(campaign_path.read_text(encoding="utf-8"))
-    except Exception:
-        return ""
-    persp_ids = camp.get("active_perspectives") or []
+def load_active_perspectives(contract_dir: Path, campaign: LoadedInput) -> str:
+    persp_ids = campaign.obj.get("active_perspectives") or []
     sections: list[str] = []
     for pid in persp_ids:
         pf = contract_dir / "perspectives" / f"{pid}.md"
@@ -308,12 +305,14 @@ def build_prompt(
     include_prior_handoff: bool,
     spec_docs: list[SpecDoc] | None = None,
     *,
+    packet: LoadedInput | None = None,
+    campaign: LoadedInput | None = None,
     explicit_response_text: str = "",
 ) -> tuple[str, dict[str, str] | None]:
     method_file = method_path_for(cfg.contract_dir, cfg.kind)
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
-    packet_text = cfg.packet_path.read_text(encoding="utf-8") if (cfg.packet_path and cfg.packet_path.is_file()) else ""
-    campaign_text = cfg.campaign_path.read_text(encoding="utf-8") if (cfg.campaign_path and cfg.campaign_path.is_file()) else ""
+    packet_text = packet.text if packet else ""
+    campaign_text = campaign.text if campaign else ""
 
     response_note_info = None
     response_text = ""
@@ -371,9 +370,9 @@ def build_prompt(
 
     if method_file.is_file():
         sections.append(f"## 詳細契約メソッド ({method_file.name})\n{method_file.read_text(encoding='utf-8').strip()}")
-    if campaign_text:
+    if campaign is not None:
         sections.append(f"## Campaign JSON\n```json\n{campaign_text.strip()}\n```")
-        persp_text = load_active_perspectives(cfg.contract_dir, cfg.campaign_path)
+        persp_text = load_active_perspectives(cfg.contract_dir, campaign)
         if persp_text:
             sections.append(f"## 有効な品質ゲート観点（active_perspectives）\n{persp_text}")
     if packet_text:
@@ -714,17 +713,18 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
 
     digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
     try:
+        packet = read_strict_json(cfg.packet_path, "packet") if cfg.packet_path is not None else None
+        refs = packet_documents(packet, cfg.kind)
+        campaign = read_strict_json(cfg.campaign_path, "campaign") if cfg.campaign_path is not None else None
+        if cfg.kind == "quality-gate":
+            if campaign is None:
+                raise InputError("--campaign is required for quality-gate review")
+            refs = campaign_documents(campaign, cfg.repo_root)
         spec_docs, resolved_scope_id = resolve_spec_documents(
             repo_root=cfg.repo_root,
             review_dir=cfg.review_dir,
-            spec_scope=cfg.spec_scope,
-            spec_dir=cfg.spec_dir,
-            authority_paths=cfg.authority_paths,
-            packet_path=cfg.packet_path,
-            campaign_path=cfg.campaign_path,
-            spec_dock_cmd=cfg.spec_dock_cmd,
+            refs=refs,
             inline_limit_bytes=cfg.inline_limit_bytes,
-            kind=cfg.kind,
         )
     except SpecInputError as exc:
         return 64, {"ok": False, "error": str(exc)}
@@ -777,6 +777,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 prompt, response_note_info = build_prompt(
                     cfg, expected_sha, prev_meta, is_resuming=can_resume,
                     include_prior_handoff=include_prior, spec_docs=spec_docs,
+                    packet=packet, campaign=campaign,
                     explicit_response_text=explicit_response_text,
                 )
             except SpecInputError as exc:

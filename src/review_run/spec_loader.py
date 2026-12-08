@@ -27,6 +27,137 @@ class SpecInputError(RuntimeError):
     pass
 
 
+class InputError(SpecInputError):
+    pass
+
+
+@dataclass(frozen=True)
+class LoadedInput:
+    type: str
+    path: Path
+    raw: bytes
+    text: str
+    obj: dict[str, Any]
+    sha256: str
+
+
+@dataclass(frozen=True)
+class DocumentRef:
+    role: str
+    path: str
+    sha256: str | None
+
+
+DOCUMENT_ROLES = frozenset({"requirement", "design", "plan", "spec", "decision", "authority"})
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def read_strict_json(path: Path, what: str) -> LoadedInput:
+    try:
+        if not path.is_file():
+            raise InputError(f"{what} is not a file: {path}")
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
+        obj = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise InputError(f"could not read {what} as UTF-8 JSON: {path}: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise InputError(f"{what} JSON must be an object: {path}")
+    return LoadedInput(what, path, raw, text, obj, hashlib.sha256(raw).hexdigest())
+
+
+def _check_packet_version(packet: LoadedInput) -> None:
+    version = packet.obj.get("packet_version")
+    if type(version) is not int or version != 2:
+        raise InputError(f"packet_version must be the integer 2: {packet.path}")
+
+
+def _valid_path(path: Any) -> bool:
+    return isinstance(path, str) and bool(path) and not any(char in path for char in "\r\n\0")
+
+
+def _valid_sha256(digest: Any) -> bool:
+    return isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+
+
+def packet_document_entries(entries: Any) -> list[DocumentRef]:
+    if not isinstance(entries, list):
+        raise InputError("documents must be an array")
+    refs = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise InputError("each documents entry must be an object")
+        extra_keys = entry.keys() - {"path", "role", "sha256"}
+        if extra_keys:
+            raise InputError(f"unknown documents keys: {', '.join(sorted(extra_keys))}")
+        path, role, digest = entry.get("path"), entry.get("role"), entry.get("sha256")
+        if not _valid_path(path):
+            raise InputError("documents path must be a nonempty string without line breaks")
+        if not isinstance(role, str) or role not in DOCUMENT_ROLES:
+            raise InputError(f"invalid documents role: {role!r}")
+        if "sha256" in entry and not _valid_sha256(digest):
+            raise InputError(f"invalid sha256 for documents path {path!r}")
+        refs.append(DocumentRef(role, path, digest))
+    return refs
+
+
+def packet_documents(packet: LoadedInput | None, kind: str) -> list[DocumentRef]:
+    if packet is None:
+        if kind != "quality-gate":
+            raise InputError(f"--packet is required for {kind} review")
+        return []
+    _check_packet_version(packet)
+    if "authority_paths" in packet.obj:
+        raise InputError("packet authority_paths is unsupported; use documents with role: decision or authority")
+    if kind == "quality-gate":
+        if "documents" in packet.obj:
+            raise InputError("quality-gate packet must not include documents; use campaign authority_paths")
+        return []
+    refs = packet_document_entries(packet.obj.get("documents"))
+    if not refs:
+        raise InputError("documents must contain at least one entry")
+    return refs
+
+
+def campaign_documents(campaign: LoadedInput, repo_root: Path) -> list[DocumentRef]:
+    repository = campaign.obj.get("repository")
+    try:
+        matches = _valid_path(repository) and Path(repository).resolve() == repo_root.resolve()
+    except (OSError, RuntimeError, ValueError):
+        matches = False
+    if not matches:
+        raise InputError(f"campaign repository does not match --repo: {campaign.path}")
+
+    entries = campaign.obj.get("authority_paths")
+    if not isinstance(entries, list) or not entries:
+        raise InputError(f"campaign authority_paths must be a nonempty array: {campaign.path}")
+    refs = []
+    for entry in entries:
+        if _valid_path(entry) and not entry.startswith("/") and ".." not in entry.split("/"):
+            refs.append(DocumentRef("authority", entry, None))
+        elif isinstance(entry, dict) and entry.keys() == {"path", "sha256"}:
+            path, digest = entry["path"], entry["sha256"]
+            if _valid_path(path) and path.startswith("/") and len(path) > 1 and _valid_sha256(digest):
+                refs.append(DocumentRef("authority", path, digest))
+                continue
+            raise InputError(f"campaign authority_paths requires an absolute path and SHA-256: {campaign.path}")
+        else:
+            raise InputError(f"invalid campaign authority_paths entry: {campaign.path}")
+    return refs
+
+
 def read_spec_input(path: Path, label: str) -> str:
     try:
         if not path.is_file():
@@ -212,19 +343,6 @@ def _yaml_packet_paths(
     return items
 
 
-def _packet_paths(repo_root: Path, packet_path: Path, *, strict: bool) -> list[tuple[str, Path, str | None]]:
-    text = read_spec_input(packet_path, "--packet")
-    try:
-        packet = json.loads(text)
-    except json.JSONDecodeError:
-        items = _yaml_packet_paths(repo_root, packet_path, text, strict)
-    else:
-        items = _json_packet_paths(repo_root, packet_path, packet, strict)
-    if strict and not items:
-        raise _packet_format_error(packet_path, "no documents or authority paths found")
-    return items
-
-
 def _has_document_content(path: Path) -> bool:
     try:
         with path.open(encoding="utf-8") as stream:
@@ -242,11 +360,9 @@ def resolve_spec_documents(
     spec_scope: str | None = None,
     spec_dir: Path | None = None,
     authority_paths: list[Path] | None = None,
-    packet_path: Path | None = None,
-    campaign_path: Path | None = None,
+    refs: list[DocumentRef] | None = None,
     spec_dock_cmd: str = "spec-dock",
     inline_limit_bytes: int = 120_000,
-    kind: str = "spec",
 ) -> tuple[list[SpecDoc], str | None]:
     """Resolve spec files, verify any expected sha256, and choose inline vs snapshot delivery."""
     raw_entries: list[tuple[str, Path, str | None]] = []
@@ -270,10 +386,8 @@ def resolve_spec_documents(
             raise SpecInputError(f"--spec-dir contains no specification files: {sdir}")
         raw_entries.extend(directory_entries)
 
-    if campaign_path is not None:
-        raw_entries.extend(_campaign_paths(repo_root, campaign_path))
-    if packet_path is not None:
-        raw_entries.extend(_packet_paths(repo_root, packet_path, strict=kind in ("spec", "code")))
+    if refs is not None:
+        raw_entries.extend((ref.role, repo_root / ref.path, ref.sha256) for ref in refs)
     for ap in authority_paths or []:
         p = ap if ap.is_absolute() else (repo_root / ap)
         raw_entries.append(("authority", p, None))
@@ -309,11 +423,6 @@ def resolve_spec_documents(
             size_bytes=size_bytes,
             delivery="inline",
         ))
-
-    if kind in ("spec", "code") and not any(_has_document_content(doc.real_path) for doc in docs):
-        raise SpecInputError(
-            f"no specification documents for {kind} review; provide a nonblank document via --spec-dir or packet documents"
-        )
 
     total_bytes = sum(d.size_bytes for d in docs)
     if total_bytes > inline_limit_bytes and docs:
