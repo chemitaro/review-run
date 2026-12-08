@@ -53,10 +53,6 @@ class RunConfig:
     anthropic_key_env: str
     openai_key_env: str
     env_file: Path | None = None
-    spec_scope: str | None = None
-    spec_dir: Path | None = None
-    authority_paths: list[Path] | None = None
-    spec_dock_cmd: str = "spec-dock"
     inline_limit_bytes: int = 120_000
     provider_billing: dict[str, str] = field(default_factory=dict)
     no_response_note: bool = False
@@ -852,7 +848,6 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "resume_requested": cfg.resume_target,
         "home_dir": result.home_dir,
         "reviewed_sha": expected_sha,
-        "spec_scope": None,
         "spec_bindings": [d.to_binding() for d in spec_docs],
         "response_note": response_note_info,
         "output_path": str(output_path),

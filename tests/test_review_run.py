@@ -1117,8 +1117,9 @@ def test_document_binding_accepts_committed_file_and_content_pinned_external_sym
     assert "Externally pinned requirement" in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
 
 
-def make_mock_spec_dock(tmp_path, payload, *, code=0):
-    script = tmp_path / "mock-spec-dock"
+def make_mock_spec_dock(tmp_path, payload):
+    tmp_path.mkdir(exist_ok=True)
+    script = tmp_path / "spec-dock"
     script.write_text(
         f"""#!/usr/bin/env python3
 import json, sys
@@ -1126,13 +1127,42 @@ from pathlib import Path
 with Path(__file__).with_suffix('.jsonl').open('a', encoding='utf-8') as log:
     log.write(json.dumps(sys.argv[1:]) + '\\n')
 print(json.dumps({payload!r}))
-if {code}:
-    print('scope lookup failed', file=sys.stderr)
-sys.exit({code})
 """, encoding="utf-8",
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     return script
+
+
+@pytest.mark.parametrize("retired", [
+    ("--spec-scope", "iss-00123"), ("--spec-dir", "spec"), ("--authority", "decision.md"),
+    ("--no-auto-spec",), ("--spec-dock-cmd", "spec-dock"), ("--spec-scope=",),
+])
+def test_retired_spec_flags_report_migration_before_config(tmp_path, capsys, monkeypatch, retired):
+    mock = make_mock_spec_dock(tmp_path, {})
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    (tmp_path / "config.toml").write_text("invalid TOML", encoding="utf-8")
+    flag = retired[0].removesuffix("=")
+    assert_spec_input_rejected(tmp_path, capsys, *retired, error=f"{flag} was removed in 0.2.0", with_spec=False)
+    assert not mock.with_suffix(".jsonl").exists()
+
+
+def test_packet_does_not_discover_spec_dock(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    spec_dock = tmp_path / "spec-dock"
+    spec_dock.mkdir()
+    (spec_dock / "requirement.md").write_text("Do not use this active scope", encoding="utf-8")
+    mock = make_mock_spec_dock(tmp_path / "bin", {"data": {"path": str(spec_dock)}})
+    monkeypatch.setenv("PATH", str(mock.parent) + os.pathsep + os.environ["PATH"])
+    explicit = tmp_path / "explicit.md"
+    explicit.write_text("Use this pinned text", encoding="utf-8")
+    packet = write_packet(tmp_path / "packet.json", content_ref(explicit))
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    assert not mock.with_suffix(".jsonl").exists()
+    prompt = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))["prompt_full"]
+    assert "Use this pinned text" in prompt
+    assert "Do not use this active scope" not in prompt
 
 
 @pytest.mark.parametrize(("source", "review_args", "include_note"), [
@@ -1197,8 +1227,9 @@ def test_release_help_explains_spec_inputs_and_outputs(capsys):
         main(["run", "--help"])
     assert exit_info.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
-    for text in ("spec and code require at least one nonblank specification document",
-                 "SpecDock automatic resolution is disabled", "--spec-scope is deprecated", "0.2.0",
+    for flag in ("--spec-scope", "--spec-dir", "--authority", "--no-auto-spec", "--spec-dock-cmd"):
+        assert flag not in help_text
+    for text in ("packet_version 2", "authority_paths", "review-run pin",
                  "exit 64", "--no-response-note", "round-<n>.check.json", "original contract"):
         assert text in help_text
 
