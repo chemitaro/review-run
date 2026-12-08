@@ -22,7 +22,7 @@ from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import (
     BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, campaign_documents,
-    packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section,
+    git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section,
 )
 
 
@@ -125,17 +125,6 @@ def save_failed_run(review_dir: Path, attempts: list[dict[str, Any]]) -> Path:
     path = failed_dir / f"{timestamp}-{uuid4().hex[:12]}.json"
     write_json(path, {"attempts": attempts}, exclusive=True)
     return path
-
-
-def git_head(repo_root: Path) -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def _reject_json_constant(constant: str) -> NoReturn:
@@ -651,9 +640,11 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
 
 def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     t0 = time.monotonic()
-    expected_sha = cfg.expected_sha or git_head(cfg.repo_root)
+    expected_sha = git_commit_oid(cfg.repo_root)
     if not expected_sha:
-        return 64, {"ok": False, "error": "could not determine expected_sha (pass --expected-sha or run inside Git repo)"}
+        return 64, {"ok": False, "error": "could not determine HEAD; --repo must be a Git worktree with a commit"}
+    if cfg.expected_sha is not None and git_commit_oid(cfg.repo_root, cfg.expected_sha) != expected_sha:
+        return 20, {"ok": False, "error": f"--expected-sha {cfg.expected_sha} does not match HEAD {expected_sha}"}
 
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
     try:
@@ -900,7 +891,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         except FileExistsError:
             return 64, {"ok": False, "error": f"output companion path already exists: {check_path}"}
 
-    if exit_code in (0, 10):
+    if cfg.validate and exit_code in (0, 10):
         write_json(latest_path, meta_record)
 
     summary = {
@@ -912,6 +903,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "output_path": str(output_path),
         "meta_path": str(meta_path),
         "check_path": str(check_path) if check_path else None,
+        "validated": cfg.validate,
         "duration_sec": duration_sec,
     }
     return exit_code, summary

@@ -204,6 +204,17 @@ def read_document(path: Path) -> bytes:
         raise InputError(f"could not read specification input: {path}: {exc}") from exc
 
 
+def git_commit_oid(repo_root: Path, revision: str = "HEAD") -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"],
+            cwd=repo_root, capture_output=True, encoding="ascii", errors="replace", check=False,
+        )
+    except (OSError, ValueError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 def read_git_blob(repo_root: Path, commit: str, path: str) -> tuple[str, bytes] | None:
     try:
         tree = subprocess.run(

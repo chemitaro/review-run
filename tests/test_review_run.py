@@ -117,6 +117,8 @@ def content_ref(path: Path, role: str = "spec") -> dict:
 
 
 def run_mock_review(tmp, *args, with_spec=True):
+    if not (tmp / ".git").exists():
+        commit_fixture(tmp)
     mode = tmp / "mode.txt"
     if not mode.exists():
         mode.write_text("ok", encoding="utf-8")
@@ -137,7 +139,6 @@ def run_mock_review(tmp, *args, with_spec=True):
         spec_args = [option, str(source)]
     return main([
         "run", "--kind", "spec", "--repo", str(tmp), "--review-dir", str(tmp.parent / (tmp.name + "-review")),
-        "--expected-sha", "current-sha",
         "--contract-dir", str(tmp / "contracts"),
         "--config", str(tmp / "config.toml"), "--env-file", str(tmp / ".env"),
         "--claude-cmd", str(claude), "--codex-cmd", str(tmp / "mock-codex"),
@@ -567,24 +568,27 @@ def test_latest_only_advances_after_accepted_validation(tmp_path, capsys):
     assert run_mock_review(tmp_path, *args, "--no-validate") == 0
     first = json.loads(capsys.readouterr().out)
     latest_path = Path(first["meta_path"]).with_name("latest.meta.json")
-    original = latest_path.read_bytes()
-    assert json.loads(original)["validation_exit_code"] is None
+    assert first["validated"] is False
+    assert not latest_path.exists()
 
     validator = contract_dir / "validate-review.py"
     for code in (20, 10, 0):
         validator.write_text(f'print(\'{{"exit_code": {code}}}\')\nraise SystemExit({code})\n', encoding="utf-8")
         assert run_mock_review(tmp_path, *args) == code
         result = json.loads(capsys.readouterr().out)
+        assert result["validated"] is True
         round_meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
         assert round_meta["validation_exit_code"] == code
         if code == 20:
-            assert latest_path.read_bytes() == original
+            assert not latest_path.exists()
         else:
             assert json.loads(latest_path.read_bytes()) == round_meta
 
+    original = latest_path.read_bytes()
     assert run_mock_review(tmp_path, *args, "--no-validate") == 0
-    assert json.loads(capsys.readouterr().out)["round"] == 5
-    assert json.loads(latest_path.read_bytes())["validation_exit_code"] is None
+    result = json.loads(capsys.readouterr().out)
+    assert result["round"] == 5 and result["validated"] is False
+    assert latest_path.read_bytes() == original
 
 
 def test_explicit_output_collision_never_launches_reviewer(tmp_path, capsys):
@@ -634,7 +638,7 @@ def test_latest_named_output_outside_review_dir_is_allowed(tmp_path, capsys):
 
 def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
     contract_dir = make_fake_contracts(tmp_path)
-    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test", "--no-validate")
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
     assert run_mock_review(tmp_path, *args) == 0
     result = json.loads(capsys.readouterr().out)
     latest_path = Path(result["meta_path"]).with_name("latest.meta.json")
@@ -648,7 +652,7 @@ def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
         "marker.touch()\n",
         encoding="utf-8",
     )
-    assert run_mock_review(tmp_path, *args) == 20
+    assert run_mock_review(tmp_path, *args, "--no-validate") == 20
     assert "digest changed" in json.loads(capsys.readouterr().out)["error"]
     assert latest_path.read_bytes() == original
 
@@ -772,6 +776,9 @@ def test_installed_contracts_convert_and_remain_unchanged(tmp_path, installed_co
         else:
             assert finding_items == {"$ref": "#/$defs/finding"}
 
+    commit_fixture(tmp_path)
+    with (tmp_path / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+        stream.write("\n/calls.jsonl\n")
     assert run_mock_review(
         tmp_path, "--contract-dir", str(directory), "--provider", "anthropic", "--billing", "sub-only",
         "--model", "test", "--no-validate",
@@ -1101,6 +1108,18 @@ def test_document_binding_rejects_invalid_evidence(tmp_path, capsys, scenario, c
     )
 
 
+@pytest.mark.parametrize("revision", ["previous-commit", "invalid-value"])
+def test_expected_sha_rejects_stale_or_invalid_revision(tmp_path, capsys, revision):
+    make_fake_contracts(tmp_path)
+    previous = commit_fixture(tmp_path)
+    head = commit_fixture(tmp_path)
+    assert previous != head
+    expected = previous if revision == "previous-commit" else revision
+    assert_spec_input_rejected(
+        tmp_path, capsys, "--expected-sha", expected, error=f"does not match HEAD {head}", code=20,
+    )
+
+
 def test_document_binding_accepts_committed_file_and_content_pinned_external_symlink(tmp_path, capsys):
     make_fake_contracts(tmp_path)
     committed = tmp_path / "empty.md"
@@ -1114,11 +1133,12 @@ def test_document_binding_accepts_committed_file_and_content_pinned_external_sym
         tmp_path / "packet.json", {"path": committed.name, "role": "design"}, content_ref(alias, "requirement"),
     )
     assert run_mock_review(
-        tmp_path, "--packet", str(packet), "--expected-sha", head,
+        tmp_path, "--packet", str(packet), "--expected-sha", head[:12],
         "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
     ) == 0, capsys.readouterr()
     result = json.loads(capsys.readouterr().out)
     meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    assert meta["reviewed_sha"] == head
     assert [entry["bytes"] for entry in meta["spec_bindings"]] == [0, len(external.read_bytes())]
     assert "Externally pinned requirement" in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
 

@@ -25,6 +25,7 @@ ID: "input-contract-0.2.0"
 | S2 | この行を追加したコミット | `uvx pytest -q --tb=no tests -k document_binding_rejects_invalid_evidence`、`uvx pytest -q tests`、`ruff check src tests` | Red で6件の見逃しを確認。Green は全体100件合格、ruff 合格。実 Git の blob、内容の固定、外部実体への symlink、0バイト、重複、未起動と成果物の不変を検証。AC7 の `real_path` の記録は S6 で検証する。 |
 | S3 | この行を追加したコミット | `uvx pytest -q --tb=no tests -k 'retired_spec_flags or packet_does_not_discover or release_help'`、`uvx pytest -q tests`、`ruff check src tests`、計画の廃止コードを対象にした2つの `rg` | Red で案内・help の旧挙動を確認。Green は全体107件合格、ruff 合格、検索の該当なし。廃止引数は設定より先に拒否し、モックの `spec-dock` は起動されない。 |
 | S4 | この行を追加したコミット | `uvx pytest -q --tb=short tests -k delivery_preserves_inline`、`uvx pytest -q tests`、`ruff check src tests` | Red で空白・改行の欠落と非 UTF-8 の置換を確認。Green は全体111件合格、ruff 合格。モック間の切り替えで初回の入力と観点を再利用し、スナップショットの保存・未上書き・失敗時の片付けを検証。 |
+| S5 | この行を追加したコミット | `uvx pytest -q --tb=short tests -k 'expected_sha_rejects or latest_only_advances'`、`uvx pytest -q tests`、`ruff check src tests` | Red で古い・無効な SHA の通過と `validated` の欠落を確認。Green は全体113件合格、ruff 合格。短縮 SHA は HEAD に解決し、未検証の実行は最新の記録を作成・更新しない。実物の digest を使うテストでは、モックの呼び出しログを fixture の `.git/info/exclude` に含めた。 |
 
 - U1 の実装で、Anthropic に渡す schema の変換、プロンプトの補強、入力の fail closed、`--no-response-note`、自動解決の停止、明示 `--spec-scope` の v2 パス解決と非推奨警告を確認した。仕様の修正が必要な食い違いはない。U1 は spec・code で非空白の文書を要求し、quality-gate は文書なしでも起動できる。0.2.0 では要件 R2・R3 と境界条件どおり、すべての kind で文書一覧を必須とし、0バイトの文書を受け付ける。
 - テストは作業ツリー内の `UV_TOOL_DIR` と共有の `UV_CACHE_DIR` を指定して実行した。既定のツール保存先は sandbox で書き込み不可だった。
