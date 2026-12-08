@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 import stat
@@ -11,6 +12,8 @@ import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_DIR))
@@ -658,12 +661,13 @@ def test_fresh_handoff_includes_only_prior_p0_p1_across_review_kinds(tmp_path, c
             assert "legacy blocker" in call["prompt_full"]
 
 
-def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, capsys):
+def test_anthropic_receives_converted_schema_and_codex_receives_none(tmp_path, capsys):
     schema = make_fake_contracts(tmp_path) / "schemas" / "spec-review.schema.json"
     contract = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "urn:test:review",
-        "$defs": {"value": {"type": "object", "$schema": "nested"}},
+        "$defs": {"value": {"pattern": "^a", "$schema": "nested"}},
+        "allOf": [{"if": {"const": "a"}, "then": {"const": "b"}}],
         "$ref": "#/$defs/value",
     }
     original = json.dumps(contract)
@@ -673,9 +677,149 @@ def test_anthropic_receives_only_top_level_schema_dialect_removed(tmp_path, caps
     assert code == 0, capsys.readouterr()
     call = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))
     args = call["args"]
-    del contract["$schema"]
-    assert json.loads(args[args.index("--json-schema") + 1]) == contract
+    delivered = json.loads(args[args.index("--json-schema") + 1])
+    assert delivered == {
+        "$defs": {"value": {"type": "string", "pattern": "^a", "$schema": "nested"}},
+        "$ref": "#/$defs/value",
+    }
+
+    make_mock_codex(tmp_path)
+    assert run_mock_review(tmp_path, "--provider", "openai", "--billing", "sub-only", "--model", "test") == 0
+    assert "--json-schema" not in codex_calls(tmp_path)[0]["args"]
     assert schema.read_text(encoding="utf-8") == original
+
+
+def schema_nodes(schema):
+    if not isinstance(schema, dict):
+        return
+    yield schema
+    for key in ("properties", "patternProperties", "$defs", "definitions"):
+        for child in schema.get(key, {}).values():
+            yield from schema_nodes(child)
+    for key in ("items", "contains", "additionalProperties", "propertyNames", "unevaluatedItems",
+                "unevaluatedProperties", "if", "then", "else", "not"):
+        yield from schema_nodes(schema.get(key))
+    for key in ("prefixItems", "allOf", "anyOf", "oneOf"):
+        for child in schema.get(key, []):
+            yield from schema_nodes(child)
+
+
+@pytest.fixture
+def installed_contracts():
+    from review_run.contracts import resolve_contract_dir, schema_path_for
+
+    directory = resolve_contract_dir()
+    schemas = {kind: schema_path_for(directory, kind) for kind in ("spec", "code", "quality-gate")}
+    if missing := [path for path in schemas.values() if not path.is_file()]:
+        pytest.skip(f"Installed review contract schemas are missing: {missing}")
+    return directory, schemas
+
+
+def test_installed_contracts_convert_and_remain_unchanged(tmp_path, installed_contracts, capsys):
+    from review_run.runner import to_anthropic_output_schema
+
+    directory, schemas = installed_contracts
+    before = {kind: sha256(path.read_bytes()).hexdigest() for kind, path in schemas.items()}
+    conditions = {"if", "then", "else", "not"}
+    requires_type = set("pattern minLength maxLength format items prefixItems contains minItems maxItems "
+                        "uniqueItems minContains maxContains properties required additionalProperties "
+                        "patternProperties propertyNames minProperties maxProperties minimum maximum "
+                        "exclusiveMinimum exclusiveMaximum multipleOf enum const".split())
+    for kind, path in schemas.items():
+        original = json.loads(path.read_bytes())
+        converted = to_anthropic_output_schema(original)
+        assert original == json.loads(path.read_bytes())
+        assert not converted.keys() & {"$schema", "$id", "allOf", "anyOf", "oneOf"}
+        for node in schema_nodes(converted):
+            assert not conditions & node.keys()
+            if requires_type & node.keys():
+                assert "type" in node, node
+        finding_items = converted["properties"]["findings"]["items"]
+        if kind == "quality-gate":
+            assert finding_items["properties"]["location"]["oneOf"] == (
+                original["properties"]["findings"]["items"]["properties"]["location"]["oneOf"]
+            )
+        else:
+            assert finding_items == {"$ref": "#/$defs/finding"}
+
+    assert run_mock_review(
+        tmp_path, "--contract-dir", str(directory), "--provider", "anthropic", "--billing", "sub-only",
+        "--model", "test", "--no-validate",
+    ) == 0, capsys.readouterr()
+    args = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))["args"]
+    assert json.loads(args[args.index("--json-schema") + 1]) == (
+        to_anthropic_output_schema(json.loads(schemas["spec"].read_bytes()))
+    )
+    assert {kind: sha256(path.read_bytes()).hexdigest() for kind, path in schemas.items()} == before
+
+
+def test_schema_conversion_preserves_property_names_and_literal_values():
+    from review_run.runner import to_anthropic_output_schema
+
+    literal = {"if": True, "items": [], "$schema": "literal"}
+    schema = {
+        "properties": {
+            "not": {"examples": [literal], "default": literal, "const": literal},
+            "if": {"enum": [False, 1, 1.5, None, "word", []]},
+            "required": {"minimum": 0, "type": "integer"},
+            "array": {"prefixItems": [{"minLength": 1}], "contains": {"required": ["value"]}},
+        },
+        "additionalProperties": False,
+    }
+    converted = to_anthropic_output_schema(schema)
+    assert converted == {
+        "type": "object",
+        "properties": {
+            "not": {"type": "object", "examples": [literal], "default": literal, "const": literal},
+            "if": {"type": ["array", "boolean", "null", "number", "string"], "enum": [False, 1, 1.5, None, "word", []]},
+            "required": {"minimum": 0, "type": "integer"},
+            "array": {"type": "array", "prefixItems": [{"type": "string", "minLength": 1}],
+                      "contains": {"type": "object", "required": ["value"]}},
+        },
+        "additionalProperties": False,
+    }
+    assert "type" not in schema
+    assert "type" not in schema["properties"]["not"]
+
+
+def test_installed_validator_still_rejects_passing_review_with_p1(tmp_path, installed_contracts):
+    directory, _ = installed_contracts
+    validator = directory / "validate-review.py"
+    if not validator.is_file():
+        pytest.skip(f"Installed review validator is missing: {validator}")
+    reviewed_sha = "a" * 40
+    result = {
+        "reviewed_sha": reviewed_sha,
+        "review_scope_summary": "Reviewed specification",
+        "review_status": "fail",
+        "review_status_reason": "Blocking finding",
+        "overall_confidence_score": 0.9,
+        "findings": [{
+            "title": "[P1] Missing requirement", "body": "A required behavior is missing.",
+            "confidence_score": 0.9, "priority": 1,
+            "artifact_location": {"repository_relative_path": "requirement.md", "section_or_line": "R1"},
+        }],
+    }
+    path = tmp_path / "result.json"
+    command = [sys.executable, "-B", str(validator), "--kind", "spec", "--result", str(path),
+               "--expected-sha", reviewed_sha]
+    path.write_text(json.dumps(result), encoding="utf-8")
+    valid = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert valid.returncode == 10, (valid.stdout, valid.stderr)
+    result["review_status"] = "pass"
+    path.write_text(json.dumps(result), encoding="utf-8")
+    invalid = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert invalid.returncode == 20, (invalid.stdout, invalid.stderr)
+    assert json.loads(invalid.stdout)["valid"] is False
+
+
+@pytest.mark.parametrize("schema", [{"anyOf": [{"type": "object"}]}, {"pattern": "^a", "items": {}}])
+def test_unconvertible_contract_never_launches_reviewer(tmp_path, capsys, schema):
+    path = make_fake_contracts(tmp_path) / "schemas" / "spec-review.schema.json"
+    path.write_text(json.dumps(schema), encoding="utf-8")
+    assert run_mock_review(tmp_path, "--provider", "anthropic", "--billing", "sub-only", "--model", "test") == 64
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert not (tmp_path / "calls.jsonl").exists()
 
 
 def test_invalid_contract_schemas_never_launch_reviewer(tmp_path, capsys):

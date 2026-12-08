@@ -17,6 +17,7 @@ ID: "fix-0.1.3"
 ## 実装の記録
 | ステップ | コミット | 実行したコマンド | 結果 |
 |---|---|---|---|
+| S1 | この行を追加したコミット | `uvx pytest -q tests -k anthropic_receives_converted`、`uvx pytest -q --tb=short tests -k 'installed_contracts_convert or unconvertible_contract'`、`uvx pytest -q -rs tests`、`ruff check src tests`、`shasum -a 256 -c .workbench/implement/fix-0.1.3/contracts.sha256` | Red で未変換の引数と未拒否を確認。Green は全体 31 件合格、skip なし、ruff と実物 schema 6 件のハッシュ照合も合格。以降の `uvx` は作業ツリー内の `UV_TOOL_DIR` を使用。 |
 
 ## コードレビュー
 区切りなし。

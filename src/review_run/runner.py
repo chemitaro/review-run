@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,8 +152,70 @@ def load_contract_schema(path: Path) -> dict[str, Any]:
     return schema
 
 
-def anthropic_schema_text(schema: dict[str, Any]) -> str:
-    return json.dumps({key: value for key, value in schema.items() if key != "$schema"})
+class SchemaConversionError(RuntimeError):
+    pass
+
+
+SCHEMA_TYPE_KEYWORDS = {
+    "string": {"pattern", "minLength", "maxLength", "format"},
+    "array": {"items", "prefixItems", "contains", "minItems", "maxItems", "uniqueItems", "minContains", "maxContains"},
+    "object": {"properties", "required", "additionalProperties", "patternProperties", "propertyNames",
+               "minProperties", "maxProperties"},
+    "number": {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"},
+}
+JSON_VALUE_TYPES = {
+    bool: "boolean", int: "integer", float: "number", str: "string", type(None): "null", list: "array", dict: "object",
+}
+
+
+def to_anthropic_output_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Convert a copy of the review contract for Claude's structured output."""
+    converted = deepcopy(schema)
+    converted.pop("$schema", None)
+    converted.pop("$id", None)
+    _convert_schema_node(converted, "#")
+    for key in ("allOf", "anyOf", "oneOf"):
+        if key in converted:
+            raise SchemaConversionError(f"Anthropic output schema cannot use {key} at the root")
+    return converted
+
+
+def _convert_schema_node(node: Any, path: str) -> None:
+    if not isinstance(node, dict):
+        return
+    for key, value in list(node.items()):
+        if key in ("properties", "patternProperties", "$defs", "definitions") and isinstance(value, dict):
+            for name, child in value.items():
+                _convert_schema_node(child, f"{path}/{key}/{name}")
+        elif key in ("items", "contains", "additionalProperties", "propertyNames", "unevaluatedItems",
+                     "unevaluatedProperties", "if", "then", "else", "not"):
+            _convert_schema_node(value, f"{path}/{key}")
+        elif key in ("prefixItems", "allOf", "anyOf", "oneOf") and isinstance(value, list):
+            for index, child in enumerate(value):
+                _convert_schema_node(child, f"{path}/{key}/{index}")
+
+    for key in ("if", "then", "else", "not"):
+        node.pop(key, None)
+    if isinstance(node.get("allOf"), list):
+        remaining = [child for child in node["allOf"] if child != {}]
+        if remaining:
+            node["allOf"] = remaining
+        else:
+            del node["allOf"]
+    if "type" in node:
+        return
+    types = {name for name, keywords in SCHEMA_TYPE_KEYWORDS.items() if keywords & node.keys()}
+    if len(types) > 1:
+        raise SchemaConversionError(f"Anthropic output schema mixes type keywords at {path}: {', '.join(sorted(types))}")
+    if not types:
+        values = list(node["enum"]) if isinstance(node.get("enum"), list) else []
+        if "const" in node:
+            values.append(node["const"])
+        types = {JSON_VALUE_TYPES[type(value)] for value in values}
+        if "number" in types:
+            types.discard("integer")
+    if types:
+        node["type"] = next(iter(types)) if len(types) == 1 else sorted(types)
 
 
 def next_round_output(review_dir: Path) -> tuple[int, Path]:
@@ -575,7 +638,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
 
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
     try:
-        schema_text = anthropic_schema_text(load_contract_schema(schema_file))
+        schema_text = json.dumps(to_anthropic_output_schema(load_contract_schema(schema_file)))
     except RuntimeError as exc:
         return 64, {"ok": False, "error": str(exc)}
 
