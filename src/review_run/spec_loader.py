@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -20,6 +21,20 @@ SPEC_CANDIDATE_FILES = (
     ("plan", "plan.md"),
     ("spec", "spec.md"),
 )
+
+
+class SpecInputError(RuntimeError):
+    pass
+
+
+def read_spec_input(path: Path, label: str) -> str:
+    try:
+        if not path.is_file():
+            raise SpecInputError(f"{label} is not a file: {path}")
+        with path.open(encoding="utf-8", newline="") as stream:
+            return stream.read()
+    except (OSError, UnicodeError) as exc:
+        raise SpecInputError(f"could not read {label}: {path}: {exc}") from exc
 
 
 @dataclass
@@ -51,63 +66,49 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _run_spec_dock_json(repo_root: Path, spec_dock_cmd: str, args: list[str]) -> dict[str, Any] | None:
-    try:
-        proc = subprocess.run(
-            [spec_dock_cmd, *args],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except Exception:
+def _extract_scope_path(payload: Any, repo_root: Path) -> Path | None:
+    if not isinstance(payload, dict):
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        return json.loads(proc.stdout)
-    except Exception:
-        return None
-
-
-def _extract_scope_path(payload: dict[str, Any], repo_root: Path) -> Path | None:
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    for container in (data, data.get("result") if isinstance(data.get("result"), dict) else {}, data.get("scope") if isinstance(data.get("scope"), dict) else {}):
+    result = data.get("result")
+    nested_scope = result.get("scope") if isinstance(result, dict) else None
+    for container in (data, result, data.get("scope"), nested_scope):
         if isinstance(container, dict):
             for key in ("path", "scope_path", "dir"):
-                val = container.get(key)
-                if isinstance(val, str) and val.strip():
-                    p = Path(val)
-                    return p if p.is_absolute() else (repo_root / p)
+                value = container.get(key)
+                if isinstance(value, str) and value.strip():
+                    return repo_root / value
     return None
 
 
-def resolve_spec_dock_scope_dir(repo_root: Path, scope_id: str, spec_dock_cmd: str) -> Path | None:
-    payload = _run_spec_dock_json(repo_root, spec_dock_cmd, ["scope", "show", scope_id, "--json"])
-    if not payload:
-        return None
-    return _extract_scope_path(payload, repo_root)
+def resolve_spec_dock_scope_dir(repo_root: Path, scope_id: str, spec_dock_cmd: str) -> Path:
+    command = [spec_dock_cmd, "scope", "show", scope_id, "--json"]
+    context = f"could not resolve SpecDock scope '{scope_id}': `{shlex.join(command)}`"
+    searched = "searched data.path, data.result.path, data.result.scope.path, data.scope.path"
+    try:
+        proc = subprocess.run(command, cwd=repo_root, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SpecInputError(f"{context} exit unavailable; {searched}; {exc}") from exc
 
-
-def resolve_active_spec_dock_dir(repo_root: Path, spec_dock_cmd: str) -> tuple[str | None, Path | None]:
-    """Use `spec-dock active show --json` (never reading spec-dock/active/ symlinks directly)."""
-    payload = _run_spec_dock_json(repo_root, spec_dock_cmd, ["active", "show", "--json"])
-    if not payload:
-        return None, None
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    sel = data.get("selection") if isinstance(data.get("selection"), dict) else {}
-    scope_id = sel.get("scope_id")
-    if not scope_id and isinstance(data.get("scope"), dict):
-        scope_id = data["scope"].get("id")
-    if not scope_id:
-        return None, None
-
-    p = _extract_scope_path(payload, repo_root)
-    if p and p.exists():
-        return str(scope_id), p
-    p2 = resolve_spec_dock_scope_dir(repo_root, str(scope_id), spec_dock_cmd)
-    return str(scope_id), p2
+    diagnostic = f"{context} exit {proc.returncode}; {searched}"
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+    if stderr:
+        diagnostic += f"; stderr: {stderr[0][:200]}"
+    if proc.returncode != 0:
+        raise SpecInputError(diagnostic)
+    try:
+        payload = json.loads(proc.stdout)
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise SpecInputError(f"{diagnostic}; invalid JSON: {exc}") from exc
+    path = _extract_scope_path(payload, repo_root)
+    if path is None:
+        raise SpecInputError(f"{diagnostic}; no scope path found")
+    try:
+        if not path.is_dir():
+            raise SpecInputError(f"{diagnostic}; scope path is not a directory: {path}")
+    except OSError as exc:
+        raise SpecInputError(f"{diagnostic}; could not read scope path: {path}: {exc}") from exc
+    return path
 
 
 def _collect_dir_spec_files(spec_dir: Path) -> list[tuple[str, Path, str | None]]:
@@ -124,59 +125,115 @@ def _collect_dir_spec_files(spec_dir: Path) -> list[tuple[str, Path, str | None]
     return found
 
 
-def _extract_packet_or_campaign_paths(
-    repo_root: Path,
-    packet_path: Path | None,
-    campaign_path: Path | None,
-) -> list[tuple[str, Path, str | None]]:
-    items: list[tuple[str, Path, str | None]] = []
-    if campaign_path and campaign_path.is_file():
-        try:
-            camp = json.loads(campaign_path.read_text(encoding="utf-8"))
-            for entry in camp.get("authority_paths") or []:
-                if isinstance(entry, str):
-                    p = Path(entry)
-                    items.append(("authority", p if p.is_absolute() else (repo_root / p), None))
-                elif isinstance(entry, dict) and entry.get("path"):
-                    p = Path(entry["path"])
-                    items.append(("authority", p if p.is_absolute() else (repo_root / p), entry.get("sha256")))
-        except Exception:
-            pass
-
-    if packet_path and packet_path.is_file():
-        text = packet_path.read_text(encoding="utf-8")
-        # Support JSON packet directly or simple YAML lines like `{path: ..., role: ..., sha256: ...}`
-        try:
-            pkt = json.loads(text)
-            if isinstance(pkt, dict):
-                for doc in pkt.get("documents") or []:
-                    if isinstance(doc, dict) and doc.get("path"):
-                        p = Path(doc["path"])
-                        items.append((str(doc.get("role") or "spec"), p if p.is_absolute() else (repo_root / p), doc.get("sha256")))
-                for ap in pkt.get("authority_paths") or []:
-                    if isinstance(ap, str):
-                        p = Path(ap)
-                        items.append(("authority", p if p.is_absolute() else (repo_root / p), None))
-                    elif isinstance(ap, dict) and ap.get("path"):
-                        p = Path(ap["path"])
-                        items.append(("authority", p if p.is_absolute() else (repo_root / p), ap.get("sha256")))
-                return items
-        except Exception:
-            pass
-
-        # Lightweight YAML extraction (zero external PyYAML dependency)
-        for m in re.finditer(r"\{[^}]*path:\s*([^,}\s]+)[^}]*\}", text):
-            block = m.group(0)
-            raw_path = m.group(1).strip("'\"")
-            role_m = re.search(r"role:\s*([^,}\s]+)", block)
-            sha_m = re.search(r"sha256:\s*([0-9a-fA-F]{64})", block)
-            p = Path(raw_path)
-            items.append((
-                role_m.group(1).strip("'\"") if role_m else "spec",
-                p if p.is_absolute() else (repo_root / p),
-                sha_m.group(1) if sha_m else None,
-            ))
+def _campaign_paths(repo_root: Path, campaign_path: Path) -> list[tuple[str, Path, str | None]]:
+    try:
+        campaign = json.loads(read_spec_input(campaign_path, "--campaign"))
+    except json.JSONDecodeError as exc:
+        raise SpecInputError(f"invalid campaign JSON: {campaign_path}: {exc}") from exc
+    if not isinstance(campaign, dict):
+        raise SpecInputError(f"campaign JSON must be an object: {campaign_path}")
+    entries = campaign.get("authority_paths", [])
+    if not isinstance(entries, list):
+        raise SpecInputError(f"campaign authority_paths must be an array: {campaign_path}")
+    items = []
+    for entry in entries:
+        if isinstance(entry, str):
+            items.append(("authority", repo_root / entry, None))
+        elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            items.append(("authority", repo_root / entry["path"], entry.get("sha256")))
+        else:
+            raise SpecInputError(f"campaign authority_paths entry requires a path: {campaign_path}")
     return items
+
+
+def _packet_format_error(path: Path, reason: str) -> SpecInputError:
+    return SpecInputError(
+        f"packet format could not be read: {path}: {reason}. Use one-line {{path: ..., role: ...}} entries or a JSON packet."
+    )
+
+
+def _json_packet_paths(
+    repo_root: Path, packet_path: Path, packet: Any, strict: bool,
+) -> list[tuple[str, Path, str | None]]:
+    if not isinstance(packet, dict):
+        if strict:
+            raise _packet_format_error(packet_path, "JSON packet must be an object")
+        return []
+    items = []
+    for key, default_role in (("documents", "spec"), ("authority_paths", "authority")):
+        entries = packet.get(key, [])
+        if not isinstance(entries, list):
+            if strict:
+                raise _packet_format_error(packet_path, f"{key} must be an array")
+            continue
+        for entry in entries:
+            if key == "authority_paths" and isinstance(entry, str):
+                items.append(("authority", repo_root / entry, None))
+            elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                role = str(entry.get("role") or default_role) if key == "documents" else "authority"
+                items.append((role, repo_root / entry["path"], entry.get("sha256")))
+            elif strict:
+                raise _packet_format_error(packet_path, f"{key} entry requires a path")
+    return items
+
+
+def _yaml_packet_paths(
+    repo_root: Path, packet_path: Path, text: str, strict: bool,
+) -> list[tuple[str, Path, str | None]]:
+    # Recognize only the supported flow forms, without adding a YAML dependency.
+    body = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    flow_pattern = (
+        r"\{[^{}\n]*(?<![\w-])path\s*:[ \t]*([^,}\s]+)[^{}\n]*\}"
+        if strict else r"\{[^}]*path:\s*([^,}\s]+)[^}]*\}"
+    )
+    matches = list(re.finditer(flow_pattern, body))
+    if strict and len(re.findall(r"(?<![\w-])path\s*:", body)) > len(matches):
+        raise _packet_format_error(packet_path, "some document paths are outside a one-line flow entry")
+    items = []
+    for match in matches:
+        block = match.group(0)
+        role = re.search(r"role:\s*([^,}\s]+)", block)
+        digest = re.search(r"sha256:\s*([0-9a-fA-F]{64})", block)
+        items.append((
+            role.group(1).strip("'\"") if role else "spec",
+            repo_root / match.group(1).strip("'\""),
+            digest.group(1) if digest else None,
+        ))
+
+    if strict:
+        for authority in re.finditer(r"^\s*authority_paths[ \t]*:([^\n]*)", body, flags=re.MULTILINE):
+            flow = re.fullmatch(r"\s*\[([^\]]*)\]\s*(?:#.*)?", authority.group(1))
+            if flow is None:
+                raise _packet_format_error(packet_path, "authority_paths requires a one-line flow array")
+            for entry in flow.group(1).split(","):
+                raw_path = entry.strip().strip("'\"")
+                if raw_path:
+                    items.append(("authority", repo_root / raw_path, None))
+    return items
+
+
+def _packet_paths(repo_root: Path, packet_path: Path, *, strict: bool) -> list[tuple[str, Path, str | None]]:
+    text = read_spec_input(packet_path, "--packet")
+    try:
+        packet = json.loads(text)
+    except json.JSONDecodeError:
+        items = _yaml_packet_paths(repo_root, packet_path, text, strict)
+    else:
+        items = _json_packet_paths(repo_root, packet_path, packet, strict)
+    if strict and not items:
+        raise _packet_format_error(packet_path, "no documents or authority paths found")
+    return items
+
+
+def _has_document_content(path: Path) -> bool:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return any(line.strip() for line in stream)
+    except UnicodeDecodeError:
+        # Existing delivery supports non-UTF-8 documents as snapshots or decoded with replacement.
+        return True
+    except OSError as exc:
+        raise SpecInputError(f"could not read specification input: {path}: {exc}") from exc
 
 
 def resolve_spec_documents(
@@ -187,9 +244,9 @@ def resolve_spec_documents(
     authority_paths: list[Path] | None = None,
     packet_path: Path | None = None,
     campaign_path: Path | None = None,
-    auto_spec: bool = True,
     spec_dock_cmd: str = "spec-dock",
     inline_limit_bytes: int = 120_000,
+    kind: str = "spec",
 ) -> tuple[list[SpecDoc], str | None]:
     """Resolve spec files, verify any expected sha256, and choose inline vs snapshot delivery."""
     raw_entries: list[tuple[str, Path, str | None]] = []
@@ -197,21 +254,26 @@ def resolve_spec_documents(
 
     if spec_scope:
         sdir = resolve_spec_dock_scope_dir(repo_root, spec_scope, spec_dock_cmd)
-        if not sdir or not sdir.exists():
-            raise RuntimeError(f"Could not resolve SpecDock scope '{spec_scope}' via `{spec_dock_cmd} scope show`")
-        raw_entries.extend(_collect_dir_spec_files(sdir))
+        try:
+            raw_entries.extend(_collect_dir_spec_files(sdir))
+        except OSError as exc:
+            raise SpecInputError(f"could not read SpecDock scope directory: {sdir}: {exc}") from exc
     elif spec_dir:
         sdir = spec_dir if spec_dir.is_absolute() else (repo_root / spec_dir)
-        if not sdir.is_dir():
-            raise RuntimeError(f"--spec-dir does not exist: {sdir}")
-        raw_entries.extend(_collect_dir_spec_files(sdir))
-    elif auto_spec and (repo_root / "spec-dock").exists():
-        sid, sdir = resolve_active_spec_dock_dir(repo_root, spec_dock_cmd)
-        if sid and sdir and sdir.exists():
-            resolved_scope_id = sid
-            raw_entries.extend(_collect_dir_spec_files(sdir))
+        try:
+            if not sdir.is_dir():
+                raise SpecInputError(f"--spec-dir is not a directory: {sdir}")
+            directory_entries = _collect_dir_spec_files(sdir)
+        except OSError as exc:
+            raise SpecInputError(f"could not read --spec-dir: {sdir}: {exc}") from exc
+        if not directory_entries:
+            raise SpecInputError(f"--spec-dir contains no specification files: {sdir}")
+        raw_entries.extend(directory_entries)
 
-    raw_entries.extend(_extract_packet_or_campaign_paths(repo_root, packet_path, campaign_path))
+    if campaign_path is not None:
+        raw_entries.extend(_campaign_paths(repo_root, campaign_path))
+    if packet_path is not None:
+        raw_entries.extend(_packet_paths(repo_root, packet_path, strict=kind in ("spec", "code")))
     for ap in authority_paths or []:
         p = ap if ap.is_absolute() else (repo_root / ap)
         raw_entries.append(("authority", p, None))
@@ -220,10 +282,14 @@ def resolve_spec_documents(
     docs: list[SpecDoc] = []
     seen_real: set[Path] = set()
     for role, path, expected_sha in raw_entries:
-        if not path.is_file():
-            continue
-        rp = path.resolve()
-        actual_sha = sha256_file(rp)
+        try:
+            if not path.is_file():
+                raise SpecInputError(f"specification input is not a file: {path}")
+            rp = path.resolve()
+            actual_sha = sha256_file(rp)
+            size_bytes = rp.stat().st_size
+        except OSError as exc:
+            raise SpecInputError(f"could not read specification input: {path}: {exc}") from exc
         if expected_sha and actual_sha != expected_sha:
             raise RuntimeError(
                 f"SHA-256 mismatch for {path}: expected {expected_sha}, actual {actual_sha}"
@@ -240,9 +306,14 @@ def resolve_spec_documents(
             display_path=disp,
             real_path=rp,
             sha256=actual_sha,
-            size_bytes=rp.stat().st_size,
+            size_bytes=size_bytes,
             delivery="inline",
         ))
+
+    if kind in ("spec", "code") and not any(_has_document_content(doc.real_path) for doc in docs):
+        raise SpecInputError(
+            f"no specification documents for {kind} review; provide a nonblank document via --spec-dir or packet documents"
+        )
 
     total_bytes = sum(d.size_bytes for d in docs)
     if total_bytes > inline_limit_bytes and docs:
