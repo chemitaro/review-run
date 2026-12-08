@@ -21,7 +21,7 @@ from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import (
-    BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, campaign_documents,
+    BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, binding_record, campaign_documents,
     git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section,
 )
 
@@ -118,12 +118,12 @@ def write_json(path: Path, record: dict[str, Any], *, exclusive: bool = False) -
         stream.write(contents)
 
 
-def save_failed_run(review_dir: Path, attempts: list[dict[str, Any]]) -> Path:
+def save_failed_run(review_dir: Path, attempts: list[dict[str, Any]], bindings: dict[str, Any]) -> Path:
     failed_dir = review_dir / "failed-runs"
     failed_dir.mkdir(exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = failed_dir / f"{timestamp}-{uuid4().hex[:12]}.json"
-    write_json(path, {"attempts": attempts}, exclusive=True)
+    write_json(path, {"attempts": attempts, **bindings}, exclusive=True)
     return path
 
 
@@ -292,7 +292,7 @@ def build_prompt(
     prev_meta: dict[str, Any],
     is_resuming: bool,
     include_prior_handoff: bool,
-    spec_docs: list[BoundDoc] | None = None,
+    spec_docs: list[BoundDoc],
     *,
     packet: LoadedInput | None = None,
     campaign: LoadedInput | None = None,
@@ -342,9 +342,7 @@ def build_prompt(
         ]
         if response_text:
             sections.append(f"## 著者回答メモ ({response_name})\n{response_text}")
-        spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=True)
-        if spec_sec:
-            sections.append(spec_sec)
+        sections.append(render_spec_section(spec_docs, prev_meta, is_resuming=True))
         if packet_text:
             sections.append(f"## 更新パケット\n{packet_text}")
         sections.extend(campaign_sections)
@@ -368,9 +366,7 @@ def build_prompt(
     sections.extend(campaign_sections)
     if packet_text:
         sections.append(f"## レビューパケット\n{packet_text}")
-    spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=False)
-    if spec_sec:
-        sections.append(spec_sec)
+    sections.append(render_spec_section(spec_docs, prev_meta, is_resuming=False))
 
     if include_prior_handoff and prev_meta:
         handoff_tpl = load_prompt_file("re-review-handoff.md").format(
@@ -708,12 +704,17 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             if campaign is None:
                 raise InputError("--campaign is required for quality-gate review")
             refs = campaign_documents(campaign, cfg.repo_root)
+            source = campaign
+        else:
+            assert packet is not None  # packet_documents requires one for spec and code.
+            source = packet
         spec_docs = bind_documents(refs, cfg.repo_root, expected_sha)
         prepare_delivery(spec_docs, cfg.review_dir, round_num, uuid4().hex[:12], cfg.inline_limit_bytes)
     except SpecInputError as exc:
         return 64, {"ok": False, "error": str(exc)}
     except BindingError as exc:
         return 20, {"ok": False, "error": str(exc)}
+    bindings = binding_record(source, spec_docs)
 
     if cfg.output_path is not None:
         try:
@@ -813,7 +814,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             continue
 
     if payload is None or chosen is None:
-        failed_run_path = save_failed_run(cfg.review_dir, attempts)
+        failed_run_path = save_failed_run(cfg.review_dir, attempts, bindings)
         return 20, {
             "ok": False, "exit_code": 20, "error": "review execution failed: all candidates failed",
             "attempts": attempts, "failed_run_path": str(failed_run_path),
@@ -845,7 +846,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "resume_requested": cfg.resume_target,
         "home_dir": result.home_dir,
         "reviewed_sha": expected_sha,
-        "spec_bindings": [d.to_binding() for d in spec_docs],
+        **bindings,
         "response_note": response_note_info,
         "output_path": str(output_path),
         "usage": result.usage or {},

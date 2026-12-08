@@ -58,6 +58,9 @@ if mode == "mutate-before-fallback":
         Path(path).write_text(new_contents, encoding="utf-8")
     sys.exit(1)
 
+if mode == "resume-stale" and rec["resume"]:
+    sys.exit(1)
+
 if mode == "secret-failure":
     reason = "insufficient_quota" if rec["has_api_key"] else "authentication rejected"
     sys.stderr.write(f"\\x1b[31m{{reason}} sample-claude-key sample-codex-key\\x1b[0m " + "x" * 500 + "\\nsecond raw line\\n")
@@ -540,6 +543,10 @@ def test_failed_run_persists_only_classification_and_preserves_round(tmp_path, c
     failed_path = Path(failure["failed_run_path"])
     assert list((review_dir / "failed-runs").glob("*.json")) == [failed_path]
     assert json.loads(failed_path.read_text(encoding="utf-8"))["attempts"] == failure["attempts"]
+    failed_meta = json.loads(failed_path.read_bytes())
+    assert failed_meta["spec_binding_version"] == 2
+    assert failed_meta["spec_binding_source"]["type"] == "packet"
+    assert failed_meta["spec_bindings"][0]["sha256"] == sha256(b"# Test requirements\n").hexdigest()
     assert [row["reason_code"] for row in failure["attempts"]] == ["quota_exhausted", "cli_failed"]
     assert (review_dir / "latest.meta.json").read_bytes() == latest
     assert not (review_dir / "round-2.json").exists()
@@ -1140,6 +1147,15 @@ def test_document_binding_accepts_committed_file_and_content_pinned_external_sym
     meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
     assert meta["reviewed_sha"] == head
     assert [entry["bytes"] for entry in meta["spec_bindings"]] == [0, len(external.read_bytes())]
+    committed_entry, external_entry = meta["spec_bindings"]
+    assert committed_entry == {
+        "role": "design", "path": committed.name, "real_path": str(committed.resolve()), "pin": "commit",
+        "sha256": sha256(b"").hexdigest(), "git_blob": subprocess.check_output(
+            ["git", "rev-parse", "HEAD:empty.md"], cwd=tmp_path, text=True,
+        ).strip(), "bytes": 0, "encoding": "utf-8", "delivery": "inline", "snapshot_path": None,
+    }
+    assert external_entry["real_path"] == str(external.resolve()) and external_entry["pin"] == "sha256"
+    assert external_entry["path"] == str(alias) and external_entry["git_blob"] is None
     assert "Externally pinned requirement" in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
 
 
@@ -1204,6 +1220,83 @@ def test_delivery_uses_original_inputs_after_provider_fallback(tmp_path, capsys)
         assert changed not in prompt
     meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
     assert meta["spec_bindings"][0]["sha256"] == sha256(b"Original specification\n").hexdigest()
+    assert meta["spec_binding_source"] == {
+        "type": "campaign", "path": str(campaign.resolve()), "sha256": sha256(original_campaign.encode()).hexdigest(),
+    }
+
+
+def test_binding_meta_hashes_document_content_as_an_unordered_set(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    document_contents = (b"One", b"Two", b"One")
+    refs = []
+    for idx, contents in enumerate(document_contents):
+        document = tmp_path / f"spec-{idx}.md"
+        document.write_bytes(contents)
+        refs.append(content_ref(document))
+    digests = {sha256(b"One").hexdigest(), sha256(b"Two").hexdigest()}
+    expected = sha256(("\n".join(sorted(digests)) + "\n").encode("ascii")).hexdigest()
+    for ordering in (refs, refs[::-1]):
+        packet = write_packet(tmp_path / "set.json", *ordering)
+        assert run_mock_review(
+            tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+        ) == 0, capsys.readouterr()
+        summary = json.loads(capsys.readouterr().out)
+        meta_path = Path(summary["meta_path"])
+        meta = json.loads(meta_path.read_bytes())
+        assert meta["spec_binding_version"] == 2
+        assert meta["spec_binding_source"] == {
+            "type": "packet", "path": str(packet.resolve()), "sha256": sha256(packet.read_bytes()).hexdigest(),
+        }
+        assert meta["spec_set_sha256"] == expected and "spec_scope" not in meta
+        assert [item["path"] for item in meta["spec_bindings"]] == [ref["path"] for ref in ordering]
+        assert meta_path.with_name("latest.meta.json").read_bytes() == meta_path.read_bytes()
+
+
+@pytest.mark.parametrize(("previous_version", "validation_code", "stale"), [
+    (2, 0, False), (2, 10, True), (1, 0, False), (2, 20, False), (2, None, False),
+])
+def test_resume_binding_uses_only_accepted_v2_evidence(tmp_path, capsys, previous_version, validation_code, stale):
+    make_fake_contracts(tmp_path)
+    docs = {name: tmp_path / f"{name}.md" for name in ("same", "change", "drop", "add", "role")}
+    for name, document in docs.items():
+        document.write_text(f"Original body for {name}", encoding="utf-8")
+    prior_refs = [content_ref(docs[name]) for name in ("same", "change", "drop", "role")]
+    review_dir = tmp_path.with_name(tmp_path.name + "-review")
+    review_dir.mkdir()
+    previous = {
+        "round": 1, "kind": "spec", "provider": "anthropic", "billing_tier": "subscription",
+        "session_id": "accepted-test-session", "spec_binding_version": previous_version,
+        "validation_exit_code": validation_code, "spec_bindings": prior_refs,
+    }
+    (review_dir / "latest.meta.json").write_text(json.dumps(previous), encoding="utf-8")
+    docs["change"].write_text("Updated body for change", encoding="utf-8")
+    docs["drop"].unlink()
+    packet = write_packet(
+        tmp_path / "packet.json", *(content_ref(docs[name]) for name in ("same", "change", "add")),
+        content_ref(docs["role"], "design"),
+    )
+    if stale:
+        (tmp_path / "mode.txt").write_text("resume-stale", encoding="utf-8")
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test", "--resume",
+    ) == 0, capsys.readouterr()
+    capsys.readouterr()
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert calls[0]["resume"] == "accepted-test-session"
+    prompt = calls[0]["prompt_full"]
+    assert "Updated body for change" in prompt and "Original body for add" in prompt and "Original body for role" in prompt
+    if previous_version == 2 and validation_code in (0, 10):
+        assert "Original body for same" not in prompt
+        assert f"前回から変更なし（sha256={prior_refs[0]['sha256']}、本文を省略）" in prompt
+        removed = prompt.split("### 現在の根拠ではない文書", 1)[1]
+        assert str(docs["drop"]) in removed and str(docs["role"]) in removed
+    else:
+        assert "Original body for same" in prompt and "前回から変更なし" not in prompt
+    assert "Original body for drop" not in prompt
+    if stale:
+        assert len(calls) == 2 and calls[1]["resume"] is None
+        assert "Original body for same" in calls[1]["prompt_full"]
+        assert "前回から変更なし" not in calls[1]["prompt_full"]
 
 
 def test_delivery_keeps_previous_round_snapshot(tmp_path, capsys):

@@ -178,8 +178,12 @@ class BoundDoc:
         return {
             "role": self.ref.role,
             "path": self.ref.path,
+            "real_path": str(self.real_path),
+            "pin": self.pin,
             "sha256": self.sha256,
+            "git_blob": self.git_blob,
             "bytes": len(self.data),
+            "encoding": "utf-8" if self.text is not None else "binary",
             "delivery": self.delivery,
             "snapshot_path": str(self.snapshot_path) if self.snapshot_path else None,
         }
@@ -302,19 +306,47 @@ def prepare_delivery(
         raise BindingError(f"could not prepare specification snapshot: {exc}") from exc
 
 
-def render_spec_section(
-    docs: list[BoundDoc],
-    prev_bindings: list[dict[str, Any]] | None = None,
-    is_resuming: bool = False,
-) -> str:
-    if not docs:
-        return ""
-    prev_by_path = {b.get("path"): b.get("sha256") for b in (prev_bindings or []) if isinstance(b, dict)}
+def spec_set_sha256(docs: list[BoundDoc]) -> str:
+    digests = sorted({doc.sha256 for doc in docs})
+    return hashlib.sha256(("\n".join(digests) + "\n").encode("ascii")).hexdigest()
+
+
+def binding_record(source: LoadedInput, docs: list[BoundDoc]) -> dict[str, Any]:
+    return {
+        "spec_binding_version": 2,
+        "spec_binding_source": {"type": source.type, "path": str(source.path), "sha256": source.sha256},
+        "spec_set_sha256": spec_set_sha256(docs),
+        "spec_bindings": [doc.to_binding() for doc in docs],
+    }
+
+
+def _previous_bindings(meta: dict[str, Any]) -> dict[tuple[str, str], str]:
+    version, validation, bindings = (
+        meta.get("spec_binding_version"), meta.get("validation_exit_code"), meta.get("spec_bindings"),
+    )
+    if type(version) is not int or version != 2 or type(validation) is not int or validation not in (0, 10):
+        return {}
+    if not isinstance(bindings, list):
+        return {}
+    previous = {}
+    for entry in bindings:
+        if not isinstance(entry, dict):
+            return {}
+        role, path, digest = entry.get("role"), entry.get("path"), entry.get("sha256")
+        if not isinstance(role, str) or role not in DOCUMENT_ROLES or not _valid_path(path) or not _valid_sha256(digest):
+            return {}
+        previous[role, path] = digest
+    return previous
+
+
+def render_spec_section(docs: list[BoundDoc], prev_meta: dict[str, Any], is_resuming: bool) -> str:
+    previous = _previous_bindings(prev_meta) if is_resuming else {}
+    current = {(doc.ref.role, doc.ref.path) for doc in docs}
     lines = ["## 参照仕様書（正本・固定済み）"]
 
     for d in docs:
-        if is_resuming and prev_by_path.get(d.ref.path) == d.sha256:
-            lines.append(f"- `{d.ref.path}` ({d.ref.role}, sha256=`{d.sha256[:12]}`): 前回から変更なし（再掲省略）")
+        if previous.get((d.ref.role, d.ref.path)) == d.sha256:
+            lines.append(f"- `{d.ref.path}` ({d.ref.role}): 前回から変更なし（sha256={d.sha256}、本文を省略）")
             continue
         if d.snapshot_path is not None:
             lines.append(
@@ -328,4 +360,7 @@ def render_spec_section(
                 f"### [{d.ref.role}] `{d.ref.path}` (sha256: `{d.sha256}`, {d.pin})\n"
                 f"{fence}\n{d.text}\n{fence}"
             )
+    removed = [f"- `{path}` ({role})" for role, path in previous if (role, path) not in current]
+    if removed:
+        lines.append("### 現在の根拠ではない文書\n前回のレビューで渡したが、今回の一覧には無い。根拠にしない。\n" + "\n".join(removed))
     return "\n\n".join(lines)
