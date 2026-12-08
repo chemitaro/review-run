@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 from . import __version__
 from .circuit import is_circuit_open, reset_circuit
 from .config import load_user_config, resolve_secret_value
 from .contracts import resolve_contract_dir
+from .pin import pin_documents
 from .runner import RunConfig, execute_review, load_latest_meta
 from .workbench import ensure_review_dir
+
+REMOVED_RUN_OPTIONS = {
+    "--spec-scope": "store",
+    "--spec-dir": "store",
+    "--authority": "append",
+    "--no-auto-spec": "store_true",
+    "--spec-dock-cmd": "store",
+}
 
 EPILOG = """Configuration & environment variables (secret values are never printed or logged):
   ~/.config/review-run/config.toml  User config (see config.example.toml) for key variable names & defaults
@@ -25,20 +33,17 @@ EPILOG = """Configuration & environment variables (secret values are never print
   USE_WORKBENCH_SCRIPT              Override default ~/.agents/skills/use-workbench/scripts/use-workbench
 
 Exit codes (aligned with validate-review.py):
-  0   Review passed (zero P0/P1 findings and schema valid)
+  0   Review passed, or an unvalidated result was written with --no-validate
   10  Valid review failed (P0/P1 findings present; fix and re-run with --resume)
-  20  Mechanical or validation failure (invalid JSON, binding mismatch, or CLI error)
+  20  HEAD or document binding mismatch, reviewer execution failure, or invalid review result
   3   No available API credit when --billing api-only is set
   64  Usage or input error (missing specification documents, invalid inputs, unsafe workbench)
 
 Specification inputs and review artifacts
-  spec and code require at least one nonblank specification document, including on --resume.
-  Supply --spec-dir, --authority, or packet/campaign document paths. SpecDock automatic resolution is disabled.
-  --spec-scope is deprecated and will be removed in 0.2.0. Use --spec-dir or packet documents.
-  An explicit scope that cannot be resolved produces exit 64.
-  Missing or unreadable explicit inputs, a --spec-dir without candidate files, and invalid campaign JSON
-  or authority_paths produce exit 64. For spec and code, a packet with missing or unparsed document
-  entries also produces exit 64. Use JSON or one-line YAML {path: ..., role: ...} entries and authority_paths: [a, b].
+  spec and code require a JSON packet (packet_version 2) with at least one documents entry.
+  quality-gate requires a campaign with authority_paths. An optional packet cannot list documents.
+  Use review-run pin to build the document list. Legacy document selection options return
+  exit 64 with migration instructions. Missing documents and invalid inputs also return exit 64.
   Anthropic uses a schema copy with top-level $schema and $id removed, conditionals removed, and missing
   types inferred. Validation uses the original contract. A schema that cannot be converted produces exit 64.
 
@@ -48,19 +53,23 @@ Specification inputs and review artifacts
   with the path, source, and SHA-256. The field is null when no note is included.
   Output files are round-<n>.json, round-<n>.meta.json, and round-<n>.check.json (when validated).
   With --output, .meta.json and .check.json replace the requested output's extension.
+  --no-validate reports validated: false and leaves latest.meta.json unchanged.
 
 Examples:
+  # Pin reviewed documents to the current commit or to their content hash
+  review-run pin --repo . --dir docs/specs/iss-123 --packet packet.json
+
   # Default (no --resume): always starts a FRESH reviewer session
-  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml
+  review-run run --kind spec --repo . --slug iss-123 --packet packet.json
 
   # Re-review (same reviewer session): pass --resume to continue the latest session in review-dir
-  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml --resume
+  review-run run --kind spec --repo . --slug iss-123 --packet packet.json --resume
 
   # Re-review from a specific session ID
-  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml --resume <session_id>
+  review-run run --kind spec --repo . --slug iss-123 --packet packet.json --resume <session_id>
 
   # Fresh reviewer session that still carries prior P0/P1 findings/obligations
-  review-run run --kind spec --repo . --slug iss-123 --packet packet.yaml --with-prior
+  review-run run --kind spec --repo . --slug iss-123 --packet packet.json --with-prior
 
   # Check API key availability, config paths, circuit-breaker state, and latest review round
   review-run status --repo . --kind spec --slug iss-123
@@ -91,8 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--repo", default=".", help="Target repository/worktree root (default: current directory)")
     sp_run.add_argument("--slug", default=None, help="Review slug under .workbench/<kind>-review/<slug>/")
     sp_run.add_argument("--review-dir", default=None, help="Explicit review directory inside .workbench/")
-    sp_run.add_argument("--packet", default=None, help="Input review packet (YAML or JSON)")
-    sp_run.add_argument("--campaign", default=None, help="Campaign JSON path (required for --kind quality-gate validation)")
+    sp_run.add_argument("--packet", default=None, help="Input review packet (JSON, packet_version 2)")
+    sp_run.add_argument("--campaign", default=None, help="Campaign JSON path (required for --kind quality-gate)")
     sp_run.add_argument("--output", default=None, help="Output JSON path (default: auto-numbered round-<n>.json in review-dir)")
     sp_run.add_argument("--expected-sha", default=None, help="Expected git HEAD SHA (default: git rev-parse HEAD)")
     response_note = sp_run.add_mutually_exclusive_group()
@@ -111,11 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Continue a previous reviewer session: bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. Omit for a fresh session (default).",
     )
     sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject prior P0/P1 findings/obligations from latest.meta.json")
-    sp_run.add_argument("--spec-scope", default=None, help="Deprecated SpecDock Scope ID, resolved via `spec-dock scope show --json`; removed in 0.2.0")
-    sp_run.add_argument("--spec-dir", default=None, help="Explicit specification directory (e.g. docs/specs/<slug>)")
-    sp_run.add_argument("--authority", action="append", default=[], help="Additional authority/decision file to include (repeatable)")
-    sp_run.add_argument("--no-auto-spec", action="store_true", help="Compatibility flag with no effect since 0.1.3; automatic spec resolution is disabled")
-    sp_run.add_argument("--spec-dock-cmd", default="spec-dock", help="SpecDock CLI executable used only with --spec-scope (default: spec-dock)")
+    for flag, action in REMOVED_RUN_OPTIONS.items():
+        sp_run.add_argument(flag, action=action, default=None, help=argparse.SUPPRESS)
     sp_run.add_argument("--inline-limit-kb", type=int, default=None, help="Inline spec size ceiling in KB before switching to .workbench snapshot (default: 120)")
     sp_run.add_argument("--contract-dir", default=None, help="Path to review-contracts directory")
     sp_run.add_argument("--config", default=None, help="Path to config.toml (default: ~/.config/review-run/config.toml)")
@@ -141,6 +147,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rs = sub.add_parser("reset-circuit", help="Clear quota exhaustion circuit-breaker state.")
     sp_rs.add_argument("--provider", choices=("anthropic", "openai"), default=None, help="Specific provider (default: both)")
 
+    sp_pin = sub.add_parser("pin", help="Build a pinned document list for a packet or campaign")
+    sp_pin.add_argument("--repo", metavar="REPO", help="Repository used to resolve document paths (required)")
+    sp_pin.add_argument("--doc", action="append", default=[], metavar="ROLE=PATH", help="Document to pin (repeatable)")
+    sp_pin.add_argument("--dir", action="append", default=[], metavar="DIR", help="Directory of specification files (repeatable)")
+    sp_pin.add_argument("--format", default="packet", metavar="{packet,authority-paths}", help="Output format (default: packet)")
+    sp_pin.add_argument("--packet", metavar="FILE", help="JSON packet to update (required for packet format)")
+    sp_pin.add_argument("--replace", action="store_true", help="Replace the packet documents instead of appending")
+    sp_pin.add_argument("--dry-run", action="store_true", help="Print the resulting packet without writing it")
     return p
 
 
@@ -198,12 +212,14 @@ def cmd_reset(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    if args.spec_scope:
-        print(
-            "review-run: warning: --spec-scope is deprecated and will be removed in 0.2.0; "
-            "use --spec-dir or packet documents",
-            file=sys.stderr,
-        )
+    for flag in REMOVED_RUN_OPTIONS:
+        if getattr(args, flag[2:].replace("-", "_")) is not None:
+            error = (
+                f"{flag} was removed in 0.2.0; list documents in the JSON packet "
+                "(packet_version 2) or build them with `review-run pin`"
+            )
+            print(json.dumps({"ok": False, "error": error}))
+            return 64
     try:
         ucfg = load_user_config(
             Path(args.config) if args.config else None,
@@ -213,17 +229,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 64
 
-    repo_root = Path(args.repo).expanduser().resolve()
-    contract_dir = resolve_contract_dir(Path(args.contract_dir) if args.contract_dir else None)
-
     try:
+        repo_root = Path(args.repo).expanduser().resolve()
+        contract_dir = resolve_contract_dir(Path(args.contract_dir) if args.contract_dir else None)
+        packet_path = Path(args.packet).expanduser().absolute() if args.packet is not None else None
+        campaign_path = Path(args.campaign).expanduser().absolute() if args.campaign is not None else None
+        response_note = Path(args.response_note).expanduser().resolve() if args.response_note else None
         review_dir = ensure_review_dir(
             repo_root=repo_root,
             kind=args.kind,
             slug=args.slug,
             review_dir=Path(args.review_dir).expanduser() if args.review_dir else None,
         )
-    except RuntimeError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 64
 
@@ -233,8 +251,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         repo_root=repo_root,
         review_dir=review_dir,
         contract_dir=contract_dir,
-        packet_path=Path(args.packet).expanduser().resolve() if args.packet else None,
-        campaign_path=Path(args.campaign).expanduser().resolve() if args.campaign else None,
+        packet_path=packet_path,
+        campaign_path=campaign_path,
         output_path=Path(args.output).expanduser().absolute() if args.output else None,
         provider=args.provider or ucfg.provider,
         billing=args.billing or ucfg.billing,
@@ -247,7 +265,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,
-        response_note=Path(args.response_note).expanduser().resolve() if args.response_note else None,
+        response_note=response_note,
         no_response_note=args.no_response_note,
         expected_sha=args.expected_sha,
         validate=not args.no_validate,
@@ -256,15 +274,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         anthropic_key_env=args.anthropic_key_env or ucfg.anthropic_key_env,
         openai_key_env=args.openai_key_env or ucfg.openai_key_env,
         env_file=ucfg.env_file,
-        spec_scope=args.spec_scope,
-        spec_dir=Path(args.spec_dir).expanduser() if args.spec_dir else None,
-        authority_paths=[Path(a).expanduser() for a in (args.authority or [])],
-        spec_dock_cmd=args.spec_dock_cmd,
         inline_limit_bytes=max(1, inline_kb) * 1024,
     )
     rc, summary = execute_review(cfg)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return rc
+
+
+def cmd_pin(args: argparse.Namespace) -> int:
+    try:
+        result = pin_documents(args.repo, args.doc, args.dir, args.format, args.packet, args.replace, args.dry_run)
+        output = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 64
+    print(output)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -274,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.subcmd == "reset-circuit":
         return cmd_reset(args)
+    if args.subcmd == "pin":
+        return cmd_pin(args)
     return cmd_run(args)
 
 

@@ -1,6 +1,6 @@
 # review-run
 
-ベンダー非依存の統合レビュー CLI（`spec` / `code` / `quality-gate`）。
+固定した仕様書を使う、ベンダー非依存の統合レビュー CLI（`spec` / `code` / `quality-gate`）。
 
 ## 特徴
 
@@ -19,11 +19,64 @@
 
 ## 仕様書の入力
 
-- `spec` と `code` には仕様書が必須です。`--spec-dir`、`--authority`、packet の `documents`・`authority_paths`、campaign の `authority_paths` などで指定してください。解決した文書が0件か、すべて空白だけの場合は exit 64 になります。`--resume` でも同じ検査を行い、`quality-gate` は文書0件でも実行できます。
-- 0.1.3 から SpecDock の自動解決は行いません。`--no-auto-spec` は互換フラグです。`--spec-scope` は非推奨で、0.2.0 で廃止します。代わりに `--spec-dir` か packet の `documents` を使用してください。`--spec-scope` を使うと警告が出て、`spec-dock scope show` の `specdock.cli/v2` 応答からパスを解決します。解決できなければ exit 64 になります。
-- 明示した入力が無い、読めない、`--spec-dir` に候補ファイルが無い、campaign が不正な JSON やオブジェクト以外、または `authority_paths` の型が不正な場合は、種別を問わずレビュアーを起動せず exit 64 になります。
-- `spec` と `code` では、packet に書いた文書の全部または一部を取り出せない場合も exit 64 になります。JSON、または YAML の1行形式 `{path: ..., role: ...}` と `authority_paths: [a, b]` を使ってください。指定した `sha256` と実物が一致しない場合は exit 20 です。
-- 合計120KBまでは本文をプロンプトに含め、120KBを超える場合は `.workbench/.../spec-snapshot/` にコピーします。`sha256` は `round-<n>.meta.json` の `spec_bindings` に記録し、`--resume` で未変更の文書の再掲を省きます。
+すべてのレビューに固定済みの仕様書が1件以上必要です。`--resume` でも同じ入力検査を行います。
+
+- `spec` と `code` は `--packet` で版2の JSON を渡し、`documents` に文書を列挙します。役割は `requirement`、`design`、`plan`、`spec`、`decision`、`authority` です。
+- `quality-gate` は `--campaign` で campaign JSON を渡し、`authority_paths` に文書を列挙します。campaign の `repository` は `--repo` と同じ実体を指す必要があります。補足情報として `--packet` を渡す場合は、`documents` や `authority_paths` を含めないでください。
+
+`spec`・`code` 用の packet の例です。
+
+```json
+{
+  "packet_version": 2,
+  "objective": "仕様と実装の整合を確認する",
+  "documents": [
+    {"path": "docs/specs/demo/requirement.md", "role": "requirement"}
+  ]
+}
+```
+
+`sha256` を省略した相対パスは、HEAD の通常のファイルと作業ツリーのバイト列が一致することを照合します。`sha256` を指定した文書は実体をたどり、バイト列を照合します。campaign の `authority_paths` では前者を相対パスの文字列、後者を `{ "path": "絶対パス", "sha256": "64桁の小文字16進" }` で指定します。`--expected-sha` を指定した場合はレビュアーを起動する前に HEAD と照合します。
+
+照合した UTF-8 文書を元の書式で埋め込みます。合計が `--inline-limit-kb`（既定120 KiB）を超えた場合は全件、UTF-8 として読めない文書はサイズにかかわらず、実行ごとの `spec-snapshot/round-<n>-<run_id>/` にコピーします。固定元と文書の SHA-256 は `spec_binding_source` と `spec_bindings` に記録します。検証済みの版2の記録から同じセッションを継続する場合は、役割・パス・ハッシュが同じ文書の再掲を省き、外した文書を明示します。
+
+### `review-run pin` で一覧を作る
+
+```sh
+review-run pin --repo . --dir docs/specs/demo --packet packet.json --dry-run
+review-run pin --repo . --dir docs/specs/demo --packet packet.json
+review-run run --kind spec --repo . --slug demo --packet packet.json
+```
+
+`--dir` は直下の `requirement`、`design`、`plan`、`spec` の `.cue`・`.md` を列挙します。対象外のファイルは標準エラーに表示します。文書を個別に指定するときは `--doc decision=notes/decision.md` のように役割を付けます。既存の JSON packet には `documents` を追記し、`--replace` を指定すると一覧を置き換えます。`--dry-run` は書き込む予定の JSON を標準出力に出します。
+
+quality-gate では次の出力を campaign の `authority_paths` に設定し、`review-run run --kind quality-gate --repo . --slug demo --campaign campaign.json` を実行します。
+
+```sh
+review-run pin --repo . --format authority-paths --doc docs/specs/demo/requirement.md
+```
+
+## 0.1.x からの移行
+
+YAML や旧版の packet は版2の JSON で作り直します。旧 packet の `authority_paths` に指定していたファイルは、`spec`・`code` では `documents` に `decision` または `authority` として登録し、`quality-gate` では campaign の `authority_paths` に移します。
+
+| 廃止した `run` の引数 | 移行先 |
+|---|---|
+| `--spec-scope`・`--spec-dir` | 呼び出し側で文書の場所を選び、`review-run pin --dir DIR` で固定する |
+| `--authority` | `review-run pin --doc authority=PATH` で packet に加える。quality-gate 用は `--format authority-paths` を使う |
+| `--no-auto-spec`・`--spec-dock-cmd` | 引数を外し、版2の packet または campaign で文書を指定する |
+
+廃止引数を指定すると標準出力の JSON に移行先を表示し、exit 64 で終了します。
+
+## 終了コード
+
+| コード | 意味 |
+|---|---|
+| `0` | 検証に合格、または `--no-validate` で結果が作成された。`pin` は一覧の作成に成功 |
+| `3` | API の枠を使えず、サブスクリプションの枠でも実行できない |
+| `10` | 検証済みのレビュー結果に P0 または P1 がある |
+| `20` | HEAD や文書の固定が不一致、レビュアーの実行に失敗、またはレビュー結果が無効 |
+| `64` | 入力形式の誤り、文書がない・読めない、廃止引数などの入力エラー |
 
 ## 著者回答メモ
 
@@ -91,7 +144,7 @@ billing = "sub-only" # この provider は API の枠を試さない（既定は
 - 最優先の経路以外で結果を得たとき（resume に失敗して白紙で得たときを含む）は `fallback: true` になり、標準エラーに `review-run: WARNING: fallback <provider>/<tier> -> <provider>/<tier> (<reason_code>)` を1行出します。標準出力は JSON だけです。
 - 子プロセス（claude・codex）の stdout・stderr の生の文字列は、要約・meta・circuit のファイルに残しません。失敗の詳細は、API キーを伏せて1行に縮め、標準エラーにだけ出します。
 - すべての候補が失敗したとき（exit 20）は、`attempts` を要約と `<review-dir>/failed-runs/` に残し、round の番号と `latest.meta.json` は進めません。
-- `latest.meta.json` は、`validate-review.py` が exit 0 か 10 のとき（または `--no-validate` のとき）だけ更新します。meta の `validation_exit_code` に検証の終了コードを残します。
+- `latest.meta.json` は、`validate-review.py` が exit 0 か 10 のときだけ更新します。meta の `validation_exit_code` に検証の終了コードを残します。`--no-validate` の実行では最新の記録を更新せず、要約に `validated: false` を出します。
 - `--output` に既にあるファイル（または付随する `.meta.json`・`.check.json`）を指定すると、上書きせず exit 64 です。
 - `--resume <SESSION_ID>` は、review-dir の meta からその session の provider と枠を探し、その経路で resume します。見つからず `--provider auto` なら exit 64 です。
 

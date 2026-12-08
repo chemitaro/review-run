@@ -30,7 +30,7 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt_in = sys.stdin.read()
+prompt_in = sys.stdin.buffer.read().decode("utf-8")
 mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
 rec = {{
     "args": args,
@@ -50,6 +50,15 @@ if "$schema" in json.loads(args[args.index("--json-schema") + 1]):
 
 if mode == "quota_fail_api" and rec["has_api_key"]:
     sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
+    sys.exit(1)
+
+if mode == "mutate-before-fallback":
+    changes = Path({str(mode_file.with_name('mutations.json'))!r})
+    for path, new_contents in json.loads(changes.read_text(encoding="utf-8")).items():
+        Path(path).write_text(new_contents, encoding="utf-8")
+    sys.exit(1)
+
+if mode == "resume-stale" and rec["resume"]:
     sys.exit(1)
 
 if mode == "secret-failure":
@@ -101,20 +110,38 @@ print("digest-clean-123")
     return cdir
 
 
+def write_packet(path: Path, *documents: dict) -> Path:
+    path.write_text(json.dumps({"packet_version": 2, "documents": documents}), encoding="utf-8")
+    return path
+
+
+def content_ref(path: Path, role: str = "spec") -> dict:
+    return {"path": str(path), "role": role, "sha256": sha256(path.read_bytes()).hexdigest()}
+
+
 def run_mock_review(tmp, *args, with_spec=True):
+    if not (tmp / ".git").exists():
+        commit_fixture(tmp)
     mode = tmp / "mode.txt"
     if not mode.exists():
         mode.write_text("ok", encoding="utf-8")
     claude = make_mock_claude(tmp, mode, tmp / "calls.jsonl")
     spec_args = []
-    if with_spec and not {"--packet", "--spec-dir", "--spec-scope", "--authority", "--campaign"}.intersection(args):
-        spec_dir = tmp / "test-spec"
-        spec_dir.mkdir(exist_ok=True)
-        (spec_dir / "requirement.md").write_text("# Test requirements\n", encoding="utf-8")
-        spec_args = ["--spec-dir", str(spec_dir)]
+    kind = args[args.index("--kind") + 1] if "--kind" in args else "spec"
+    option = "--campaign" if kind == "quality-gate" else "--packet"
+    if with_spec and option not in args:
+        document = tmp / "test-requirement.md"
+        document.write_text("# Test requirements\n", encoding="utf-8")
+        ref = content_ref(document, "requirement")
+        if kind == "quality-gate":
+            source = tmp / "auto-campaign.json"
+            authority = {key: ref[key] for key in ("path", "sha256")}
+            source.write_text(json.dumps({"repository": str(tmp), "authority_paths": [authority]}), encoding="utf-8")
+        else:
+            source = write_packet(tmp / "auto-packet.json", ref)
+        spec_args = [option, str(source)]
     return main([
         "run", "--kind", "spec", "--repo", str(tmp), "--review-dir", str(tmp.parent / (tmp.name + "-review")),
-        "--expected-sha", "current-sha",
         "--contract-dir", str(tmp / "contracts"),
         "--config", str(tmp / "config.toml"), "--env-file", str(tmp / ".env"),
         "--claude-cmd", str(claude), "--codex-cmd", str(tmp / "mock-codex"),
@@ -130,7 +157,7 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+prompt = sys.stdin.buffer.read().decode("utf-8")
 root = Path(__file__).parent
 with (root / "codex.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps({"args": args, "prompt_full": prompt,
@@ -516,6 +543,10 @@ def test_failed_run_persists_only_classification_and_preserves_round(tmp_path, c
     failed_path = Path(failure["failed_run_path"])
     assert list((review_dir / "failed-runs").glob("*.json")) == [failed_path]
     assert json.loads(failed_path.read_text(encoding="utf-8"))["attempts"] == failure["attempts"]
+    failed_meta = json.loads(failed_path.read_bytes())
+    assert failed_meta["spec_binding_version"] == 2
+    assert failed_meta["spec_binding_source"]["type"] == "packet"
+    assert failed_meta["spec_bindings"][0]["sha256"] == sha256(b"# Test requirements\n").hexdigest()
     assert [row["reason_code"] for row in failure["attempts"]] == ["quota_exhausted", "cli_failed"]
     assert (review_dir / "latest.meta.json").read_bytes() == latest
     assert not (review_dir / "round-2.json").exists()
@@ -544,24 +575,27 @@ def test_latest_only_advances_after_accepted_validation(tmp_path, capsys):
     assert run_mock_review(tmp_path, *args, "--no-validate") == 0
     first = json.loads(capsys.readouterr().out)
     latest_path = Path(first["meta_path"]).with_name("latest.meta.json")
-    original = latest_path.read_bytes()
-    assert json.loads(original)["validation_exit_code"] is None
+    assert first["validated"] is False
+    assert not latest_path.exists()
 
     validator = contract_dir / "validate-review.py"
     for code in (20, 10, 0):
         validator.write_text(f'print(\'{{"exit_code": {code}}}\')\nraise SystemExit({code})\n', encoding="utf-8")
         assert run_mock_review(tmp_path, *args) == code
         result = json.loads(capsys.readouterr().out)
+        assert result["validated"] is True
         round_meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
         assert round_meta["validation_exit_code"] == code
         if code == 20:
-            assert latest_path.read_bytes() == original
+            assert not latest_path.exists()
         else:
             assert json.loads(latest_path.read_bytes()) == round_meta
 
+    original = latest_path.read_bytes()
     assert run_mock_review(tmp_path, *args, "--no-validate") == 0
-    assert json.loads(capsys.readouterr().out)["round"] == 5
-    assert json.loads(latest_path.read_bytes())["validation_exit_code"] is None
+    result = json.loads(capsys.readouterr().out)
+    assert result["round"] == 5 and result["validated"] is False
+    assert latest_path.read_bytes() == original
 
 
 def test_explicit_output_collision_never_launches_reviewer(tmp_path, capsys):
@@ -611,7 +645,7 @@ def test_latest_named_output_outside_review_dir_is_allowed(tmp_path, capsys):
 
 def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
     contract_dir = make_fake_contracts(tmp_path)
-    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test", "--no-validate")
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
     assert run_mock_review(tmp_path, *args) == 0
     result = json.loads(capsys.readouterr().out)
     latest_path = Path(result["meta_path"]).with_name("latest.meta.json")
@@ -625,7 +659,7 @@ def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
         "marker.touch()\n",
         encoding="utf-8",
     )
-    assert run_mock_review(tmp_path, *args) == 20
+    assert run_mock_review(tmp_path, *args, "--no-validate") == 20
     assert "digest changed" in json.loads(capsys.readouterr().out)["error"]
     assert latest_path.read_bytes() == original
 
@@ -749,6 +783,9 @@ def test_installed_contracts_convert_and_remain_unchanged(tmp_path, installed_co
         else:
             assert finding_items == {"$ref": "#/$defs/finding"}
 
+    commit_fixture(tmp_path)
+    with (tmp_path / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+        stream.write("\n/calls.jsonl\n")
     assert run_mock_review(
         tmp_path, "--contract-dir", str(directory), "--provider", "anthropic", "--billing", "sub-only",
         "--model", "test", "--no-validate",
@@ -889,18 +926,11 @@ def assert_spec_input_rejected(tmp_path, capsys, *args, error, code=64, with_spe
     assert latest.read_bytes() == before
 
 
-@pytest.mark.parametrize("option", ["--packet", "--campaign", "--response-note", "--spec-dir", "--authority"])
+@pytest.mark.parametrize("option", ["--packet", "--campaign", "--response-note"])
 def test_explicit_input_path_missing(tmp_path, capsys, option):
     make_fake_contracts(tmp_path)
     missing = tmp_path / "missing"
     assert_spec_input_rejected(tmp_path, capsys, option, str(missing), error=missing)
-
-
-def test_empty_explicit_spec_dir_is_rejected_for_quality_gate(tmp_path, capsys):
-    make_fake_contracts(tmp_path)
-    spec_dir = tmp_path / "empty-spec"
-    spec_dir.mkdir()
-    assert_spec_input_rejected(tmp_path, capsys, "--kind", "quality-gate", "--spec-dir", str(spec_dir), error=spec_dir)
 
 
 @pytest.mark.parametrize(("option", "field"), [("--packet", "documents"), ("--campaign", "authority_paths")])
@@ -910,8 +940,15 @@ def test_explicit_input_path_missing_in_manifest(tmp_path, capsys, option, field
     present = tmp_path / "present.md"
     present.write_text("R1\n" * 500, encoding="utf-8")
     manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps({field: [{"path": str(present)}, {"path": str(missing)}]}), encoding="utf-8")
-    assert_spec_input_rejected(tmp_path, capsys, option, str(manifest), error=missing)
+    first = content_ref(present)
+    second = {"path": str(missing), "role": "spec", "sha256": "0" * 64}
+    kind = "spec" if field == "documents" else "quality-gate"
+    if kind == "spec":
+        write_packet(manifest, first, second)
+    else:
+        authorities = [{key: ref[key] for key in ("path", "sha256")} for ref in (first, second)]
+        manifest.write_text(json.dumps({"repository": str(tmp_path), field: authorities}), encoding="utf-8")
+    assert_spec_input_rejected(tmp_path, capsys, "--kind", kind, option, str(manifest), error=missing)
 
 
 @pytest.mark.parametrize("contents", ["{", "[]", '{"authority_paths": {}}', '{"authority_paths": [42]}',
@@ -935,90 +972,377 @@ def test_unreadable_explicit_document_is_rejected(tmp_path, capsys, monkeypatch)
         return original_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", open_path)
-    assert_spec_input_rejected(tmp_path, capsys, "--authority", str(document), error=document)
+    ref = {"path": str(document), "role": "spec", "sha256": "0" * 64}
+    packet = write_packet(tmp_path / "unreadable.json", ref)
+    assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error=document)
 
 
-@pytest.mark.parametrize(("kind", "contents"), [
-    ("spec", "unrecognized: true\n"),
-    ("spec", 'documents:\n  - {path: valid.md, role: spec}\n  - path: other.md\n    role: spec\n'),
-    ("code", 'documents:\n  - {path: valid.md, role: spec}\nauthority_paths:\n  - other.md\n'),
-    ("spec", '{"documents": []}'),
-    ("code", '{"documents": [{"path": "valid.md"}, {"role": "spec"}]}'),
-    ("code", '{"documents": [{"path": "valid.md"}], "authority_paths": [42]}'),
+def test_packet_v2_rejects_yaml(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    (tmp_path / "requirement.md").write_text("Review this requirement", encoding="utf-8")
+    packet = tmp_path / "packet.yaml"
+    packet.write_text("documents: [{path: requirement.md, role: requirement}]\n", encoding="utf-8")
+    assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error="JSON")
+
+
+@pytest.mark.parametrize(("contents", "reason"), [
+    (b'{"documents":[{"path":"valid.md","role":"spec"}]}', "packet_version"),
+    (b'{"packet_version":true}', "packet_version"),
+    (b'{"packet_version":2.0}', "packet_version"),
+    (b'{"packet_version":"2"}', "packet_version"),
+    (b'{"packet_version":2,"packet_version":2}', "duplicate key"),
+    (b'{"packet_version":2,"objective":NaN}', "NaN"),
+    (b'{"packet_version":2,"objective":Infinity}', "Infinity"),
+    (b'[]', "object"),
+    (b'\xff', "UTF-8"),
 ])
-def test_packet_rejects_missing_or_partly_unparsed_documents(tmp_path, capsys, kind, contents):
+def test_packet_v2_rejects_invalid_json_and_version(tmp_path, capsys, contents, reason):
     make_fake_contracts(tmp_path)
-    (tmp_path / "valid.md").write_text("R1\n" * 500, encoding="utf-8")
-    packet = tmp_path / "packet.yaml"
-    packet.write_text(contents, encoding="utf-8")
-    assert_spec_input_rejected(tmp_path, capsys, "--kind", kind, "--packet", str(packet),
-                               error="packet format could not be read")
+    (tmp_path / "valid.md").write_text("Review this requirement", encoding="utf-8")
+    packet = tmp_path / "packet.json"
+    packet.write_bytes(contents)
+    assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error=reason)
 
 
-def test_packet_keeps_one_line_documents_and_authorities(tmp_path, capsys):
+@pytest.mark.parametrize("kind", ["spec", "code"])
+@pytest.mark.parametrize(("fields", "reason"), [
+    (None, "--packet"),
+    ({}, "documents"),
+    ({"documents": []}, "documents"),
+    ({"documents": [{"path": "valid.md", "role": "unknown"}]}, "role"),
+    ({"documents": [{"path": "valid.md"}]}, "role"),
+    ({"documents": [{"path": "valid.md", "role": "spec", "extra": 1}]}, "extra"),
+    ({"documents": [{"path": "valid.md", "role": "spec", "sha256": "A" * 64}]}, "sha256"),
+    ({"documents": [{"path": "valid.md", "role": "spec", "sha256": None}]}, "sha256"),
+    ({"authority_paths": ["valid.md"]}, "role: decision"),
+])
+def test_packet_v2_requires_document_refs(tmp_path, capsys, kind, fields, reason):
     make_fake_contracts(tmp_path)
-    (tmp_path / "requirement.md").write_text("Required behavior", encoding="utf-8")
-    (tmp_path / "decision-a.md").write_text("Decision A", encoding="utf-8")
-    (tmp_path / "decision-b.md").write_text("Decision B", encoding="utf-8")
-    packet = tmp_path / "packet.yaml"
-    packet.write_text(
-        "# Ignored: {path: missing.md, role: spec}\n"
-        "documents:\n  - {path: requirement.md, role: requirement}\n"
-        "authority_paths: ['decision-a.md', decision-b.md]\n", encoding="utf-8",
-    )
-    assert run_mock_review(tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only",
-                           "--model", "test") == 0, capsys.readouterr()
-    output = json.loads(capsys.readouterr().out)
-    meta = json.loads(Path(output["meta_path"]).read_text(encoding="utf-8"))
-    assert [(entry["role"], entry["path"]) for entry in meta["spec_bindings"]] == [
-        ("requirement", "requirement.md"), ("authority", "decision-a.md"), ("authority", "decision-b.md"),
-    ]
+    (tmp_path / "valid.md").write_text("Review this requirement", encoding="utf-8")
+    args = ["--kind", kind]
+    if fields is not None:
+        packet = tmp_path / "packet.json"
+        packet.write_text(json.dumps({"packet_version": 2, **fields}), encoding="utf-8")
+        args.extend(("--packet", str(packet)))
+    assert_spec_input_rejected(tmp_path, capsys, *args, error=reason, with_spec=False)
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("missing-campaign", "--campaign"),
+    ("empty-authorities", "authority_paths"),
+    ("different-repository", "repository"),
+    ("packet-documents", "documents"),
+    ("packet-authorities", "authority_paths"),
+    ("relative-object-path", "authority_paths"),
+    ("parent-relative-path", "authority_paths"),
+])
+def test_quality_gate_uses_campaign_authorities(tmp_path, capsys, scenario, reason):
+    make_fake_contracts(tmp_path)
+    (tmp_path / "valid.md").write_text("Gate authority", encoding="utf-8")
+    args = ["--kind", "quality-gate"]
+    if scenario != "missing-campaign":
+        authorities = {
+            "empty-authorities": [],
+            "relative-object-path": [{"path": "valid.md", "sha256": "a" * 64}],
+            "parent-relative-path": ["../valid.md"],
+        }.get(scenario, ["valid.md"])
+        repository = tmp_path.parent if scenario == "different-repository" else tmp_path
+        campaign = tmp_path / "campaign.json"
+        campaign.write_text(json.dumps({"repository": str(repository), "authority_paths": authorities}), encoding="utf-8")
+        args.extend(("--campaign", str(campaign)))
+    if scenario.startswith("packet-"):
+        key = "documents" if scenario == "packet-documents" else "authority_paths"
+        packet = tmp_path / "packet.json"
+        packet.write_text(json.dumps({"packet_version": 2, key: []}), encoding="utf-8")
+        args.extend(("--packet", str(packet)))
+    assert_spec_input_rejected(tmp_path, capsys, *args, error=reason, with_spec=False)
 
 
 def test_packet_hash_mismatch_retains_exit_20(tmp_path, capsys):
     make_fake_contracts(tmp_path)
     document = tmp_path / "requirement.md"
     document.write_text("R1", encoding="utf-8")
-    packet = tmp_path / "packet.json"
-    packet.write_text(json.dumps({"documents": [{"path": document.name, "sha256": "0" * 64}]}), encoding="utf-8")
+    packet = write_packet(tmp_path / "packet.json", {"path": document.name, "role": "spec", "sha256": "0" * 64})
     assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error="SHA-256 mismatch", code=20)
 
 
-def test_quality_gate_keeps_readable_paths_in_partly_unparsed_packet(tmp_path, capsys):
+def commit_fixture(repo: Path, *paths: str) -> str:
+    if not (repo / ".git").exists():
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    if paths:
+        subprocess.run(["git", "add", "--", *paths], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+         "commit", "-qm", "fixture", "--allow-empty"], cwd=repo, check=True,
+    )
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+@pytest.mark.parametrize(("scenario", "code", "error"), [
+    ("untracked", 20, "not a regular file at"),
+    ("modified", 20, "working tree differs"),
+    ("symlink", 20, "pin it by sha256"),
+    ("missing", 64, "not a file"),
+    ("directory", 64, "not a file"),
+    ("absolute-unhashed", 64, "relative path"),
+    ("noncanonical", 64, "relative path"),
+    ("duplicate", 64, "duplicate"),
+])
+def test_document_binding_rejects_invalid_evidence(tmp_path, capsys, scenario, code, error):
     make_fake_contracts(tmp_path)
-    (tmp_path / "valid.md").write_text("Evidence", encoding="utf-8")
-    packet = tmp_path / "packet.json"
-    packet.write_text('{"documents": [{"path": "valid.md"}, {"role": "spec"}]}', encoding="utf-8")
-    assert run_mock_review(tmp_path, "--kind", "quality-gate", "--packet", str(packet), "--provider", "anthropic",
-                           "--billing", "sub-only", "--model", "test") == 0, capsys.readouterr()
+    document = tmp_path / "spec.md"
+    document.write_text("Same canonical content\n" * 100, encoding="utf-8")
+    alias = tmp_path / "alias.md"
+    alias.symlink_to(document.name)
+    head = commit_fixture(tmp_path, *(() if scenario == "untracked" else (document.name, alias.name)))
+    if scenario == "modified":
+        document.write_text("Edited", encoding="utf-8")
+    if scenario in ("missing", "directory"):
+        document.unlink()
+    if scenario == "directory":
+        document.mkdir()
+    path = {"symlink": alias.name, "absolute-unhashed": str(document), "noncanonical": "./spec.md"}.get(
+        scenario, document.name,
+    )
+    refs = [{"path": path, "role": "spec"}]
+    if scenario == "duplicate":
+        refs.append(content_ref(alias, "authority"))
+    packet = write_packet(tmp_path / "packet.json", *refs)
+    output = tmp_path.with_name(tmp_path.name + "-review") / "new-dir" / "result.json"
+    assert_spec_input_rejected(
+        tmp_path, capsys, "--packet", str(packet), "--expected-sha", head, "--output", str(output),
+        error=error, code=code,
+    )
+
+
+@pytest.mark.parametrize("revision", ["previous-commit", "invalid-value"])
+def test_expected_sha_rejects_stale_or_invalid_revision(tmp_path, capsys, revision):
+    make_fake_contracts(tmp_path)
+    previous = commit_fixture(tmp_path)
+    head = commit_fixture(tmp_path)
+    assert previous != head
+    expected = previous if revision == "previous-commit" else revision
+    assert_spec_input_rejected(
+        tmp_path, capsys, "--expected-sha", expected, error=f"does not match HEAD {head}", code=20,
+    )
+
+
+def test_document_binding_accepts_committed_file_and_content_pinned_external_symlink(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    committed = tmp_path / "empty.md"
+    committed.touch()
+    head = commit_fixture(tmp_path, committed.name)
+    external = tmp_path.with_name(tmp_path.name + "-canonical.md")
+    external.write_text("Externally pinned requirement", encoding="utf-8")
+    alias = tmp_path / "linked.md"
+    alias.symlink_to(external)
+    packet = write_packet(
+        tmp_path / "packet.json", {"path": committed.name, "role": "design"}, content_ref(alias, "requirement"),
+    )
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--expected-sha", head[:12],
+        "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
     result = json.loads(capsys.readouterr().out)
     meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
-    assert [entry["path"] for entry in meta["spec_bindings"]] == ["valid.md"]
+    assert meta["reviewed_sha"] == head
+    assert [entry["bytes"] for entry in meta["spec_bindings"]] == [0, len(external.read_bytes())]
+    committed_entry, external_entry = meta["spec_bindings"]
+    assert committed_entry == {
+        "role": "design", "path": committed.name, "real_path": str(committed.resolve()), "pin": "commit",
+        "sha256": sha256(b"").hexdigest(), "git_blob": subprocess.check_output(
+            ["git", "rev-parse", "HEAD:empty.md"], cwd=tmp_path, text=True,
+        ).strip(), "bytes": 0, "encoding": "utf-8", "delivery": "inline", "snapshot_path": None,
+    }
+    assert external_entry["real_path"] == str(external.resolve()) and external_entry["pin"] == "sha256"
+    assert external_entry["path"] == str(alias) and external_entry["git_blob"] is None
+    assert "Externally pinned requirement" in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("kind", ["spec", "code"])
-@pytest.mark.parametrize("has_blank_document", [False, True])
-def test_spec_and_code_require_nonblank_documents(tmp_path, capsys, kind, has_blank_document):
+def test_delivery_preserves_inline_utf8_and_snapshots_binary(tmp_path, capsys):
     make_fake_contracts(tmp_path)
-    args = ["--kind", kind]
-    if has_blank_document:
-        document = tmp_path / "requirement.md"
-        document.write_text("\n\t　 " * 600, encoding="utf-8")
-        args.extend(("--authority", str(document), "--resume"))
-    assert_spec_input_rejected(tmp_path, capsys, *args, error="no specification documents", with_spec=False)
-
-
-def test_quality_gate_runs_without_documents(tmp_path, capsys):
-    make_fake_contracts(tmp_path)
-    assert run_mock_review(tmp_path, "--kind", "quality-gate", "--provider", "anthropic", "--billing", "sub-only",
-                           "--model", "test", with_spec=False) == 0, capsys.readouterr()
+    text = tmp_path / "text.md"
+    raw = b" lead \r\n`````\r\n  last \r\n"
+    text.write_bytes(raw)
+    binary = tmp_path / "binary.cue"
+    binary.write_bytes(b"\x80\x00\xff\n")
+    packet = write_packet(tmp_path / "packet.json", content_ref(text), content_ref(binary, "design"))
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
     result = json.loads(capsys.readouterr().out)
-    assert (tmp_path / "calls.jsonl").is_file()
-    assert json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))["spec_bindings"] == []
+    prompt = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))["prompt_full"]
+    assert "``````\n" + raw.decode() + "\n``````" in prompt
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    inline, snapshot = meta["spec_bindings"]
+    assert inline["delivery"] == "inline"
+    assert snapshot["delivery"] == "snapshot"
+    snapshot_path = Path(snapshot["snapshot_path"])
+    assert snapshot_path.read_bytes() == binary.read_bytes()
+    assert str(snapshot_path) in prompt
 
 
-def make_mock_spec_dock(tmp_path, payload, *, code=0):
-    script = tmp_path / "mock-spec-dock"
+def test_delivery_uses_original_inputs_after_provider_fallback(tmp_path, capsys):
+    contracts = make_fake_contracts(tmp_path)
+    (contracts / "perspectives").mkdir()
+    (contracts / "perspectives" / "initial.md").write_text("First perspective", encoding="utf-8")
+    (contracts / "perspectives" / "edited.md").write_text("Different perspective", encoding="utf-8")
+    make_mock_codex(tmp_path)
+    document = tmp_path / "spec.md"
+    document.write_text("Original specification\n", encoding="utf-8")
+    campaign_obj = {
+        "repository": str(tmp_path), "active_perspectives": ["initial"],
+        "authority_paths": [{"path": str(document), "sha256": sha256(document.read_bytes()).hexdigest()}],
+    }
+    campaign = tmp_path / "campaign.json"
+    original_campaign = "\n" + json.dumps(campaign_obj, indent=2) + "\n "
+    campaign.write_text(original_campaign, encoding="utf-8")
+    packet = tmp_path / "packet.json"
+    original_packet = ' \n{"packet_version": 2, "objective": "Original objective"}\n '
+    packet.write_text(original_packet, encoding="utf-8")
+    (tmp_path / "mode.txt").write_text("mutate-before-fallback", encoding="utf-8")
+    (tmp_path / "mutations.json").write_text(json.dumps({
+        str(document): "Changed specification",
+        str(packet): '{"packet_version": 2, "objective": "Changed objective"}',
+        str(campaign): json.dumps({**campaign_obj, "active_perspectives": ["edited"]}),
+    }), encoding="utf-8")
+    assert run_mock_review(
+        tmp_path, "--kind", "quality-gate", "--packet", str(packet), "--campaign", str(campaign),
+        "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    result = json.loads(capsys.readouterr().out)
+    calls = codex_calls(tmp_path)
+    assert result["provider"] == "openai" and len(calls) == 1
+    prompt = calls[0]["prompt_full"]
+    assert original_packet in prompt and original_campaign in prompt
+    assert "Original specification\n" in prompt and "First perspective" in prompt
+    for changed in ("Changed objective", "Changed specification", "Different perspective"):
+        assert changed not in prompt
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    assert meta["spec_bindings"][0]["sha256"] == sha256(b"Original specification\n").hexdigest()
+    assert meta["spec_binding_source"] == {
+        "type": "campaign", "path": str(campaign.resolve()), "sha256": sha256(original_campaign.encode()).hexdigest(),
+    }
+
+
+def test_binding_meta_hashes_document_content_as_an_unordered_set(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    document_contents = (b"One", b"Two", b"One")
+    refs = []
+    for idx, contents in enumerate(document_contents):
+        document = tmp_path / f"spec-{idx}.md"
+        document.write_bytes(contents)
+        refs.append(content_ref(document))
+    digests = {sha256(b"One").hexdigest(), sha256(b"Two").hexdigest()}
+    expected = sha256(("\n".join(sorted(digests)) + "\n").encode("ascii")).hexdigest()
+    for ordering in (refs, refs[::-1]):
+        packet = write_packet(tmp_path / "set.json", *ordering)
+        assert run_mock_review(
+            tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+        ) == 0, capsys.readouterr()
+        summary = json.loads(capsys.readouterr().out)
+        meta_path = Path(summary["meta_path"])
+        meta = json.loads(meta_path.read_bytes())
+        assert meta["spec_binding_version"] == 2
+        assert meta["spec_binding_source"] == {
+            "type": "packet", "path": str(packet.resolve()), "sha256": sha256(packet.read_bytes()).hexdigest(),
+        }
+        assert meta["spec_set_sha256"] == expected and "spec_scope" not in meta
+        assert [item["path"] for item in meta["spec_bindings"]] == [ref["path"] for ref in ordering]
+        assert meta_path.with_name("latest.meta.json").read_bytes() == meta_path.read_bytes()
+
+
+@pytest.mark.parametrize(("previous_version", "validation_code", "stale"), [
+    (2, 0, False), (2, 10, True), (1, 0, False), (2, 20, False), (2, None, False),
+])
+def test_resume_binding_uses_only_accepted_v2_evidence(tmp_path, capsys, previous_version, validation_code, stale):
+    make_fake_contracts(tmp_path)
+    docs = {name: tmp_path / f"{name}.md" for name in ("same", "change", "drop", "add", "role")}
+    for name, document in docs.items():
+        document.write_text(f"Original body for {name}", encoding="utf-8")
+    prior_refs = [content_ref(docs[name]) for name in ("same", "change", "drop", "role")]
+    review_dir = tmp_path.with_name(tmp_path.name + "-review")
+    review_dir.mkdir()
+    previous = {
+        "round": 1, "kind": "spec", "provider": "anthropic", "billing_tier": "subscription",
+        "session_id": "accepted-test-session", "spec_binding_version": previous_version,
+        "validation_exit_code": validation_code, "spec_bindings": prior_refs,
+    }
+    (review_dir / "latest.meta.json").write_text(json.dumps(previous), encoding="utf-8")
+    docs["change"].write_text("Updated body for change", encoding="utf-8")
+    docs["drop"].unlink()
+    packet = write_packet(
+        tmp_path / "packet.json", *(content_ref(docs[name]) for name in ("same", "change", "add")),
+        content_ref(docs["role"], "design"),
+    )
+    if stale:
+        (tmp_path / "mode.txt").write_text("resume-stale", encoding="utf-8")
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test", "--resume",
+    ) == 0, capsys.readouterr()
+    capsys.readouterr()
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert calls[0]["resume"] == "accepted-test-session"
+    prompt = calls[0]["prompt_full"]
+    assert "Updated body for change" in prompt and "Original body for add" in prompt and "Original body for role" in prompt
+    if previous_version == 2 and validation_code in (0, 10):
+        assert "Original body for same" not in prompt
+        assert f"前回から変更なし（sha256={prior_refs[0]['sha256']}、本文を省略）" in prompt
+        removed = prompt.split("### 現在の根拠ではない文書", 1)[1]
+        assert str(docs["drop"]) in removed and str(docs["role"]) in removed
+    else:
+        assert "Original body for same" in prompt and "前回から変更なし" not in prompt
+    assert "Original body for drop" not in prompt
+    if stale:
+        assert len(calls) == 2 and calls[1]["resume"] is None
+        assert "Original body for same" in calls[1]["prompt_full"]
+        assert "前回から変更なし" not in calls[1]["prompt_full"]
+
+
+def test_delivery_keeps_previous_round_snapshot(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    document = tmp_path / "spec.md"
+    results = []
+    for contents in (b"original\n" * 200, b"updated\n" * 200):
+        document.write_bytes(contents)
+        packet = write_packet(tmp_path / "packet.json", content_ref(document))
+        assert run_mock_review(
+            tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only",
+            "--model", "test", "--inline-limit-kb", "1",
+        ) == 0, capsys.readouterr()
+        summary = json.loads(capsys.readouterr().out)
+        meta = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+        snapshot = Path(meta["spec_bindings"][0]["snapshot_path"])
+        assert snapshot.read_bytes() == contents
+        assert snapshot.parent.name.startswith(f"round-{summary['round']}-")
+        results.append((snapshot, snapshot.stat().st_mtime_ns))
+    first, first_mtime = results[0]
+    second, _ = results[1]
+    assert first.parent != second.parent
+    assert first.read_bytes() == b"original\n" * 200
+    assert first.stat().st_mtime_ns == first_mtime
+
+
+def test_delivery_failure_cleans_partial_snapshot(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    documents = [tmp_path / "one.md", tmp_path / "two.md"]
+    for document in documents:
+        document.write_bytes(b"text\n" * 300)
+    packet = write_packet(tmp_path / "packet.json", *(content_ref(doc) for doc in documents))
+    open_path = Path.open
+
+    def fail_second_snapshot(path, *args, **kwargs):
+        if path.name == "02-spec-two.md":
+            raise OSError("test snapshot write failure")
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_second_snapshot)
+    assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error="test snapshot write failure", code=20)
+
+
+def make_mock_spec_dock(tmp_path, payload):
+    tmp_path.mkdir(exist_ok=True)
+    script = tmp_path / "spec-dock"
     script.write_text(
         f"""#!/usr/bin/env python3
 import json, sys
@@ -1026,64 +1350,42 @@ from pathlib import Path
 with Path(__file__).with_suffix('.jsonl').open('a', encoding='utf-8') as log:
     log.write(json.dumps(sys.argv[1:]) + '\\n')
 print(json.dumps({payload!r}))
-if {code}:
-    print('scope lookup failed', file=sys.stderr)
-sys.exit({code})
 """, encoding="utf-8",
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     return script
 
 
-@pytest.mark.parametrize("compatibility_args", [(), ("--no-auto-spec",)])
-def test_spec_dock_is_not_called_automatically(tmp_path, capsys, compatibility_args):
-    make_fake_contracts(tmp_path)
-    (tmp_path / "spec-dock").mkdir()
-    spec_dir = tmp_path / "active-spec"
-    spec_dir.mkdir()
-    (spec_dir / "spec.md").write_text("Active spec", encoding="utf-8")
-    mock_sd = make_mock_spec_dock(tmp_path, {"data": {"selection": {"scope_id": "iss-00123"},
-                                                      "scope": {"path": str(spec_dir)}}})
-    assert_spec_input_rejected(tmp_path, capsys, "--spec-dock-cmd", str(mock_sd), *compatibility_args,
-                               error="no specification documents", with_spec=False)
-    assert not mock_sd.with_suffix(".jsonl").exists()
-
-
-def test_explicit_spec_scope_failure_explains_lookup(tmp_path, capsys):
-    make_fake_contracts(tmp_path)
-    mock_sd = make_mock_spec_dock(tmp_path, {}, code=1)
-    assert run_mock_review(tmp_path, "--spec-scope", "iss-00123", "--spec-dock-cmd", str(mock_sd),
-                           "--provider", "anthropic", "--billing", "sub-only", "--model", "test") == 64
-    captured = capsys.readouterr()
-    assert captured.err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
-    error = json.loads(captured.out)["error"]
-    for evidence in (f"{mock_sd} scope show iss-00123 --json", "exit 1", "scope lookup failed",
-                     "data.path", "data.result.path", "data.result.scope.path", "data.scope.path"):
-        assert evidence in error
-    assert json.loads(mock_sd.with_suffix(".jsonl").read_text(encoding="utf-8")) == [
-        "scope", "show", "iss-00123", "--json",
-    ]
-    assert not (tmp_path / "calls.jsonl").exists()
-
-
-@pytest.mark.parametrize("payload", [
-    {"data": {"result": {"path": "scope-dir"}}},
-    {"data": {"scope": {"path": "scope-dir"}}},
+@pytest.mark.parametrize("retired", [
+    ("--spec-scope", "iss-00123"), ("--spec-dir", "spec"), ("--authority", "decision.md"),
+    ("--no-auto-spec",), ("--spec-dock-cmd", "spec-dock"), ("--spec-scope=",),
 ])
-def test_explicit_spec_scope_resolves_compatible_relative_paths(tmp_path, capsys, payload):
+def test_retired_spec_flags_report_migration_before_config(tmp_path, capsys, monkeypatch, retired):
+    mock = make_mock_spec_dock(tmp_path, {})
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    (tmp_path / "config.toml").write_text("invalid TOML", encoding="utf-8")
+    flag = retired[0].removesuffix("=")
+    assert_spec_input_rejected(tmp_path, capsys, *retired, error=f"{flag} was removed in 0.2.0", with_spec=False)
+    assert not mock.with_suffix(".jsonl").exists()
+
+
+def test_packet_does_not_discover_spec_dock(tmp_path, capsys, monkeypatch):
     make_fake_contracts(tmp_path)
-    scope_dir = tmp_path / "scope-dir"
-    scope_dir.mkdir()
-    (scope_dir / "spec.md").write_text("Scope requirements", encoding="utf-8")
-    mock_sd = make_mock_spec_dock(tmp_path, payload)
-    assert run_mock_review(tmp_path, "--spec-scope", "iss-00123", "--spec-dock-cmd", str(mock_sd),
-                           "--spec-dir", "ignored", "--provider", "anthropic", "--billing", "sub-only",
-                           "--model", "test") == 0, capsys.readouterr()
-    captured = capsys.readouterr()
-    assert captured.err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
-    result = json.loads(captured.out)
-    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
-    assert [entry["path"] for entry in meta["spec_bindings"]] == ["scope-dir/spec.md"]
+    spec_dock = tmp_path / "spec-dock"
+    spec_dock.mkdir()
+    (spec_dock / "requirement.md").write_text("Do not use this active scope", encoding="utf-8")
+    mock = make_mock_spec_dock(tmp_path / "bin", {"data": {"path": str(spec_dock)}})
+    monkeypatch.setenv("PATH", str(mock.parent) + os.pathsep + os.environ["PATH"])
+    explicit = tmp_path / "explicit.md"
+    explicit.write_text("Use this pinned text", encoding="utf-8")
+    packet = write_packet(tmp_path / "packet.json", content_ref(explicit))
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    assert not mock.with_suffix(".jsonl").exists()
+    prompt = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))["prompt_full"]
+    assert "Use this pinned text" in prompt
+    assert "Do not use this active scope" not in prompt
 
 
 @pytest.mark.parametrize(("source", "review_args", "include_note"), [
@@ -1138,9 +1440,10 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.1.3"
+    assert capsys.readouterr().out.strip() == "review-run 0.2.0"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.1.3"
+    assert metadata["project"]["version"] == "0.2.0"
+    assert "SpecDock" not in metadata["project"]["description"]
 
 
 def test_release_help_explains_spec_inputs_and_outputs(capsys):
@@ -1148,18 +1451,24 @@ def test_release_help_explains_spec_inputs_and_outputs(capsys):
         main(["run", "--help"])
     assert exit_info.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
-    for text in ("spec and code require at least one nonblank specification document",
-                 "SpecDock automatic resolution is disabled", "--spec-scope is deprecated", "0.2.0",
+    for flag in ("--spec-scope", "--spec-dir", "--authority", "--no-auto-spec", "--spec-dock-cmd"):
+        assert flag not in help_text
+    for text in ("packet_version 2", "authority_paths", "review-run pin",
                  "exit 64", "--no-response-note", "round-<n>.check.json", "original contract"):
         assert text in help_text
 
 
 def test_release_readme_explains_spec_inputs_and_outputs():
     readme = (SRC_DIR.parent / "README.md").read_text(encoding="utf-8")
-    for text in ("SpecDock の自動解決は行いません", "`--spec-scope` は非推奨", "`spec` と `code` には仕様書が必須",
-                 "`--spec-dir` に候補ファイルが無い", "`authority_paths` の型が不正",
+    for text in ('"packet_version": 2', "review-run pin", "`authority_paths`", "## 終了コード", "`validated: false`",
                  "`round-<n>.json`", "`round-<n>.meta.json`", "`round-<n>.check.json`", "`--no-response-note`"):
         assert text in readme
+    header = "## 0.1.x からの移行"
+    assert header in readme
+    migration = readme.split(header, 1)[1].split("\n## ", 1)[0]
+    for retired in ("--spec-scope", "--spec-dir", "--authority", "--no-auto-spec", "--spec-dock-cmd"):
+        assert f"`{retired}`" in migration
+        assert retired not in readme.replace(migration, "")
 
 
 def test_end_to_end_flows() -> None:
@@ -1176,7 +1485,9 @@ def test_end_to_end_flows() -> None:
 
         spec_dir = tmp / "spec"
         spec_dir.mkdir()
-        (spec_dir / "requirement.md").write_text("# Requirements\n", encoding="utf-8")
+        requirement = spec_dir / "requirement.md"
+        requirement.write_text("# Requirements\n", encoding="utf-8")
+        packet = write_packet(tmp / "packet.json", content_ref(requirement, "requirement"))
         cdir = make_fake_contracts(tmp)
         mode_file = tmp / "mode.txt"
         log_file = tmp / "calls.jsonl"
@@ -1196,7 +1507,7 @@ def test_end_to_end_flows() -> None:
             # 1. Round 1: API credit isolated mode + safe .workbench creation
             mode_file.write_text("ok", encoding="utf-8")
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--packet", str(packet),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude),
             ])
@@ -1219,7 +1530,7 @@ def test_end_to_end_flows() -> None:
 
             # 2. Round 2 with bare --resume -> resumes latest.meta.json!
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--packet", str(packet),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--resume",
             ])
@@ -1234,7 +1545,7 @@ def test_end_to_end_flows() -> None:
 
             # 3. Round 3 WITHOUT --resume (default) -> FRESH session (no resume)!
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--packet", str(packet),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--with-prior",
             ])
@@ -1245,7 +1556,7 @@ def test_end_to_end_flows() -> None:
 
             # 3b. Explicit --resume <session_id> -> resumes that exact ID!
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--packet", str(packet),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--resume", "sess-explicit-999",
             ])
@@ -1256,7 +1567,7 @@ def test_end_to_end_flows() -> None:
             # 4. Round 5: API quota exhausted -> trips circuit breaker + auto-falls back to subscription!
             mode_file.write_text("quota_fail_api", encoding="utf-8")
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--packet", str(packet),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude),
             ])
@@ -1269,7 +1580,7 @@ def test_end_to_end_flows() -> None:
             # 5. Round 6 with --resume: Circuit breaker is OPEN -> skips API immediately (1 call only, straight to subscription + resumes!)
             prev_call_count = len(calls)
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--packet", str(packet),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--resume",
             ])
@@ -1288,7 +1599,7 @@ def test_end_to_end_flows() -> None:
     print("PASS: review-run unit tests")
 
 
-def test_explicit_spec_scope_v2_and_hybrid_delivery(capsys) -> None:
+def test_packet_v2_and_hybrid_delivery(capsys) -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         repo = tmp / "repo"
@@ -1308,12 +1619,12 @@ def test_explicit_spec_scope_v2_and_hybrid_delivery(capsys) -> None:
         (ext_spec / "plan.cue").write_text('package spec\nS1: "手順1"\n', encoding="utf-8")
         (repo / "spec-dock").mkdir()
 
-        mock_sd = make_mock_spec_dock(tmp, {
-            "schema_version": "specdock.cli/v2",
-            "status": "succeeded",
-            "data": {"result": {"scope": {"id": "iss-00123", "path": str(ext_spec)}}},
-        })
-        scope_args = ("--spec-dock-cmd", str(mock_sd), "--spec-scope", "iss-00123")
+        def packet_args():
+            packet = write_packet(
+                tmp / "packet.json",
+                *(content_ref(ext_spec / f"{role}.cue", role) for role in ("requirement", "design", "plan")),
+            )
+            return ("--packet", str(packet))
 
         cdir = make_fake_contracts(tmp)
         mode_file = tmp / "mode.txt"
@@ -1337,17 +1648,15 @@ def test_explicit_spec_scope_v2_and_hybrid_delivery(capsys) -> None:
             os.environ["REVIEW_RUN_ENV_FILE"] = str(env_file)
             os.environ.pop("CUSTOM_TEST_ANTHROPIC_KEY", None)
 
-            # 1. Resolve the explicit scope via the v2 response and inline its documents.
+            # 1. Inline the documents listed in the packet.
             rc = main([
                 "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude), *scope_args,
+                "--claude-cmd", str(mock_claude), *packet_args(),
             ])
             assert rc == 0, capsys.readouterr()
-            assert capsys.readouterr().err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
             wb_dir = repo / ".workbench" / "code-review" / "sd-demo"
             meta1 = json.loads((wb_dir / "round-1.meta.json").read_text(encoding="utf-8"))
-            assert meta1["spec_scope"] == "iss-00123", meta1
             assert len(meta1["spec_bindings"]) == 3
             assert all(b["delivery"] == "inline" and len(b["sha256"]) == 64 for b in meta1["spec_bindings"])
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
@@ -1359,10 +1668,9 @@ def test_explicit_spec_scope_v2_and_hybrid_delivery(capsys) -> None:
             rc = main([
                 "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude), *scope_args, "--resume",
+                "--claude-cmd", str(mock_claude), *packet_args(), "--resume",
             ])
             assert rc == 0, capsys.readouterr()
-            assert capsys.readouterr().err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert "前回から変更なし" in calls[1]["prompt_full"]
             assert 'R1: "要件1"' not in calls[1]["prompt_full"]
@@ -1373,11 +1681,10 @@ def test_explicit_spec_scope_v2_and_hybrid_delivery(capsys) -> None:
             rc = main([
                 "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude), *scope_args,
+                "--claude-cmd", str(mock_claude), *packet_args(),
                 "--inline-limit-kb", "1",
             ])
             assert rc == 0, capsys.readouterr()
-            assert capsys.readouterr().err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
             meta3 = json.loads((wb_dir / "round-3.meta.json").read_text(encoding="utf-8"))
             assert all(b["delivery"] == "snapshot" and Path(b["snapshot_path"]).is_file() for b in meta3["spec_bindings"])
         finally:

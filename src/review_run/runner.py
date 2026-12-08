@@ -20,7 +20,10 @@ from uuid import uuid4
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
-from .spec_loader import SpecDoc, SpecInputError, read_spec_input, render_spec_section, resolve_spec_documents
+from .spec_loader import (
+    BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, binding_record, campaign_documents,
+    git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section, worktree_head,
+)
 
 
 @dataclass
@@ -50,10 +53,6 @@ class RunConfig:
     anthropic_key_env: str
     openai_key_env: str
     env_file: Path | None = None
-    spec_scope: str | None = None
-    spec_dir: Path | None = None
-    authority_paths: list[Path] | None = None
-    spec_dock_cmd: str = "spec-dock"
     inline_limit_bytes: int = 120_000
     provider_billing: dict[str, str] = field(default_factory=dict)
     no_response_note: bool = False
@@ -119,24 +118,13 @@ def write_json(path: Path, record: dict[str, Any], *, exclusive: bool = False) -
         stream.write(contents)
 
 
-def save_failed_run(review_dir: Path, attempts: list[dict[str, Any]]) -> Path:
+def save_failed_run(review_dir: Path, attempts: list[dict[str, Any]], bindings: dict[str, Any]) -> Path:
     failed_dir = review_dir / "failed-runs"
     failed_dir.mkdir(exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = failed_dir / f"{timestamp}-{uuid4().hex[:12]}.json"
-    write_json(path, {"attempts": attempts}, exclusive=True)
+    write_json(path, {"attempts": attempts, **bindings}, exclusive=True)
     return path
-
-
-def git_head(repo_root: Path) -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def _reject_json_constant(constant: str) -> NoReturn:
@@ -284,16 +272,14 @@ def load_prompt_file(filename: str) -> str:
     return p.read_text(encoding="utf-8").strip()
 
 
-def load_active_perspectives(contract_dir: Path, campaign_path: Path | None) -> str:
-    if not campaign_path or not campaign_path.is_file():
+def load_active_perspectives(contract_dir: Path, campaign: LoadedInput) -> str:
+    persp_ids = campaign.obj.get("active_perspectives")
+    if not isinstance(persp_ids, list):
         return ""
-    try:
-        camp = json.loads(campaign_path.read_text(encoding="utf-8"))
-    except Exception:
-        return ""
-    persp_ids = camp.get("active_perspectives") or []
     sections: list[str] = []
     for pid in persp_ids:
+        if not isinstance(pid, str) or not re.fullmatch(r"[a-z0-9-]+", pid):
+            continue
         pf = contract_dir / "perspectives" / f"{pid}.md"
         if pf.is_file():
             sections.append(f"### Perspective: {pid}\n{pf.read_text(encoding='utf-8').strip()}")
@@ -306,14 +292,21 @@ def build_prompt(
     prev_meta: dict[str, Any],
     is_resuming: bool,
     include_prior_handoff: bool,
-    spec_docs: list[SpecDoc] | None = None,
+    spec_docs: list[BoundDoc],
     *,
+    packet: LoadedInput | None = None,
+    campaign: LoadedInput | None = None,
     explicit_response_text: str = "",
 ) -> tuple[str, dict[str, str] | None]:
     method_file = method_path_for(cfg.contract_dir, cfg.kind)
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
-    packet_text = cfg.packet_path.read_text(encoding="utf-8") if (cfg.packet_path and cfg.packet_path.is_file()) else ""
-    campaign_text = cfg.campaign_path.read_text(encoding="utf-8") if (cfg.campaign_path and cfg.campaign_path.is_file()) else ""
+    packet_text = packet.text if packet else ""
+    campaign_sections = []
+    if campaign is not None:
+        campaign_sections.append(f"## Campaign JSON\n```json\n{campaign.text}\n```")
+        persp_text = load_active_perspectives(cfg.contract_dir, campaign)
+        if persp_text:
+            campaign_sections.append(f"## 有効な品質ゲート観点（active_perspectives）\n{persp_text}")
 
     response_note_info = None
     response_text = ""
@@ -349,11 +342,10 @@ def build_prompt(
         ]
         if response_text:
             sections.append(f"## 著者回答メモ ({response_name})\n{response_text}")
-        spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=True)
-        if spec_sec:
-            sections.append(spec_sec)
+        sections.append(render_spec_section(spec_docs, prev_meta, is_resuming=True))
         if packet_text:
             sections.append(f"## 更新パケット\n{packet_text}")
+        sections.extend(campaign_sections)
         return "\n\n".join(sections), response_note_info
 
     # Fresh prompt: assembled entirely from Markdown files in src/review_run/prompts/ + review-contracts
@@ -371,16 +363,10 @@ def build_prompt(
 
     if method_file.is_file():
         sections.append(f"## 詳細契約メソッド ({method_file.name})\n{method_file.read_text(encoding='utf-8').strip()}")
-    if campaign_text:
-        sections.append(f"## Campaign JSON\n```json\n{campaign_text.strip()}\n```")
-        persp_text = load_active_perspectives(cfg.contract_dir, cfg.campaign_path)
-        if persp_text:
-            sections.append(f"## 有効な品質ゲート観点（active_perspectives）\n{persp_text}")
+    sections.extend(campaign_sections)
     if packet_text:
-        sections.append(f"## レビューパケット\n{packet_text.strip()}")
-    spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=False)
-    if spec_sec:
-        sections.append(spec_sec)
+        sections.append(f"## レビューパケット\n{packet_text}")
+    sections.append(render_spec_section(spec_docs, prev_meta, is_resuming=False))
 
     if include_prior_handoff and prev_meta:
         handoff_tpl = load_prompt_file("re-review-handoff.md").format(
@@ -478,7 +464,7 @@ def _invoke_anthropic(
             cwd=str(cfg.repo_root),
             env=env,
             capture_output=True,
-            text=True, errors="replace",
+            encoding="utf-8", errors="replace",
             check=False,
         )
     except OSError as exc:
@@ -540,7 +526,7 @@ def _invoke_openai(
         try:
             proc = subprocess.run(
                 cmd, input=prompt, cwd=str(cfg.repo_root), env=env,
-                capture_output=True, text=True, errors="replace", check=False,
+                capture_output=True, encoding="utf-8", errors="replace", check=False,
             )
         except OSError as exc:
             return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
@@ -650,9 +636,11 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
 
 def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     t0 = time.monotonic()
-    expected_sha = cfg.expected_sha or git_head(cfg.repo_root)
+    expected_sha = worktree_head(cfg.repo_root)
     if not expected_sha:
-        return 64, {"ok": False, "error": "could not determine expected_sha (pass --expected-sha or run inside Git repo)"}
+        return 64, {"ok": False, "error": "could not determine HEAD; --repo must be a Git worktree with a commit"}
+    if cfg.expected_sha is not None and git_commit_oid(cfg.repo_root, cfg.expected_sha) != expected_sha:
+        return 20, {"ok": False, "error": f"--expected-sha {cfg.expected_sha} does not match HEAD {expected_sha}"}
 
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
     try:
@@ -676,10 +664,6 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             if os.path.lexists(existing):
                 return 64, {"ok": False, "error": f"output companion path already exists: {existing}"}
         output_path = output_dir / output_path.name
-        try:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            return 64, {"ok": False, "error": f"could not create output directory: {exc}"}
     latest_meta = load_latest_meta(cfg.review_dir)
     prev_meta = latest_meta
     explicit_owner = None
@@ -712,24 +696,32 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         except SpecInputError as exc:
             return 64, {"ok": False, "error": str(exc)}
 
-    digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
     try:
-        spec_docs, resolved_scope_id = resolve_spec_documents(
-            repo_root=cfg.repo_root,
-            review_dir=cfg.review_dir,
-            spec_scope=cfg.spec_scope,
-            spec_dir=cfg.spec_dir,
-            authority_paths=cfg.authority_paths,
-            packet_path=cfg.packet_path,
-            campaign_path=cfg.campaign_path,
-            spec_dock_cmd=cfg.spec_dock_cmd,
-            inline_limit_bytes=cfg.inline_limit_bytes,
-            kind=cfg.kind,
-        )
+        packet = read_strict_json(cfg.packet_path, "packet") if cfg.packet_path is not None else None
+        refs = packet_documents(packet, cfg.kind)
+        campaign = read_strict_json(cfg.campaign_path, "campaign") if cfg.campaign_path is not None else None
+        if cfg.kind == "quality-gate":
+            if campaign is None:
+                raise InputError("--campaign is required for quality-gate review")
+            refs = campaign_documents(campaign, cfg.repo_root)
+            source = campaign
+        else:
+            assert packet is not None  # packet_documents requires one for spec and code.
+            source = packet
+        spec_docs = bind_documents(refs, cfg.repo_root, expected_sha)
+        prepare_delivery(spec_docs, cfg.review_dir, round_num, uuid4().hex[:12], cfg.inline_limit_bytes)
     except SpecInputError as exc:
         return 64, {"ok": False, "error": str(exc)}
-    except RuntimeError as exc:
+    except BindingError as exc:
         return 20, {"ok": False, "error": str(exc)}
+    bindings = binding_record(source, spec_docs)
+
+    if cfg.output_path is not None:
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return 64, {"ok": False, "error": f"could not create output directory: {exc}"}
+    digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
 
     key_envs = {"anthropic": cfg.anthropic_key_env, "openai": cfg.openai_key_env}
     api_keys = {
@@ -777,6 +769,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 prompt, response_note_info = build_prompt(
                     cfg, expected_sha, prev_meta, is_resuming=can_resume,
                     include_prior_handoff=include_prior, spec_docs=spec_docs,
+                    packet=packet, campaign=campaign,
                     explicit_response_text=explicit_response_text,
                 )
             except SpecInputError as exc:
@@ -821,7 +814,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             continue
 
     if payload is None or chosen is None:
-        failed_run_path = save_failed_run(cfg.review_dir, attempts)
+        failed_run_path = save_failed_run(cfg.review_dir, attempts, bindings)
         return 20, {
             "ok": False, "exit_code": 20, "error": "review execution failed: all candidates failed",
             "attempts": attempts, "failed_run_path": str(failed_run_path),
@@ -853,8 +846,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "resume_requested": cfg.resume_target,
         "home_dir": result.home_dir,
         "reviewed_sha": expected_sha,
-        "spec_scope": resolved_scope_id,
-        "spec_bindings": [d.to_binding() for d in spec_docs],
+        **bindings,
         "response_note": response_note_info,
         "output_path": str(output_path),
         "usage": result.usage or {},
@@ -900,7 +892,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         except FileExistsError:
             return 64, {"ok": False, "error": f"output companion path already exists: {check_path}"}
 
-    if exit_code in (0, 10):
+    if cfg.validate and exit_code in (0, 10):
         write_json(latest_path, meta_record)
 
     summary = {
@@ -912,6 +904,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "output_path": str(output_path),
         "meta_path": str(meta_path),
         "check_path": str(check_path) if check_path else None,
+        "validated": cfg.validate,
         "duration_sec": duration_sec,
     }
     return exit_code, summary
