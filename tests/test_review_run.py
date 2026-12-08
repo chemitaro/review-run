@@ -866,6 +866,129 @@ def test_fresh_prompt_explains_structured_output_rules(tmp_path, capsys, kind):
         assert "`fail` または P0・P1 があれば `patch is incorrect`" in prompt
 
 
+def assert_spec_input_rejected(tmp_path, capsys, *args, error, code=64):
+    review_dir = tmp_path.with_name(tmp_path.name + "-review")
+    review_dir.mkdir(exist_ok=True)
+    latest = review_dir / "latest.meta.json"
+    latest.write_text('{"round": 7}\n', encoding="utf-8")
+    before = latest.read_bytes()
+    assert run_mock_review(
+        tmp_path, "--billing", "sub-only", "--model", "test", "--provider", "anthropic",
+        "--inline-limit-kb", "1", *args,
+    ) == code, capsys.readouterr()
+    assert str(error) in json.loads(capsys.readouterr().out)["error"]
+    assert not (tmp_path / "calls.jsonl").exists()
+    assert set(review_dir.iterdir()) == {latest}
+    assert latest.read_bytes() == before
+
+
+@pytest.mark.parametrize("option", ["--packet", "--campaign", "--response-note", "--spec-dir", "--authority"])
+def test_explicit_input_path_missing(tmp_path, capsys, option):
+    make_fake_contracts(tmp_path)
+    missing = tmp_path / "missing"
+    assert_spec_input_rejected(tmp_path, capsys, option, str(missing), error=missing)
+
+
+def test_empty_explicit_spec_dir_is_rejected_for_quality_gate(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    spec_dir = tmp_path / "empty-spec"
+    spec_dir.mkdir()
+    assert_spec_input_rejected(tmp_path, capsys, "--kind", "quality-gate", "--spec-dir", str(spec_dir), error=spec_dir)
+
+
+@pytest.mark.parametrize(("option", "field"), [("--packet", "documents"), ("--campaign", "authority_paths")])
+def test_explicit_input_path_missing_in_manifest(tmp_path, capsys, option, field):
+    make_fake_contracts(tmp_path)
+    missing = tmp_path / "missing.md"
+    present = tmp_path / "present.md"
+    present.write_text("R1\n" * 500, encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({field: [{"path": str(present)}, {"path": str(missing)}]}), encoding="utf-8")
+    assert_spec_input_rejected(tmp_path, capsys, option, str(manifest), error=missing)
+
+
+@pytest.mark.parametrize("contents", ["{", "[]", '{"authority_paths": {}}', '{"authority_paths": [42]}',
+                                      '{"authority_paths": [{"path": false}]}', '{"authority_paths": null}'])
+def test_malformed_campaign_is_rejected(tmp_path, capsys, contents):
+    make_fake_contracts(tmp_path)
+    campaign = tmp_path / "campaign.json"
+    campaign.write_text(contents, encoding="utf-8")
+    assert_spec_input_rejected(tmp_path, capsys, "--kind", "quality-gate", "--campaign", str(campaign), error=campaign)
+
+
+def test_unreadable_explicit_document_is_rejected(tmp_path, capsys, monkeypatch):
+    make_fake_contracts(tmp_path)
+    document = tmp_path / "requirement.md"
+    document.write_text("R1", encoding="utf-8")
+    original_open = Path.open
+
+    def open_path(path, *args, **kwargs):
+        if path == document:
+            raise PermissionError("test denied reading the document")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+    assert_spec_input_rejected(tmp_path, capsys, "--authority", str(document), error=document)
+
+
+@pytest.mark.parametrize(("kind", "contents"), [
+    ("spec", "unrecognized: true\n"),
+    ("spec", 'documents:\n  - {path: valid.md, role: spec}\n  - path: other.md\n    role: spec\n'),
+    ("code", 'documents:\n  - {path: valid.md, role: spec}\nauthority_paths:\n  - other.md\n'),
+    ("spec", '{"documents": []}'),
+    ("code", '{"documents": [{"path": "valid.md"}, {"role": "spec"}]}'),
+    ("code", '{"documents": [{"path": "valid.md"}], "authority_paths": [42]}'),
+])
+def test_packet_rejects_missing_or_partly_unparsed_documents(tmp_path, capsys, kind, contents):
+    make_fake_contracts(tmp_path)
+    (tmp_path / "valid.md").write_text("R1\n" * 500, encoding="utf-8")
+    packet = tmp_path / "packet.yaml"
+    packet.write_text(contents, encoding="utf-8")
+    assert_spec_input_rejected(tmp_path, capsys, "--kind", kind, "--packet", str(packet),
+                               error="packet format could not be read")
+
+
+def test_packet_keeps_one_line_documents_and_authorities(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    (tmp_path / "requirement.md").write_text("Required behavior", encoding="utf-8")
+    (tmp_path / "decision-a.md").write_text("Decision A", encoding="utf-8")
+    (tmp_path / "decision-b.md").write_text("Decision B", encoding="utf-8")
+    packet = tmp_path / "packet.yaml"
+    packet.write_text(
+        "# Ignored: {path: missing.md, role: spec}\n"
+        "documents:\n  - {path: requirement.md, role: requirement}\n"
+        "authority_paths: ['decision-a.md', decision-b.md]\n", encoding="utf-8",
+    )
+    assert run_mock_review(tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only",
+                           "--model", "test") == 0, capsys.readouterr()
+    output = json.loads(capsys.readouterr().out)
+    meta = json.loads(Path(output["meta_path"]).read_text(encoding="utf-8"))
+    assert [(entry["role"], entry["path"]) for entry in meta["spec_bindings"]] == [
+        ("requirement", "requirement.md"), ("authority", "decision-a.md"), ("authority", "decision-b.md"),
+    ]
+
+
+def test_packet_hash_mismatch_retains_exit_20(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    document = tmp_path / "requirement.md"
+    document.write_text("R1", encoding="utf-8")
+    packet = tmp_path / "packet.json"
+    packet.write_text(json.dumps({"documents": [{"path": document.name, "sha256": "0" * 64}]}), encoding="utf-8")
+    assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error="SHA-256 mismatch", code=20)
+
+
+def test_quality_gate_keeps_readable_paths_in_partly_unparsed_packet(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    (tmp_path / "valid.md").write_text("Evidence", encoding="utf-8")
+    packet = tmp_path / "packet.json"
+    packet.write_text('{"documents": [{"path": "valid.md"}, {"role": "spec"}]}', encoding="utf-8")
+    assert run_mock_review(tmp_path, "--kind", "quality-gate", "--packet", str(packet), "--provider", "anthropic",
+                           "--billing", "sub-only", "--model", "test") == 0, capsys.readouterr()
+    result = json.loads(capsys.readouterr().out)
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    assert [entry["path"] for entry in meta["spec_bindings"]] == ["valid.md"]
+
+
 def test_end_to_end_flows() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)

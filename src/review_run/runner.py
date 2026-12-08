@@ -19,7 +19,7 @@ from uuid import uuid4
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
-from .spec_loader import SpecDoc, render_spec_section, resolve_spec_documents
+from .spec_loader import SpecDoc, SpecInputError, read_spec_input, render_spec_section, resolve_spec_documents
 
 
 @dataclass
@@ -687,6 +687,12 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     else:
         round_num, output_path = next_round_output(cfg.review_dir)
 
+    if cfg.response_note is not None:
+        try:
+            read_spec_input(cfg.response_note, "--response-note")
+        except SpecInputError as exc:
+            return 64, {"ok": False, "error": str(exc)}
+
     digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
     try:
         spec_docs, resolved_scope_id = resolve_spec_documents(
@@ -700,7 +706,10 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             auto_spec=cfg.auto_spec,
             spec_dock_cmd=cfg.spec_dock_cmd,
             inline_limit_bytes=cfg.inline_limit_bytes,
+            kind=cfg.kind,
         )
+    except SpecInputError as exc:
+        return 64, {"ok": False, "error": str(exc)}
     except RuntimeError as exc:
         return 20, {"ok": False, "error": str(exc)}
 
