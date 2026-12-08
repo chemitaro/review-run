@@ -9,7 +9,10 @@ ID: "fix-0.1.3"
 # review-run 0.1.3（止血） — 報告
 
 ## レビュー記録
-- 仕様レビュー: （合格の後に記録する）
+- 仕様レビュー: 合格。合格したコミット `31426d09c2b2b8b5669f08373c60ef739a5c1a52`（requirement.md・design.md・plan.md）。2026-12-08、1回目で合格（P0 0、P1 0、P2 0、P3 1）。
+  - 経路：`review-run run --kind spec` はこの仕様が直す不具合（Anthropic の経路での schema の拒否）で失敗するため、spec-review skill の予備の経路で、読み取り専用の `spec-reviewer` subagent（Claude Opus 5.5 / medium）に同じ packet（`.workbench/spec-review/fix-0.1.3/packet.yaml`）を渡して実行した。
+  - 結果：`.workbench/spec-review/fix-0.1.3/round-1.json`、検証 `round-1.check.json`（`validate-review.py --kind spec` exit 0、valid）。レビューの前後で worktree は clean のまま。
+  - P3（情報のみ、修正しない）：design.md の入力の検査が R6・R7 より広い（`--spec-dir` に候補のファイルが無いとき、campaign の `authority_paths` の型が不正なときも kind を問わず exit 64）。実装では設計に従い、この2つの exit 64 を README の意図した非互換に含めること。quality-gate の回帰の観点（plan.md「検証」）もこの2つを例外として読む。
 
 ## 実装の記録
 | ステップ | コミット | 実行したコマンド | 結果 |
