@@ -29,7 +29,25 @@ Exit codes (aligned with validate-review.py):
   10  Valid review failed (P0/P1 findings present; fix and re-run with --resume)
   20  Mechanical or validation failure (invalid JSON, binding mismatch, or CLI error)
   3   No available API credit when --billing api-only is set
-  64  Usage or input error (missing files, unsafe workbench, etc.)
+  64  Usage or input error (missing specification documents, invalid inputs, unsafe workbench)
+
+Specification inputs and review artifacts
+  spec and code require at least one nonblank specification document, including on --resume.
+  Supply --spec-dir, --authority, or packet/campaign document paths. SpecDock automatic resolution is disabled.
+  --spec-scope is deprecated and will be removed in 0.2.0. Use --spec-dir or packet documents.
+  An explicit scope that cannot be resolved produces exit 64.
+  Missing or unreadable explicit inputs, a --spec-dir without candidate files, and invalid campaign JSON
+  or authority_paths produce exit 64. For spec and code, a packet with missing or unparsed document
+  entries also produces exit 64. Use JSON or one-line YAML {path: ..., role: ...} entries and authority_paths: [a, b].
+  Anthropic uses a schema copy with top-level $schema and $id removed, conditionals removed, and missing
+  types inferred. Validation uses the original contract. A schema that cannot be converted produces exit 64.
+
+  On resume or a fresh --with-prior run with prior metadata, review-response.md is picked up automatically.
+  Use --response-note for an explicit file or --no-response-note to disable auto-detection. These flags
+  are mutually exclusive. Included notes are reported to stderr and recorded as response_note in meta
+  with the path, source, and SHA-256. The field is null when no note is included.
+  Output files are round-<n>.json, round-<n>.meta.json, and round-<n>.check.json (when validated).
+  With --output, .meta.json and .check.json replace the requested output's extension.
 
 Examples:
   # Default (no --resume): always starts a FRESH reviewer session
@@ -93,11 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Continue a previous reviewer session: bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. Omit for a fresh session (default).",
     )
     sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject prior P0/P1 findings/obligations from latest.meta.json")
-    sp_run.add_argument("--spec-scope", default=None, help="SpecDock Scope ID (e.g. iss-00123); resolved via `spec-dock scope show --json`")
+    sp_run.add_argument("--spec-scope", default=None, help="Deprecated SpecDock Scope ID, resolved via `spec-dock scope show --json`; removed in 0.2.0")
     sp_run.add_argument("--spec-dir", default=None, help="Explicit specification directory (e.g. docs/specs/<slug>)")
     sp_run.add_argument("--authority", action="append", default=[], help="Additional authority/decision file to include (repeatable)")
     sp_run.add_argument("--no-auto-spec", action="store_true", help="Compatibility flag with no effect since 0.1.3; automatic spec resolution is disabled")
-    sp_run.add_argument("--spec-dock-cmd", default="spec-dock", help="SpecDock CLI executable (default: spec-dock)")
+    sp_run.add_argument("--spec-dock-cmd", default="spec-dock", help="SpecDock CLI executable used only with --spec-scope (default: spec-dock)")
     sp_run.add_argument("--inline-limit-kb", type=int, default=None, help="Inline spec size ceiling in KB before switching to .workbench snapshot (default: 120)")
     sp_run.add_argument("--contract-dir", default=None, help="Path to review-contracts directory")
     sp_run.add_argument("--config", default=None, help="Path to config.toml (default: ~/.config/review-run/config.toml)")

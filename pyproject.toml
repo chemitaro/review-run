@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "review-run"
-version = "0.1.2"
+version = "0.1.3"
 description = "Vendor-agnostic CLI reviewer (spec, code, quality-gate) with API-credit-first execution, automatic subscription fallback, and SpecDock integration."
 readme = "README.md"
 license = { text = "MIT" }

@@ -21,7 +21,8 @@ ID: "fix-0.1.3"
 | S2 | `07ce019` | `uvx pytest -q --tb=short tests -k fresh_prompt_explains`、`uvx pytest -q -rs tests`、`ruff check src tests` | Red で3種別の案内欠落を確認。Green は全体34件合格、skip なし、ruff 合格。 |
 | S3 | `f33570d` | `uvx pytest -q --tb=no tests -k explicit_input_path_missing` ほか入力別の絞り込み、`uvx pytest -q -rs tests`、`ruff check src tests` | Red で欠落・破損入力の見逃しを再現。Green は全体58件合格、skip なし、ruff 合格。未起動・成果物未作成・latest 維持と sha256 不一致の exit 20 を確認。 |
 | S4 | `2571b19` | `uvx pytest -q --tb=short tests -k 'require_nonblank or runs_without_documents or is_not_called_automatically or scope_failure_explains or scope_v2'`、`uvx pytest -q -rs tests`、`ruff check src tests` | Red で文書不足の通過・自動解決・v2 未対応を確認。Green は全体68件合格、skip なし、ruff 合格。明示 scope の再掲省略とスナップショット配信を確認。 |
-| S5 | この行を追加したコミット | `uvx pytest -q --tb=short tests -k response_note`、`uvx pytest -q -rs tests`、`ruff check src tests` | Red で自動・明示メモの記録欠落と排他指定の未実装を再現。Green は全体74件合格、skip なし、ruff 合格。再開・with-prior・自動取り込み停止・原本バイト列の SHA-256 を確認。 |
+| S5 | `7c8dd82` | `uvx pytest -q --tb=short tests -k response_note`、`uvx pytest -q -rs tests`、`ruff check src tests` | Red で自動・明示メモの記録欠落と排他指定の未実装を再現。Green は全体74件合格、skip なし、ruff 合格。再開・with-prior・自動取り込み停止・原本バイト列の SHA-256 を確認。 |
+| S6 | この行を追加したコミット | `uvx pytest -q --tb=short tests -k 'release_version or release_help or release_readme'`、`uvx pytest -q -rs tests`、`ruff check src tests`、`python3 -m review_run.cli --version`・`run --help`（`PYTHONPATH=src`）、`shasum -a 256 -c .workbench/implement/fix-0.1.3/contracts.sha256` | Red で旧版表示と説明の欠落を確認。Green は全体77件合格、skip なし、ruff 合格。0.1.3 の版表示とヘルプを確認し、実物 schema 6 件は開始時の SHA-256 と一致。 |
 
 ## コードレビュー
 区切りなし。

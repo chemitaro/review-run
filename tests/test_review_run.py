@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1131,6 +1132,34 @@ def test_response_note_options_are_mutually_exclusive(capsys):
         main(["run", "--kind", "spec", "--response-note", "answer.md", "--no-response-note"])
     assert error.value.code == 2
     assert "not allowed with argument --response-note" in capsys.readouterr().err
+
+
+def test_release_version_matches_package_metadata(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == "review-run 0.1.3"
+    metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    assert metadata["project"]["version"] == "0.1.3"
+
+
+def test_release_help_explains_spec_inputs_and_outputs(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", "--help"])
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    for text in ("spec and code require at least one nonblank specification document",
+                 "SpecDock automatic resolution is disabled", "--spec-scope is deprecated", "0.2.0",
+                 "exit 64", "--no-response-note", "round-<n>.check.json", "original contract"):
+        assert text in help_text
+
+
+def test_release_readme_explains_spec_inputs_and_outputs():
+    readme = (SRC_DIR.parent / "README.md").read_text(encoding="utf-8")
+    for text in ("SpecDock の自動解決は行いません", "`--spec-scope` は非推奨", "`spec` と `code` には仕様書が必須",
+                 "`--spec-dir` に候補ファイルが無い", "`authority_paths` の型が不正",
+                 "`round-<n>.json`", "`round-<n>.meta.json`", "`round-<n>.check.json`", "`--no-response-note`"):
+        assert text in readme
 
 
 def test_end_to_end_flows() -> None:
