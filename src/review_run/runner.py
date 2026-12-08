@@ -21,8 +21,8 @@ from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import (
-    InputError, LoadedInput, SpecDoc, SpecInputError, campaign_documents, packet_documents, read_spec_input,
-    read_strict_json, render_spec_section, resolve_spec_documents,
+    BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, campaign_documents,
+    packet_documents, prepare_legacy_delivery, read_spec_input, read_strict_json, render_spec_section,
 )
 
 
@@ -303,7 +303,7 @@ def build_prompt(
     prev_meta: dict[str, Any],
     is_resuming: bool,
     include_prior_handoff: bool,
-    spec_docs: list[SpecDoc] | None = None,
+    spec_docs: list[BoundDoc] | None = None,
     *,
     packet: LoadedInput | None = None,
     campaign: LoadedInput | None = None,
@@ -675,10 +675,6 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             if os.path.lexists(existing):
                 return 64, {"ok": False, "error": f"output companion path already exists: {existing}"}
         output_path = output_dir / output_path.name
-        try:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            return 64, {"ok": False, "error": f"could not create output directory: {exc}"}
     latest_meta = load_latest_meta(cfg.review_dir)
     prev_meta = latest_meta
     explicit_owner = None
@@ -711,7 +707,6 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         except SpecInputError as exc:
             return 64, {"ok": False, "error": str(exc)}
 
-    digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
     try:
         packet = read_strict_json(cfg.packet_path, "packet") if cfg.packet_path is not None else None
         refs = packet_documents(packet, cfg.kind)
@@ -720,16 +715,19 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             if campaign is None:
                 raise InputError("--campaign is required for quality-gate review")
             refs = campaign_documents(campaign, cfg.repo_root)
-        spec_docs, resolved_scope_id = resolve_spec_documents(
-            repo_root=cfg.repo_root,
-            review_dir=cfg.review_dir,
-            refs=refs,
-            inline_limit_bytes=cfg.inline_limit_bytes,
-        )
+        spec_docs = bind_documents(refs, cfg.repo_root, expected_sha)
     except SpecInputError as exc:
         return 64, {"ok": False, "error": str(exc)}
-    except RuntimeError as exc:
+    except BindingError as exc:
         return 20, {"ok": False, "error": str(exc)}
+
+    if cfg.output_path is not None:
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return 64, {"ok": False, "error": f"could not create output directory: {exc}"}
+    prepare_legacy_delivery(spec_docs, cfg.review_dir, cfg.inline_limit_bytes)
+    digest_before = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
 
     key_envs = {"anthropic": cfg.anthropic_key_env, "openai": cfg.openai_key_env}
     api_keys = {
@@ -854,7 +852,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "resume_requested": cfg.resume_target,
         "home_dir": result.home_dir,
         "reviewed_sha": expected_sha,
-        "spec_scope": resolved_scope_id,
+        "spec_scope": None,
         "spec_bindings": [d.to_binding() for d in spec_docs],
         "response_note": response_note_info,
         "output_path": str(output_path),

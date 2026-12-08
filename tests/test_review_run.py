@@ -1046,6 +1046,77 @@ def test_packet_hash_mismatch_retains_exit_20(tmp_path, capsys):
     assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error="SHA-256 mismatch", code=20)
 
 
+def commit_fixture(repo: Path, *paths: str) -> str:
+    if not (repo / ".git").exists():
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    if paths:
+        subprocess.run(["git", "add", "--", *paths], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+         "commit", "-qm", "fixture", "--allow-empty"], cwd=repo, check=True,
+    )
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+@pytest.mark.parametrize(("scenario", "code", "error"), [
+    ("untracked", 20, "not a regular file at"),
+    ("modified", 20, "working tree differs"),
+    ("symlink", 20, "pin it by sha256"),
+    ("missing", 64, "not a file"),
+    ("directory", 64, "not a file"),
+    ("absolute-unhashed", 64, "relative path"),
+    ("noncanonical", 64, "relative path"),
+    ("duplicate", 64, "duplicate"),
+])
+def test_document_binding_rejects_invalid_evidence(tmp_path, capsys, scenario, code, error):
+    make_fake_contracts(tmp_path)
+    document = tmp_path / "spec.md"
+    document.write_text("Same canonical content\n" * 100, encoding="utf-8")
+    alias = tmp_path / "alias.md"
+    alias.symlink_to(document.name)
+    head = commit_fixture(tmp_path, *(() if scenario == "untracked" else (document.name, alias.name)))
+    if scenario == "modified":
+        document.write_text("Edited", encoding="utf-8")
+    if scenario in ("missing", "directory"):
+        document.unlink()
+    if scenario == "directory":
+        document.mkdir()
+    path = {"symlink": alias.name, "absolute-unhashed": str(document), "noncanonical": "./spec.md"}.get(
+        scenario, document.name,
+    )
+    refs = [{"path": path, "role": "spec"}]
+    if scenario == "duplicate":
+        refs.append(content_ref(alias, "authority"))
+    packet = write_packet(tmp_path / "packet.json", *refs)
+    output = tmp_path.with_name(tmp_path.name + "-review") / "new-dir" / "result.json"
+    assert_spec_input_rejected(
+        tmp_path, capsys, "--packet", str(packet), "--expected-sha", head, "--output", str(output),
+        error=error, code=code,
+    )
+
+
+def test_document_binding_accepts_committed_file_and_content_pinned_external_symlink(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    committed = tmp_path / "empty.md"
+    committed.touch()
+    head = commit_fixture(tmp_path, committed.name)
+    external = tmp_path.with_name(tmp_path.name + "-canonical.md")
+    external.write_text("Externally pinned requirement", encoding="utf-8")
+    alias = tmp_path / "linked.md"
+    alias.symlink_to(external)
+    packet = write_packet(
+        tmp_path / "packet.json", {"path": committed.name, "role": "design"}, content_ref(alias, "requirement"),
+    )
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--expected-sha", head,
+        "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    result = json.loads(capsys.readouterr().out)
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    assert [entry["bytes"] for entry in meta["spec_bindings"]] == [0, len(external.read_bytes())]
+    assert "Externally pinned requirement" in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
+
+
 def make_mock_spec_dock(tmp_path, payload, *, code=0):
     script = tmp_path / "mock-spec-dock"
     script.write_text(

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +28,10 @@ class SpecInputError(RuntimeError):
 
 
 class InputError(SpecInputError):
+    pass
+
+
+class BindingError(Exception):
     pass
 
 
@@ -169,32 +173,99 @@ def read_spec_input(path: Path, label: str) -> str:
 
 
 @dataclass
-class SpecDoc:
-    role: str
-    display_path: str
+class BoundDoc:
+    ref: DocumentRef
     real_path: Path
+    pin: str
+    data: bytes
     sha256: str
-    size_bytes: int
-    delivery: str  # "inline" | "snapshot"
+    git_blob: str | None
+    text: str | None
+    delivery: str = "inline"
     snapshot_path: Path | None = None
 
     def to_binding(self) -> dict[str, Any]:
         return {
-            "role": self.role,
-            "path": self.display_path,
+            "role": self.ref.role,
+            "path": self.ref.path,
             "sha256": self.sha256,
-            "bytes": self.size_bytes,
+            "bytes": len(self.data),
             "delivery": self.delivery,
             "snapshot_path": str(self.snapshot_path) if self.snapshot_path else None,
         }
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def resolve_document(path: Path) -> Path:
+    try:
+        real = path.resolve(strict=True)
+        if real.is_file():
+            return real
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise InputError(f"could not resolve document {path!s}: {exc}") from exc
+    raise InputError(f"specification input is not a file: {path}")
+
+
+def read_document(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise InputError(f"could not read specification input: {path}: {exc}") from exc
+
+
+def read_git_blob(repo_root: Path, commit: str, path: str) -> tuple[str, bytes] | None:
+    try:
+        tree = subprocess.run(
+            ["git", "--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
+            cwd=repo_root, capture_output=True, check=True,
+        ).stdout
+        if not tree:
+            return None
+        entry, found_path = tree.removesuffix(b"\0").split(b"\t", 1)
+        mode, object_type, oid = entry.split()
+        if found_path != os.fsencode(path) or object_type != b"blob" or mode not in (b"100644", b"100755"):
+            return None
+        blob = oid.decode("ascii")
+        data = subprocess.run(
+            ["git", "cat-file", "blob", blob], cwd=repo_root, capture_output=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise BindingError(f"could not read {path!r} at {commit}: {exc}") from exc
+    return blob, data
+
+
+def bind_documents(refs: list[DocumentRef], repo_root: Path, expected_sha: str) -> list[BoundDoc]:
+    repo_real = repo_root.resolve()
+    seen: set[Path] = set()
+    docs = []
+    for ref in refs:
+        if ref.sha256 is None and set(ref.path.split("/")) & {"", ".", ".."}:
+            raise InputError(f"commit pin requires a repository-relative path: {ref.path!r}")
+        candidate = repo_real / ref.path
+        real = resolve_document(candidate)
+        if real in seen:
+            raise InputError(f"duplicate specification document: {ref.path!r} resolves to {real}")
+        seen.add(real)
+        data = read_document(real)
+        digest = hashlib.sha256(data).hexdigest()
+        git_blob = None
+        if ref.sha256 is None:
+            blob = read_git_blob(repo_real, expected_sha, ref.path) if candidate == real else None
+            if blob is None:
+                raise BindingError(f"{ref.path!r} is not a regular file at {expected_sha}; pin it by sha256")
+            git_blob, committed = blob
+            if committed != data:
+                raise BindingError(f"{ref.path!r} working tree differs from {expected_sha}; pin it by sha256")
+        elif ref.sha256 != digest:
+            raise BindingError(f"SHA-256 mismatch for {ref.path}: expected {ref.sha256}, actual {digest}")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        pin = "commit" if ref.sha256 is None else "sha256"
+        docs.append(BoundDoc(ref, real, pin, data, digest, git_blob, text))
+    return docs
 
 
 def _extract_scope_path(payload: Any, repo_root: Path) -> Path | None:
@@ -354,91 +425,19 @@ def _has_document_content(path: Path) -> bool:
         raise SpecInputError(f"could not read specification input: {path}: {exc}") from exc
 
 
-def resolve_spec_documents(
-    repo_root: Path,
-    review_dir: Path,
-    spec_scope: str | None = None,
-    spec_dir: Path | None = None,
-    authority_paths: list[Path] | None = None,
-    refs: list[DocumentRef] | None = None,
-    spec_dock_cmd: str = "spec-dock",
-    inline_limit_bytes: int = 120_000,
-) -> tuple[list[SpecDoc], str | None]:
-    """Resolve spec files, verify any expected sha256, and choose inline vs snapshot delivery."""
-    raw_entries: list[tuple[str, Path, str | None]] = []
-    resolved_scope_id: str | None = spec_scope
-
-    if spec_scope:
-        sdir = resolve_spec_dock_scope_dir(repo_root, spec_scope, spec_dock_cmd)
-        try:
-            raw_entries.extend(_collect_dir_spec_files(sdir))
-        except OSError as exc:
-            raise SpecInputError(f"could not read SpecDock scope directory: {sdir}: {exc}") from exc
-    elif spec_dir:
-        sdir = spec_dir if spec_dir.is_absolute() else (repo_root / spec_dir)
-        try:
-            if not sdir.is_dir():
-                raise SpecInputError(f"--spec-dir is not a directory: {sdir}")
-            directory_entries = _collect_dir_spec_files(sdir)
-        except OSError as exc:
-            raise SpecInputError(f"could not read --spec-dir: {sdir}: {exc}") from exc
-        if not directory_entries:
-            raise SpecInputError(f"--spec-dir contains no specification files: {sdir}")
-        raw_entries.extend(directory_entries)
-
-    if refs is not None:
-        raw_entries.extend((ref.role, repo_root / ref.path, ref.sha256) for ref in refs)
-    for ap in authority_paths or []:
-        p = ap if ap.is_absolute() else (repo_root / ap)
-        raw_entries.append(("authority", p, None))
-
-    # Deduplicate by resolved real path and verify expected sha256
-    docs: list[SpecDoc] = []
-    seen_real: set[Path] = set()
-    for role, path, expected_sha in raw_entries:
-        try:
-            if not path.is_file():
-                raise SpecInputError(f"specification input is not a file: {path}")
-            rp = path.resolve()
-            actual_sha = sha256_file(rp)
-            size_bytes = rp.stat().st_size
-        except OSError as exc:
-            raise SpecInputError(f"could not read specification input: {path}: {exc}") from exc
-        if expected_sha and actual_sha != expected_sha:
-            raise RuntimeError(
-                f"SHA-256 mismatch for {path}: expected {expected_sha}, actual {actual_sha}"
-            )
-        if rp in seen_real:
-            continue
-        seen_real.add(rp)
-        try:
-            disp = str(path.relative_to(repo_root))
-        except ValueError:
-            disp = str(path)
-        docs.append(SpecDoc(
-            role=role,
-            display_path=disp,
-            real_path=rp,
-            sha256=actual_sha,
-            size_bytes=size_bytes,
-            delivery="inline",
-        ))
-
-    total_bytes = sum(d.size_bytes for d in docs)
-    if total_bytes > inline_limit_bytes and docs:
+def prepare_legacy_delivery(docs: list[BoundDoc], review_dir: Path, inline_limit_bytes: int) -> None:
+    if sum(len(doc.data) for doc in docs) > inline_limit_bytes:
         snap_dir = review_dir / "spec-snapshot"
         snap_dir.mkdir(parents=True, exist_ok=True)
-        for idx, d in enumerate(docs, 1):
-            dest = snap_dir / f"{idx:02d}-{d.role}-{d.real_path.name}"
-            shutil.copyfile(d.real_path, dest)
-            d.delivery = "snapshot"
-            d.snapshot_path = dest
-
-    return docs, resolved_scope_id
+        for idx, doc in enumerate(docs, 1):
+            dest = snap_dir / f"{idx:02d}-{doc.ref.role}-{doc.real_path.name}"
+            dest.write_bytes(doc.data)
+            doc.delivery = "snapshot"
+            doc.snapshot_path = dest
 
 
 def render_spec_section(
-    docs: list[SpecDoc],
+    docs: list[BoundDoc],
     prev_bindings: list[dict[str, Any]] | None = None,
     is_resuming: bool = False,
 ) -> str:
@@ -448,19 +447,19 @@ def render_spec_section(
     lines = ["## 参照仕様書（正本・SHA256自動固定）"]
 
     for d in docs:
-        if is_resuming and prev_by_path.get(d.display_path) == d.sha256:
-            lines.append(f"- `{d.display_path}` ({d.role}, sha256=`{d.sha256[:12]}`): 前回から変更なし（再掲省略）")
+        if is_resuming and prev_by_path.get(d.ref.path) == d.sha256:
+            lines.append(f"- `{d.ref.path}` ({d.ref.role}, sha256=`{d.sha256[:12]}`): 前回から変更なし（再掲省略）")
             continue
         if d.delivery == "snapshot" and d.snapshot_path:
             lines.append(
-                f"- `{d.display_path}` ({d.role}, {d.size_bytes:,} bytes, sha256=`{d.sha256[:12]}`): "
+                f"- `{d.ref.path}` ({d.ref.role}, {len(d.data):,} bytes, sha256=`{d.sha256[:12]}`): "
                 f"大型ファイルのためローカルスナップショット `{d.snapshot_path}` を `Read` で参照してください。"
             )
         else:
             content = d.real_path.read_text(encoding="utf-8", errors="replace").strip()
             ext = d.real_path.suffix.lstrip(".") or "text"
             lines.append(
-                f"### [{d.role}] `{d.display_path}` (sha256: `{d.sha256[:12]}`)\n"
+                f"### [{d.ref.role}] `{d.ref.path}` (sha256: `{d.sha256[:12]}`)\n"
                 f"```{ext}\n{content}\n```"
             )
     return "\n\n".join(lines)

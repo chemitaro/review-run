@@ -22,6 +22,7 @@ ID: "input-contract-0.2.0"
 |---|---|---|---|
 | S0 | `153ff494`（取り込み） | `git merge --no-ff origin/main`、`git merge-base --is-ancestor origin/main HEAD`、`uvx pytest -q tests`、`ruff check src tests` | 競合なし。U1 `8221893` が祖先。77件合格、ruff 合格。 |
 | S1 | この行を追加したコミット | `uvx pytest -q tests -k 'packet_v2_rejects or packet_v2_requires or quality_gate_uses_campaign_authorities'`、`uvx pytest -q --tb=short tests`、`ruff check src tests` | Red で旧入力の通過や誤った検査理由を確認。Green は AC1〜AC3 の35件・全体91件合格、ruff 合格。packet と campaign は読み込んだものをプロンプトでも使う。 |
+| S2 | この行を追加したコミット | `uvx pytest -q --tb=no tests -k document_binding_rejects_invalid_evidence`、`uvx pytest -q tests`、`ruff check src tests` | Red で6件の見逃しを確認。Green は全体100件合格、ruff 合格。実 Git の blob、内容の固定、外部実体への symlink、0バイト、重複、未起動と成果物の不変を検証。AC7 の `real_path` の記録は S6 で検証する。 |
 
 - U1 の実装で、Anthropic に渡す schema の変換、プロンプトの補強、入力の fail closed、`--no-response-note`、自動解決の停止、明示 `--spec-scope` の v2 パス解決と非推奨警告を確認した。仕様の修正が必要な食い違いはない。U1 は spec・code で非空白の文書を要求し、quality-gate は文書なしでも起動できる。0.2.0 では要件 R2・R3 と境界条件どおり、すべての kind で文書一覧を必須とし、0バイトの文書を受け付ける。
 - テストは作業ツリー内の `UV_TOOL_DIR` と共有の `UV_CACHE_DIR` を指定して実行した。既定のツール保存先は sandbox で書き込み不可だった。
