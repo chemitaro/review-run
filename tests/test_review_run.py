@@ -847,6 +847,25 @@ def test_anthropic_requires_structured_output(tmp_path, capsys):
     }]
 
 
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_fresh_prompt_explains_structured_output_rules(tmp_path, capsys, kind):
+    make_fake_contracts(tmp_path)
+    assert run_mock_review(
+        tmp_path, "--kind", kind, "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    call = json.loads((tmp_path / "calls.jsonl").read_text(encoding="utf-8"))
+    prompt = call["prompt_full"]
+    for instruction in ("単一の JSON オブジェクトのみ", "結果ファイルは review-run が書きます", "plan mode", "`summary`", "理由"):
+        assert instruction in prompt
+    if kind in ("spec", "code"):
+        for instruction in ("出力の整合", "P0・P1 が1件でもあれば", "`review_status` は `fail`",
+                            "`pass` なら P0・P1 は0件", "`[P0] `〜`[P3] `", "`priority` と一致", "80字以内"):
+            assert instruction in prompt
+    if kind == "code":
+        assert "`pass` なら `overall_correctness` は `patch is correct`" in prompt
+        assert "`fail` または P0・P1 があれば `patch is incorrect`" in prompt
+
+
 def test_end_to_end_flows() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
