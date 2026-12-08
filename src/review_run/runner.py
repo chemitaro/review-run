@@ -22,7 +22,7 @@ from .config import resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import (
     BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, binding_record, campaign_documents,
-    git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section,
+    git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section, worktree_head,
 )
 
 
@@ -636,7 +636,7 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
 
 def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     t0 = time.monotonic()
-    expected_sha = git_commit_oid(cfg.repo_root)
+    expected_sha = worktree_head(cfg.repo_root)
     if not expected_sha:
         return 64, {"ok": False, "error": "could not determine HEAD; --repo must be a Git worktree with a commit"}
     if cfg.expected_sha is not None and git_commit_oid(cfg.repo_root, cfg.expected_sha) != expected_sha:

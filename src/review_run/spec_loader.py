@@ -60,25 +60,26 @@ def _reject_constant(value: str) -> None:
 
 def read_strict_json(path: Path, what: str) -> LoadedInput:
     try:
-        if not path.is_file():
-            raise InputError(f"{what} is not a file: {path}")
-        raw = path.read_bytes()
+        source = path.resolve(strict=True)
+        if not source.is_file():
+            raise ValueError("not a regular file")
+        raw = source.read_bytes()
         text = raw.decode("utf-8")
         obj = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise InputError(f"could not read {what} as UTF-8 JSON: {path}: {exc}") from exc
     if not isinstance(obj, dict):
         raise InputError(f"{what} JSON must be an object: {path}")
-    return LoadedInput(what, path, raw, text, obj, hashlib.sha256(raw).hexdigest())
+    return LoadedInput(what, source, raw, text, obj, hashlib.sha256(raw).hexdigest())
 
 
-def _check_packet_version(packet: LoadedInput) -> None:
+def check_packet_version(packet: LoadedInput) -> None:
     version = packet.obj.get("packet_version")
     if type(version) is not int or version != 2:
         raise InputError(f"packet_version must be the integer 2: {packet.path}")
 
 
-def _valid_path(path: Any) -> bool:
+def valid_document_path(path: Any) -> bool:
     return isinstance(path, str) and bool(path) and not any(char in path for char in "\r\n\0")
 
 
@@ -97,7 +98,7 @@ def packet_document_entries(entries: Any) -> list[DocumentRef]:
         if extra_keys:
             raise InputError(f"unknown documents keys: {', '.join(sorted(extra_keys))}")
         path, role, digest = entry.get("path"), entry.get("role"), entry.get("sha256")
-        if not _valid_path(path):
+        if not valid_document_path(path):
             raise InputError("documents path must be a nonempty string without line breaks")
         if not isinstance(role, str) or role not in DOCUMENT_ROLES:
             raise InputError(f"invalid documents role: {role!r}")
@@ -112,7 +113,7 @@ def packet_documents(packet: LoadedInput | None, kind: str) -> list[DocumentRef]
         if kind != "quality-gate":
             raise InputError(f"--packet is required for {kind} review")
         return []
-    _check_packet_version(packet)
+    check_packet_version(packet)
     if "authority_paths" in packet.obj:
         raise InputError("packet authority_paths is unsupported; use documents with role: decision or authority")
     if kind == "quality-gate":
@@ -128,7 +129,7 @@ def packet_documents(packet: LoadedInput | None, kind: str) -> list[DocumentRef]
 def campaign_documents(campaign: LoadedInput, repo_root: Path) -> list[DocumentRef]:
     repository = campaign.obj.get("repository")
     try:
-        matches = _valid_path(repository) and Path(repository).resolve() == repo_root.resolve()
+        matches = valid_document_path(repository) and Path(repository).resolve() == repo_root.resolve()
     except (OSError, RuntimeError, ValueError):
         matches = False
     if not matches:
@@ -139,11 +140,11 @@ def campaign_documents(campaign: LoadedInput, repo_root: Path) -> list[DocumentR
         raise InputError(f"campaign authority_paths must be a nonempty array: {campaign.path}")
     refs = []
     for entry in entries:
-        if _valid_path(entry) and not entry.startswith("/") and ".." not in entry.split("/"):
+        if valid_document_path(entry) and not entry.startswith("/") and ".." not in entry.split("/"):
             refs.append(DocumentRef("authority", entry, None))
         elif isinstance(entry, dict) and entry.keys() == {"path", "sha256"}:
             path, digest = entry["path"], entry["sha256"]
-            if _valid_path(path) and path.startswith("/") and len(path) > 1 and _valid_sha256(digest):
+            if valid_document_path(path) and path.startswith("/") and len(path) > 1 and _valid_sha256(digest):
                 refs.append(DocumentRef("authority", path, digest))
                 continue
             raise InputError(f"campaign authority_paths requires an absolute path and SHA-256: {campaign.path}")
@@ -217,6 +218,20 @@ def git_commit_oid(repo_root: Path, revision: str = "HEAD") -> str:
     except (OSError, ValueError):
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def worktree_head(repo_root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree", "HEAD"],
+            cwd=repo_root, capture_output=True, encoding="ascii", errors="replace", check=False,
+        )
+    except (OSError, ValueError):
+        return ""
+    lines = proc.stdout.splitlines()
+    if proc.returncode == 0 and len(lines) == 2 and lines[0] == "true":
+        return lines[1]
+    return ""
 
 
 def read_git_blob(repo_root: Path, commit: str, path: str) -> tuple[str, bytes] | None:
@@ -333,7 +348,7 @@ def _previous_bindings(meta: dict[str, Any]) -> dict[tuple[str, str], str]:
         if not isinstance(entry, dict):
             return {}
         role, path, digest = entry.get("role"), entry.get("path"), entry.get("sha256")
-        if not isinstance(role, str) or role not in DOCUMENT_ROLES or not _valid_path(path) or not _valid_sha256(digest):
+        if not isinstance(role, str) or role not in DOCUMENT_ROLES or not valid_document_path(path) or not _valid_sha256(digest):
             return {}
         previous[role, path] = digest
     return previous

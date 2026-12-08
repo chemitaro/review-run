@@ -10,6 +10,7 @@ from . import __version__
 from .circuit import is_circuit_open, reset_circuit
 from .config import load_user_config, resolve_secret_value
 from .contracts import resolve_contract_dir
+from .pin import pin_documents
 from .runner import RunConfig, execute_review, load_latest_meta
 from .workbench import ensure_review_dir
 
@@ -141,6 +142,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rs = sub.add_parser("reset-circuit", help="Clear quota exhaustion circuit-breaker state.")
     sp_rs.add_argument("--provider", choices=("anthropic", "openai"), default=None, help="Specific provider (default: both)")
 
+    sp_pin = sub.add_parser("pin", help="Build a pinned document list for a packet or campaign")
+    sp_pin.add_argument("--repo", metavar="REPO", help="Repository used to resolve document paths (required)")
+    sp_pin.add_argument("--doc", action="append", default=[], metavar="ROLE=PATH", help="Document to pin (repeatable)")
+    sp_pin.add_argument("--dir", action="append", default=[], metavar="DIR", help="Directory of specification files (repeatable)")
+    sp_pin.add_argument("--format", default="packet", metavar="{packet,authority-paths}", help="Output format (default: packet)")
+    sp_pin.add_argument("--packet", metavar="FILE", help="JSON packet to update (required for packet format)")
+    sp_pin.add_argument("--replace", action="store_true", help="Replace the packet documents instead of appending")
+    sp_pin.add_argument("--dry-run", action="store_true", help="Print the resulting packet without writing it")
     return p
 
 
@@ -215,17 +224,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 64
 
-    repo_root = Path(args.repo).expanduser().resolve()
-    contract_dir = resolve_contract_dir(Path(args.contract_dir) if args.contract_dir else None)
-
     try:
+        repo_root = Path(args.repo).expanduser().resolve()
+        contract_dir = resolve_contract_dir(Path(args.contract_dir) if args.contract_dir else None)
+        packet_path = Path(args.packet).expanduser().absolute() if args.packet is not None else None
+        campaign_path = Path(args.campaign).expanduser().absolute() if args.campaign is not None else None
+        response_note = Path(args.response_note).expanduser().resolve() if args.response_note else None
         review_dir = ensure_review_dir(
             repo_root=repo_root,
             kind=args.kind,
             slug=args.slug,
             review_dir=Path(args.review_dir).expanduser() if args.review_dir else None,
         )
-    except RuntimeError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 64
 
@@ -235,8 +246,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         repo_root=repo_root,
         review_dir=review_dir,
         contract_dir=contract_dir,
-        packet_path=Path(args.packet).expanduser().resolve() if args.packet else None,
-        campaign_path=Path(args.campaign).expanduser().resolve() if args.campaign else None,
+        packet_path=packet_path,
+        campaign_path=campaign_path,
         output_path=Path(args.output).expanduser().absolute() if args.output else None,
         provider=args.provider or ucfg.provider,
         billing=args.billing or ucfg.billing,
@@ -249,7 +260,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,
-        response_note=Path(args.response_note).expanduser().resolve() if args.response_note else None,
+        response_note=response_note,
         no_response_note=args.no_response_note,
         expected_sha=args.expected_sha,
         validate=not args.no_validate,
@@ -265,6 +276,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_pin(args: argparse.Namespace) -> int:
+    try:
+        result = pin_documents(args.repo, args.doc, args.dir, args.format, args.packet, args.replace, args.dry_run)
+        output = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 64
+    print(output)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -272,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.subcmd == "reset-circuit":
         return cmd_reset(args)
+    if args.subcmd == "pin":
+        return cmd_pin(args)
     return cmd_run(args)
 
 
