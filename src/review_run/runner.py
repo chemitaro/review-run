@@ -52,7 +52,6 @@ class RunConfig:
     spec_scope: str | None = None
     spec_dir: Path | None = None
     authority_paths: list[Path] | None = None
-    auto_spec: bool = True
     spec_dock_cmd: str = "spec-dock"
     inline_limit_bytes: int = 120_000
     provider_billing: dict[str, str] = field(default_factory=dict)
@@ -703,7 +702,6 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             authority_paths=cfg.authority_paths,
             packet_path=cfg.packet_path,
             campaign_path=cfg.campaign_path,
-            auto_spec=cfg.auto_spec,
             spec_dock_cmd=cfg.spec_dock_cmd,
             inline_limit_bytes=cfg.inline_limit_bytes,
             kind=cfg.kind,

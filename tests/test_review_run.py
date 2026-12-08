@@ -100,18 +100,24 @@ print("digest-clean-123")
     return cdir
 
 
-def run_mock_review(tmp, *args):
+def run_mock_review(tmp, *args, with_spec=True):
     mode = tmp / "mode.txt"
     if not mode.exists():
         mode.write_text("ok", encoding="utf-8")
     claude = make_mock_claude(tmp, mode, tmp / "calls.jsonl")
+    spec_args = []
+    if with_spec and not {"--packet", "--spec-dir", "--spec-scope", "--authority", "--campaign"}.intersection(args):
+        spec_dir = tmp / "test-spec"
+        spec_dir.mkdir(exist_ok=True)
+        (spec_dir / "requirement.md").write_text("# Test requirements\n", encoding="utf-8")
+        spec_args = ["--spec-dir", str(spec_dir)]
     return main([
         "run", "--kind", "spec", "--repo", str(tmp), "--review-dir", str(tmp.parent / (tmp.name + "-review")),
-        "--expected-sha", "current-sha", "--no-auto-spec",
+        "--expected-sha", "current-sha",
         "--contract-dir", str(tmp / "contracts"),
         "--config", str(tmp / "config.toml"), "--env-file", str(tmp / ".env"),
         "--claude-cmd", str(claude), "--codex-cmd", str(tmp / "mock-codex"),
-        *args,
+        *spec_args, *args,
     ])
 
 
@@ -866,7 +872,7 @@ def test_fresh_prompt_explains_structured_output_rules(tmp_path, capsys, kind):
         assert "`fail` または P0・P1 があれば `patch is incorrect`" in prompt
 
 
-def assert_spec_input_rejected(tmp_path, capsys, *args, error, code=64):
+def assert_spec_input_rejected(tmp_path, capsys, *args, error, code=64, with_spec=True):
     review_dir = tmp_path.with_name(tmp_path.name + "-review")
     review_dir.mkdir(exist_ok=True)
     latest = review_dir / "latest.meta.json"
@@ -874,7 +880,7 @@ def assert_spec_input_rejected(tmp_path, capsys, *args, error, code=64):
     before = latest.read_bytes()
     assert run_mock_review(
         tmp_path, "--billing", "sub-only", "--model", "test", "--provider", "anthropic",
-        "--inline-limit-kb", "1", *args,
+        "--inline-limit-kb", "1", *args, with_spec=with_spec,
     ) == code, capsys.readouterr()
     assert str(error) in json.loads(capsys.readouterr().out)["error"]
     assert not (tmp_path / "calls.jsonl").exists()
@@ -989,6 +995,96 @@ def test_quality_gate_keeps_readable_paths_in_partly_unparsed_packet(tmp_path, c
     assert [entry["path"] for entry in meta["spec_bindings"]] == ["valid.md"]
 
 
+@pytest.mark.parametrize("kind", ["spec", "code"])
+@pytest.mark.parametrize("has_blank_document", [False, True])
+def test_spec_and_code_require_nonblank_documents(tmp_path, capsys, kind, has_blank_document):
+    make_fake_contracts(tmp_path)
+    args = ["--kind", kind]
+    if has_blank_document:
+        document = tmp_path / "requirement.md"
+        document.write_text("\n\t　 " * 600, encoding="utf-8")
+        args.extend(("--authority", str(document), "--resume"))
+    assert_spec_input_rejected(tmp_path, capsys, *args, error="no specification documents", with_spec=False)
+
+
+def test_quality_gate_runs_without_documents(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    assert run_mock_review(tmp_path, "--kind", "quality-gate", "--provider", "anthropic", "--billing", "sub-only",
+                           "--model", "test", with_spec=False) == 0, capsys.readouterr()
+    result = json.loads(capsys.readouterr().out)
+    assert (tmp_path / "calls.jsonl").is_file()
+    assert json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))["spec_bindings"] == []
+
+
+def make_mock_spec_dock(tmp_path, payload, *, code=0):
+    script = tmp_path / "mock-spec-dock"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path(__file__).with_suffix('.jsonl').open('a', encoding='utf-8') as log:
+    log.write(json.dumps(sys.argv[1:]) + '\\n')
+print(json.dumps({payload!r}))
+if {code}:
+    print('scope lookup failed', file=sys.stderr)
+sys.exit({code})
+""", encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+@pytest.mark.parametrize("compatibility_args", [(), ("--no-auto-spec",)])
+def test_spec_dock_is_not_called_automatically(tmp_path, capsys, compatibility_args):
+    make_fake_contracts(tmp_path)
+    (tmp_path / "spec-dock").mkdir()
+    spec_dir = tmp_path / "active-spec"
+    spec_dir.mkdir()
+    (spec_dir / "spec.md").write_text("Active spec", encoding="utf-8")
+    mock_sd = make_mock_spec_dock(tmp_path, {"data": {"selection": {"scope_id": "iss-00123"},
+                                                      "scope": {"path": str(spec_dir)}}})
+    assert_spec_input_rejected(tmp_path, capsys, "--spec-dock-cmd", str(mock_sd), *compatibility_args,
+                               error="no specification documents", with_spec=False)
+    assert not mock_sd.with_suffix(".jsonl").exists()
+
+
+def test_explicit_spec_scope_failure_explains_lookup(tmp_path, capsys):
+    make_fake_contracts(tmp_path)
+    mock_sd = make_mock_spec_dock(tmp_path, {}, code=1)
+    assert run_mock_review(tmp_path, "--spec-scope", "iss-00123", "--spec-dock-cmd", str(mock_sd),
+                           "--provider", "anthropic", "--billing", "sub-only", "--model", "test") == 64
+    captured = capsys.readouterr()
+    assert captured.err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
+    error = json.loads(captured.out)["error"]
+    for evidence in (f"{mock_sd} scope show iss-00123 --json", "exit 1", "scope lookup failed",
+                     "data.path", "data.result.path", "data.result.scope.path", "data.scope.path"):
+        assert evidence in error
+    assert json.loads(mock_sd.with_suffix(".jsonl").read_text(encoding="utf-8")) == [
+        "scope", "show", "iss-00123", "--json",
+    ]
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+@pytest.mark.parametrize("payload", [
+    {"data": {"result": {"path": "scope-dir"}}},
+    {"data": {"scope": {"path": "scope-dir"}}},
+])
+def test_explicit_spec_scope_resolves_compatible_relative_paths(tmp_path, capsys, payload):
+    make_fake_contracts(tmp_path)
+    scope_dir = tmp_path / "scope-dir"
+    scope_dir.mkdir()
+    (scope_dir / "spec.md").write_text("Scope requirements", encoding="utf-8")
+    mock_sd = make_mock_spec_dock(tmp_path, payload)
+    assert run_mock_review(tmp_path, "--spec-scope", "iss-00123", "--spec-dock-cmd", str(mock_sd),
+                           "--spec-dir", "ignored", "--provider", "anthropic", "--billing", "sub-only",
+                           "--model", "test") == 0, capsys.readouterr()
+    captured = capsys.readouterr()
+    assert captured.err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
+    result = json.loads(captured.out)
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    assert [entry["path"] for entry in meta["spec_bindings"]] == ["scope-dir/spec.md"]
+
+
 def test_end_to_end_flows() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -1001,6 +1097,9 @@ def test_end_to_end_flows() -> None:
         subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
 
+        spec_dir = tmp / "spec"
+        spec_dir.mkdir()
+        (spec_dir / "requirement.md").write_text("# Requirements\n", encoding="utf-8")
         cdir = make_fake_contracts(tmp)
         mode_file = tmp / "mode.txt"
         log_file = tmp / "calls.jsonl"
@@ -1020,7 +1119,7 @@ def test_end_to_end_flows() -> None:
             # 1. Round 1: API credit isolated mode + safe .workbench creation
             mode_file.write_text("ok", encoding="utf-8")
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude),
             ])
@@ -1043,7 +1142,7 @@ def test_end_to_end_flows() -> None:
 
             # 2. Round 2 with bare --resume -> resumes latest.meta.json!
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--resume",
             ])
@@ -1058,7 +1157,7 @@ def test_end_to_end_flows() -> None:
 
             # 3. Round 3 WITHOUT --resume (default) -> FRESH session (no resume)!
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--with-prior",
             ])
@@ -1069,7 +1168,7 @@ def test_end_to_end_flows() -> None:
 
             # 3b. Explicit --resume <session_id> -> resumes that exact ID!
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--resume", "sess-explicit-999",
             ])
@@ -1080,7 +1179,7 @@ def test_end_to_end_flows() -> None:
             # 4. Round 5: API quota exhausted -> trips circuit breaker + auto-falls back to subscription!
             mode_file.write_text("quota_fail_api", encoding="utf-8")
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude),
             ])
@@ -1093,7 +1192,7 @@ def test_end_to_end_flows() -> None:
             # 5. Round 6 with --resume: Circuit breaker is OPEN -> skips API immediately (1 call only, straight to subscription + resumes!)
             prev_call_count = len(calls)
             rc = main([
-                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo",
+                "run", "--kind", "spec", "--repo", str(repo), "--slug", "demo", "--spec-dir", str(spec_dir),
                 "--provider", "anthropic", "--contract-dir", str(cdir),
                 "--claude-cmd", str(mock_claude), "--resume",
             ])
@@ -1112,7 +1211,7 @@ def test_end_to_end_flows() -> None:
     print("PASS: review-run unit tests")
 
 
-def test_spec_dock_auto_resolution_and_hybrid_delivery() -> None:
+def test_explicit_spec_scope_v2_and_hybrid_delivery(capsys) -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         repo = tmp / "repo"
@@ -1132,19 +1231,12 @@ def test_spec_dock_auto_resolution_and_hybrid_delivery() -> None:
         (ext_spec / "plan.cue").write_text('package spec\nS1: "手順1"\n', encoding="utf-8")
         (repo / "spec-dock").mkdir()
 
-        mock_sd = tmp / "mock-spec-dock"
-        mock_sd.write_text(
-            f"""#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-if args[:2] == ["active", "show"]:
-    print(json.dumps({{"status": "succeeded", "data": {{"selection": {{"status": "active", "scope_id": "iss-00123"}}, "scope": {{"id": "iss-00123", "path": {str(ext_spec)!r}}}}}}}))
-elif args[:2] == ["scope", "show"]:
-    print(json.dumps({{"status": "succeeded", "data": {{"result": {{"path": {str(ext_spec)!r}}}}}}}))
-""",
-            encoding="utf-8",
-        )
-        mock_sd.chmod(mock_sd.stat().st_mode | stat.S_IEXEC)
+        mock_sd = make_mock_spec_dock(tmp, {
+            "schema_version": "specdock.cli/v2",
+            "status": "succeeded",
+            "data": {"result": {"scope": {"id": "iss-00123", "path": str(ext_spec)}}},
+        })
+        scope_args = ("--spec-dock-cmd", str(mock_sd), "--spec-scope", "iss-00123")
 
         cdir = make_fake_contracts(tmp)
         mode_file = tmp / "mode.txt"
@@ -1168,13 +1260,14 @@ elif args[:2] == ["scope", "show"]:
             os.environ["REVIEW_RUN_ENV_FILE"] = str(env_file)
             os.environ.pop("CUSTOM_TEST_ANTHROPIC_KEY", None)
 
-            # 1. Omit --spec-scope & --spec-dir -> auto-resolves via `spec-dock active show --json` & inlines!
+            # 1. Resolve the explicit scope via the v2 response and inline its documents.
             rc = main([
                 "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude), "--spec-dock-cmd", str(mock_sd),
+                "--claude-cmd", str(mock_claude), *scope_args,
             ])
-            assert rc == 0, rc
+            assert rc == 0, capsys.readouterr()
+            assert capsys.readouterr().err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
             wb_dir = repo / ".workbench" / "code-review" / "sd-demo"
             meta1 = json.loads((wb_dir / "round-1.meta.json").read_text(encoding="utf-8"))
             assert meta1["spec_scope"] == "iss-00123", meta1
@@ -1189,9 +1282,10 @@ elif args[:2] == ["scope", "show"]:
             rc = main([
                 "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude), "--spec-dock-cmd", str(mock_sd), "--resume",
+                "--claude-cmd", str(mock_claude), *scope_args, "--resume",
             ])
-            assert rc == 0, rc
+            assert rc == 0, capsys.readouterr()
+            assert capsys.readouterr().err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert "前回から変更なし" in calls[1]["prompt_full"]
             assert 'R1: "要件1"' not in calls[1]["prompt_full"]
@@ -1202,19 +1296,13 @@ elif args[:2] == ["scope", "show"]:
             rc = main([
                 "run", "--kind", "code", "--repo", str(repo), "--slug", "sd-demo",
                 "--provider", "anthropic", "--contract-dir", str(cdir),
-                "--claude-cmd", str(mock_claude), "--spec-dock-cmd", str(mock_sd),
+                "--claude-cmd", str(mock_claude), *scope_args,
                 "--inline-limit-kb", "1",
             ])
-            assert rc == 0, rc
+            assert rc == 0, capsys.readouterr()
+            assert capsys.readouterr().err.count("--spec-scope is deprecated and will be removed in 0.2.0") == 1
             meta3 = json.loads((wb_dir / "round-3.meta.json").read_text(encoding="utf-8"))
             assert all(b["delivery"] == "snapshot" and Path(b["snapshot_path"]).is_file() for b in meta3["spec_bindings"])
         finally:
             os.environ.clear()
             os.environ.update(old_env)
-
-    print("PASS: spec-dock auto resolution & hybrid delivery tests")
-
-
-if __name__ == "__main__":
-    test_end_to_end_flows()
-    test_spec_dock_auto_resolution_and_hybrid_delivery()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -64,63 +65,49 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _run_spec_dock_json(repo_root: Path, spec_dock_cmd: str, args: list[str]) -> dict[str, Any] | None:
-    try:
-        proc = subprocess.run(
-            [spec_dock_cmd, *args],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except Exception:
+def _extract_scope_path(payload: Any, repo_root: Path) -> Path | None:
+    if not isinstance(payload, dict):
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        return json.loads(proc.stdout)
-    except Exception:
-        return None
-
-
-def _extract_scope_path(payload: dict[str, Any], repo_root: Path) -> Path | None:
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    for container in (data, data.get("result") if isinstance(data.get("result"), dict) else {}, data.get("scope") if isinstance(data.get("scope"), dict) else {}):
+    result = data.get("result")
+    nested_scope = result.get("scope") if isinstance(result, dict) else None
+    for container in (data, result, data.get("scope"), nested_scope):
         if isinstance(container, dict):
             for key in ("path", "scope_path", "dir"):
-                val = container.get(key)
-                if isinstance(val, str) and val.strip():
-                    p = Path(val)
-                    return p if p.is_absolute() else (repo_root / p)
+                value = container.get(key)
+                if isinstance(value, str) and value.strip():
+                    return repo_root / value
     return None
 
 
-def resolve_spec_dock_scope_dir(repo_root: Path, scope_id: str, spec_dock_cmd: str) -> Path | None:
-    payload = _run_spec_dock_json(repo_root, spec_dock_cmd, ["scope", "show", scope_id, "--json"])
-    if not payload:
-        return None
-    return _extract_scope_path(payload, repo_root)
+def resolve_spec_dock_scope_dir(repo_root: Path, scope_id: str, spec_dock_cmd: str) -> Path:
+    command = [spec_dock_cmd, "scope", "show", scope_id, "--json"]
+    context = f"could not resolve SpecDock scope '{scope_id}': `{shlex.join(command)}`"
+    searched = "searched data.path, data.result.path, data.result.scope.path, data.scope.path"
+    try:
+        proc = subprocess.run(command, cwd=repo_root, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SpecInputError(f"{context} exit unavailable; {searched}; {exc}") from exc
 
-
-def resolve_active_spec_dock_dir(repo_root: Path, spec_dock_cmd: str) -> tuple[str | None, Path | None]:
-    """Use `spec-dock active show --json` (never reading spec-dock/active/ symlinks directly)."""
-    payload = _run_spec_dock_json(repo_root, spec_dock_cmd, ["active", "show", "--json"])
-    if not payload:
-        return None, None
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    sel = data.get("selection") if isinstance(data.get("selection"), dict) else {}
-    scope_id = sel.get("scope_id")
-    if not scope_id and isinstance(data.get("scope"), dict):
-        scope_id = data["scope"].get("id")
-    if not scope_id:
-        return None, None
-
-    p = _extract_scope_path(payload, repo_root)
-    if p and p.exists():
-        return str(scope_id), p
-    p2 = resolve_spec_dock_scope_dir(repo_root, str(scope_id), spec_dock_cmd)
-    return str(scope_id), p2
+    diagnostic = f"{context} exit {proc.returncode}; {searched}"
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+    if stderr:
+        diagnostic += f"; stderr: {stderr[0][:200]}"
+    if proc.returncode != 0:
+        raise SpecInputError(diagnostic)
+    try:
+        payload = json.loads(proc.stdout)
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise SpecInputError(f"{diagnostic}; invalid JSON: {exc}") from exc
+    path = _extract_scope_path(payload, repo_root)
+    if path is None:
+        raise SpecInputError(f"{diagnostic}; no scope path found")
+    try:
+        if not path.is_dir():
+            raise SpecInputError(f"{diagnostic}; scope path is not a directory: {path}")
+    except OSError as exc:
+        raise SpecInputError(f"{diagnostic}; could not read scope path: {path}: {exc}") from exc
+    return path
 
 
 def _collect_dir_spec_files(spec_dir: Path) -> list[tuple[str, Path, str | None]]:
@@ -237,6 +224,17 @@ def _packet_paths(repo_root: Path, packet_path: Path, *, strict: bool) -> list[t
     return items
 
 
+def _has_document_content(path: Path) -> bool:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return any(line.strip() for line in stream)
+    except UnicodeDecodeError:
+        # Existing delivery supports non-UTF-8 documents as snapshots or decoded with replacement.
+        return True
+    except OSError as exc:
+        raise SpecInputError(f"could not read specification input: {path}: {exc}") from exc
+
+
 def resolve_spec_documents(
     repo_root: Path,
     review_dir: Path,
@@ -245,7 +243,6 @@ def resolve_spec_documents(
     authority_paths: list[Path] | None = None,
     packet_path: Path | None = None,
     campaign_path: Path | None = None,
-    auto_spec: bool = True,
     spec_dock_cmd: str = "spec-dock",
     inline_limit_bytes: int = 120_000,
     kind: str = "spec",
@@ -256,9 +253,10 @@ def resolve_spec_documents(
 
     if spec_scope:
         sdir = resolve_spec_dock_scope_dir(repo_root, spec_scope, spec_dock_cmd)
-        if not sdir or not sdir.exists():
-            raise RuntimeError(f"Could not resolve SpecDock scope '{spec_scope}' via `{spec_dock_cmd} scope show`")
-        raw_entries.extend(_collect_dir_spec_files(sdir))
+        try:
+            raw_entries.extend(_collect_dir_spec_files(sdir))
+        except OSError as exc:
+            raise SpecInputError(f"could not read SpecDock scope directory: {sdir}: {exc}") from exc
     elif spec_dir:
         sdir = spec_dir if spec_dir.is_absolute() else (repo_root / spec_dir)
         try:
@@ -270,11 +268,6 @@ def resolve_spec_documents(
         if not directory_entries:
             raise SpecInputError(f"--spec-dir contains no specification files: {sdir}")
         raw_entries.extend(directory_entries)
-    elif auto_spec and (repo_root / "spec-dock").exists():
-        sid, sdir = resolve_active_spec_dock_dir(repo_root, spec_dock_cmd)
-        if sid and sdir and sdir.exists():
-            resolved_scope_id = sid
-            raw_entries.extend(_collect_dir_spec_files(sdir))
 
     if campaign_path is not None:
         raw_entries.extend(_campaign_paths(repo_root, campaign_path))
@@ -315,6 +308,11 @@ def resolve_spec_documents(
             size_bytes=size_bytes,
             delivery="inline",
         ))
+
+    if kind in ("spec", "code") and not any(_has_document_content(doc.real_path) for doc in docs):
+        raise SpecInputError(
+            f"no specification documents for {kind} review; provide a nonblank document via --spec-dir or packet documents"
+        )
 
     total_bytes = sum(d.size_bytes for d in docs)
     if total_bytes > inline_limit_bytes and docs:

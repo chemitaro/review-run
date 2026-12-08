@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from . import __version__
@@ -93,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--spec-scope", default=None, help="SpecDock Scope ID (e.g. iss-00123); resolved via `spec-dock scope show --json`")
     sp_run.add_argument("--spec-dir", default=None, help="Explicit specification directory (e.g. docs/specs/<slug>)")
     sp_run.add_argument("--authority", action="append", default=[], help="Additional authority/decision file to include (repeatable)")
-    sp_run.add_argument("--no-auto-spec", action="store_true", help="Disable automatic `spec-dock active show --json` spec resolution")
+    sp_run.add_argument("--no-auto-spec", action="store_true", help="Compatibility flag with no effect since 0.1.3; automatic spec resolution is disabled")
     sp_run.add_argument("--spec-dock-cmd", default="spec-dock", help="SpecDock CLI executable (default: spec-dock)")
     sp_run.add_argument("--inline-limit-kb", type=int, default=None, help="Inline spec size ceiling in KB before switching to .workbench snapshot (default: 120)")
     sp_run.add_argument("--contract-dir", default=None, help="Path to review-contracts directory")
@@ -177,6 +178,12 @@ def cmd_reset(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.spec_scope:
+        print(
+            "review-run: warning: --spec-scope is deprecated and will be removed in 0.2.0; "
+            "use --spec-dir or packet documents",
+            file=sys.stderr,
+        )
     try:
         ucfg = load_user_config(
             Path(args.config) if args.config else None,
@@ -231,7 +238,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         spec_scope=args.spec_scope,
         spec_dir=Path(args.spec_dir).expanduser() if args.spec_dir else None,
         authority_paths=[Path(a).expanduser() for a in (args.authority or [])],
-        auto_spec=not args.no_auto_spec,
         spec_dock_cmd=args.spec_dock_cmd,
         inline_limit_bytes=max(1, inline_kb) * 1024,
     )
