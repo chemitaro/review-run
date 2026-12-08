@@ -12,6 +12,7 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, NoReturn
 from uuid import uuid4
@@ -55,6 +56,7 @@ class RunConfig:
     spec_dock_cmd: str = "spec-dock"
     inline_limit_bytes: int = 120_000
     provider_billing: dict[str, str] = field(default_factory=dict)
+    no_response_note: bool = False
 
 
 @dataclass(frozen=True)
@@ -305,18 +307,35 @@ def build_prompt(
     is_resuming: bool,
     include_prior_handoff: bool,
     spec_docs: list[SpecDoc] | None = None,
-) -> str:
+    *,
+    explicit_response_text: str = "",
+) -> tuple[str, dict[str, str] | None]:
     method_file = method_path_for(cfg.contract_dir, cfg.kind)
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
     packet_text = cfg.packet_path.read_text(encoding="utf-8") if (cfg.packet_path and cfg.packet_path.is_file()) else ""
     campaign_text = cfg.campaign_path.read_text(encoding="utf-8") if (cfg.campaign_path and cfg.campaign_path.is_file()) else ""
 
-    resp_path = cfg.response_note
-    if resp_path is None:
-        auto_resp = cfg.review_dir / "review-response.md"
-        if auto_resp.is_file():
-            resp_path = auto_resp
-    response_text = resp_path.read_text(encoding="utf-8") if (resp_path and resp_path.is_file()) else ""
+    response_note_info = None
+    response_text = ""
+    response_name = ""
+    if is_resuming or (include_prior_handoff and prev_meta):
+        resp_path = cfg.response_note
+        raw_text = explicit_response_text
+        source = "explicit"
+        if resp_path is None and not cfg.no_response_note:
+            auto_resp = cfg.review_dir / "review-response.md"
+            if auto_resp.is_file():
+                resp_path = auto_resp
+                raw_text = read_spec_input(resp_path, "response note")
+                source = "auto"
+        if resp_path is not None and raw_text:
+            response_name = resp_path.name
+            response_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+            response_note_info = {
+                "path": str(resp_path.absolute()),
+                "source": source,
+                "sha256": sha256(raw_text.encode("utf-8")).hexdigest(),
+            }
     prev_sha = str(prev_meta.get("reviewed_sha") or "unknown")
 
     if is_resuming:
@@ -329,13 +348,13 @@ def build_prompt(
             f"## 実行対象\n- kind: `{cfg.kind}`\n- repository: `{cfg.repo_root}`\n- expected_sha: `{expected_sha}`\n- previous_sha: `{prev_sha}`",
         ]
         if response_text:
-            sections.append(f"## 著者回答メモ ({resp_path.name})\n{response_text}")
+            sections.append(f"## 著者回答メモ ({response_name})\n{response_text}")
         spec_sec = render_spec_section(spec_docs or [], prev_meta.get("spec_bindings"), is_resuming=True)
         if spec_sec:
             sections.append(spec_sec)
         if packet_text:
             sections.append(f"## 更新パケット\n{packet_text}")
-        return "\n\n".join(sections)
+        return "\n\n".join(sections), response_note_info
 
     # Fresh prompt: assembled entirely from Markdown files in src/review_run/prompts/ + review-contracts
     common_role = load_prompt_file("common-role.md")
@@ -376,7 +395,7 @@ def build_prompt(
         if response_text:
             sections.append(f"## 著者回答メモ\n{response_text}")
 
-    return "\n\n".join(sections)
+    return "\n\n".join(sections), response_note_info
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
@@ -686,9 +705,10 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     else:
         round_num, output_path = next_round_output(cfg.review_dir)
 
+    explicit_response_text = ""
     if cfg.response_note is not None:
         try:
-            read_spec_input(cfg.response_note, "--response-note")
+            explicit_response_text = read_spec_input(cfg.response_note, "--response-note")
         except SpecInputError as exc:
             return 64, {"ok": False, "error": str(exc)}
 
@@ -737,6 +757,8 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     resumed_used = False
     payload: dict[str, Any] | None = None
     result = InvokeResult()
+    response_note_info = None
+    response_note_logged = False
 
     for candidate in candidates:
         if candidate.skip_reason:
@@ -751,10 +773,20 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         mode = "resume" if can_resume else "fresh"
         while True:
             include_prior = not can_resume and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
-            prompt = build_prompt(
-                cfg, expected_sha, prev_meta, is_resuming=can_resume,
-                include_prior_handoff=include_prior, spec_docs=spec_docs,
-            )
+            try:
+                prompt, response_note_info = build_prompt(
+                    cfg, expected_sha, prev_meta, is_resuming=can_resume,
+                    include_prior_handoff=include_prior, spec_docs=spec_docs,
+                    explicit_response_text=explicit_response_text,
+                )
+            except SpecInputError as exc:
+                return 64, {"ok": False, "error": str(exc)}
+            if response_note_info and not response_note_logged:
+                print(
+                    f"review-run: response note included ({response_note_info['source']}): {response_note_info['path']}",
+                    file=sys.stderr,
+                )
+                response_note_logged = True
             if provider == "anthropic":
                 result = _invoke_anthropic(cfg, candidate, api_keys[provider], prompt, schema_text, resume_sid)
             else:
@@ -823,6 +855,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "reviewed_sha": expected_sha,
         "spec_scope": resolved_scope_id,
         "spec_bindings": [d.to_binding() for d in spec_docs],
+        "response_note": response_note_info,
         "output_path": str(output_path),
         "usage": result.usage or {},
         "duration_sec": duration_sec,

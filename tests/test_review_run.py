@@ -1085,6 +1085,54 @@ def test_explicit_spec_scope_resolves_compatible_relative_paths(tmp_path, capsys
     assert [entry["path"] for entry in meta["spec_bindings"]] == ["scope-dir/spec.md"]
 
 
+@pytest.mark.parametrize(("source", "review_args", "include_note"), [
+    ("auto", ("--with-prior",), True),
+    ("auto", ("--resume",), True),
+    ("auto", ("--resume", "--no-response-note"), False),
+    ("auto", (), False),
+    ("explicit", ("--with-prior",), True),
+])
+def test_response_note_prompt_and_metadata(tmp_path, capsys, source, review_args, include_note):
+    make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    assert run_mock_review(tmp_path, *args) == 0, capsys.readouterr()
+    first = json.loads(capsys.readouterr().out)
+    review_dir = Path(first["meta_path"]).parent
+    note_path = review_dir / "review-response.md"
+    note_path.write_bytes(b"Automatic author note.\r\n")
+    if source == "explicit":
+        note_path = tmp_path / "answer.md"
+        note_path.write_bytes(b"Explicit author note.\r\n")
+        args += ("--response-note", str(note_path))
+    assert run_mock_review(tmp_path, *args, *review_args) == 0, capsys.readouterr()
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    meta = json.loads(Path(result["meta_path"]).read_text(encoding="utf-8"))
+    latest = json.loads((review_dir / "latest.meta.json").read_text(encoding="utf-8"))
+    calls = (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+    prompt = json.loads(calls[-1])["prompt_full"]
+    if include_note:
+        assert captured.err.splitlines() == [f"review-run: response note included ({source}): {note_path}"]
+        assert note_path.read_text(encoding="utf-8") in prompt
+        assert meta["response_note"] == {
+            "source": source, "path": str(note_path), "sha256": sha256(note_path.read_bytes()).hexdigest(),
+        }
+        if source == "explicit":
+            assert "Automatic author note." not in prompt
+    else:
+        assert "response note included" not in captured.err
+        assert "Automatic author note." not in prompt
+        assert meta["response_note"] is None
+    assert latest["response_note"] == meta["response_note"]
+
+
+def test_response_note_options_are_mutually_exclusive(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["run", "--kind", "spec", "--response-note", "answer.md", "--no-response-note"])
+    assert error.value.code == 2
+    assert "not allowed with argument --response-note" in capsys.readouterr().err
+
+
 def test_end_to_end_flows() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)

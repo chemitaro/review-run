@@ -31,7 +31,8 @@ def read_spec_input(path: Path, label: str) -> str:
     try:
         if not path.is_file():
             raise SpecInputError(f"{label} is not a file: {path}")
-        return path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as stream:
+            return stream.read()
     except (OSError, UnicodeError) as exc:
         raise SpecInputError(f"could not read {label}: {path}: {exc}") from exc
 

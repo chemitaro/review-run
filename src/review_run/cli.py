@@ -77,7 +77,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--campaign", default=None, help="Campaign JSON path (required for --kind quality-gate validation)")
     sp_run.add_argument("--output", default=None, help="Output JSON path (default: auto-numbered round-<n>.json in review-dir)")
     sp_run.add_argument("--expected-sha", default=None, help="Expected git HEAD SHA (default: git rev-parse HEAD)")
-    sp_run.add_argument("--response-note", default=None, help="Author response note (default: auto-detect review-response.md in review-dir)")
+    response_note = sp_run.add_mutually_exclusive_group()
+    response_note.add_argument("--response-note", default=None, help="Author response note (default: auto-detect review-response.md in review-dir)")
+    response_note.add_argument("--no-response-note", action="store_true", help="Disable automatic inclusion of review-response.md")
     sp_run.add_argument("--provider", default=None, choices=("auto", "anthropic", "openai"), help="Reviewer provider (default: from config.toml or auto)")
     sp_run.add_argument("--billing", default=None, choices=("auto", "api-only", "sub-only"), help="Billing tier policy (default: from config.toml or auto)")
     sp_run.add_argument("--model", default=None, help="Override the model for every selected provider (passed as supplied)")
@@ -228,6 +230,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         resume_target=args.resume,
         with_prior=args.with_prior,
         response_note=Path(args.response_note).expanduser().resolve() if args.response_note else None,
+        no_response_note=args.no_response_note,
         expected_sha=args.expected_sha,
         validate=not args.no_validate,
         claude_cmd=args.claude_cmd,
