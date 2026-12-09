@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .circuit import is_circuit_open, reset_circuit
-from .config import load_user_config, resolve_secret_value
+from .config import DEFAULT_API_BACKEND, load_user_config, resolve_secret_value
 from .contracts import resolve_contract_dir
 from .pin import pin_documents
 from .runner import RunConfig, execute_review, load_latest_meta
@@ -183,6 +183,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "model": ucfg.provider_models.get("anthropic"),
             "effort": ucfg.provider_efforts.get("anthropic", ucfg.effort),
             "billing": ucfg.provider_billing.get("anthropic", "auto"),
+            "api_backend": ucfg.provider_api_backends.get("anthropic", DEFAULT_API_BACKEND["anthropic"]),
         },
         "openai": {
             "api_key_set": bool(resolve_secret_value(oai_env, ucfg.env_file)),
@@ -192,6 +193,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "model": ucfg.provider_models.get("openai"),
             "effort": ucfg.provider_efforts.get("openai", ucfg.effort),
             "billing": ucfg.provider_billing.get("openai", "auto"),
+            "api_backend": ucfg.provider_api_backends.get("openai", DEFAULT_API_BACKEND["openai"]),
         },
     }
     if args.review_dir:
@@ -262,6 +264,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         provider_models=ucfg.provider_models,
         provider_efforts=ucfg.provider_efforts,
         provider_billing=ucfg.provider_billing,
+        provider_api_backends=ucfg.provider_api_backends,
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,

@@ -326,6 +326,49 @@ def test_status_shows_provider_billing(tmp_path, capsys, monkeypatch):
     assert (status["anthropic"]["billing"], status["openai"]["billing"]) == ("auto", "sub-only")
 
 
+@pytest.mark.parametrize(("openai_config", "openai_backend"), [("", "codex"), ('api_backend = "pi"\n', "pi")])
+def test_status_shows_api_backend(tmp_path, capsys, monkeypatch, openai_config, openai_backend):
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path))
+    write_models(tmp_path, openai_config)
+    assert main(["status", "--config", str(tmp_path / "config.toml"), "--env-file", str(tmp_path / ".env")]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert (status["anthropic"]["api_backend"], status["openai"]["api_backend"]) == ("claude", openai_backend)
+
+
+@pytest.mark.parametrize(("provider", "value"), [("anthropic", '"codex"'), ("openai", "123")])
+def test_invalid_api_backend_stops_before_launch(tmp_path, capsys, provider, value):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    config = tmp_path / "config.toml"
+    config.write_text(f'[providers.{provider}]\nmodel = "test"\napi_backend = {value}\n', encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--provider", provider) == 64
+    assert f"providers.{provider}.api_backend" in json.loads(capsys.readouterr().out)["error"]
+    assert not (tmp_path / "calls.jsonl").exists()
+    assert codex_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize(("provider", "backend"), [("anthropic", "claude"), ("openai", "codex")])
+@pytest.mark.parametrize(("billing", "tier"), [("api-only", "api_credit"), ("sub-only", "subscription")])
+def test_api_backend_is_recorded_for_the_official_route(tmp_path, capsys, monkeypatch, provider, backend, billing, tier):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    config = tmp_path / "config.toml"
+    override = 'api_backend = "pi"\n' if billing == "sub-only" else ""
+    config.write_text(f'[providers.{provider}]\nmodel = "test"\n{override}', encoding="utf-8")
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv(f"REVIEW_RUN_{provider.upper()}_API_KEY", "mock-key")
+
+    assert run_mock_review(tmp_path, "--provider", provider, "--billing", billing) == 0
+    summary = json.loads(capsys.readouterr().out)
+    meta_path = Path(summary["meta_path"])
+    for data in (summary, json.loads(meta_path.read_text()), json.loads(meta_path.with_name("latest.meta.json").read_text())):
+        assert data["backend"] == backend
+        assert [(attempt["backend"], attempt["billing_tier"]) for attempt in data["attempts"]] == [(backend, tier)]
+    calls = tmp_path / {"claude": "calls.jsonl", "codex": "codex.jsonl"}[backend]
+    assert json.loads(calls.read_text())["has_api_key"] is (tier == "api_credit")
+
+
 def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys, monkeypatch):
     make_fake_contracts(tmp_path)
     make_mock_codex(tmp_path)
@@ -343,7 +386,7 @@ def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys
     summary = json.loads(capsys.readouterr().out)
     assert summary["provider"] == "openai"
     assert summary["attempts"][0] == {
-        "provider": "anthropic", "billing_tier": "subscription", "model": None, "effort": "medium",
+        "provider": "anthropic", "backend": "claude", "billing_tier": "subscription", "model": None, "effort": "medium",
         "mode": None, "outcome": "skipped", "reason_code": "missing_model", "cli_exit_code": None,
     }
     assert not (tmp_path / "calls.jsonl").exists()
@@ -922,7 +965,7 @@ def test_anthropic_requires_structured_output(tmp_path, capsys):
     assert run_mock_review(tmp_path, "--provider", "anthropic", "--billing", "sub-only", "--model", "test") == 20
     attempts = json.loads(capsys.readouterr().out)["attempts"]
     assert attempts == [{
-        "provider": "anthropic", "billing_tier": "subscription", "model": "test",
+        "provider": "anthropic", "backend": "claude", "billing_tier": "subscription", "model": "test",
         "effort": "medium", "mode": "fresh", "outcome": "failed",
         "reason_code": "missing_structured_output", "cli_exit_code": 0,
     }]

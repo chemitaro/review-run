@@ -18,7 +18,7 @@ from typing import Any, NoReturn
 from uuid import uuid4
 
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
-from .config import resolve_secret_value
+from .config import DEFAULT_API_BACKEND, resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import (
     BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, binding_record, campaign_documents,
@@ -55,6 +55,7 @@ class RunConfig:
     env_file: Path | None = None
     inline_limit_bytes: int = 120_000
     provider_billing: dict[str, str] = field(default_factory=dict)
+    provider_api_backends: dict[str, str] = field(default_factory=dict)
     no_response_note: bool = False
 
 
@@ -64,11 +65,13 @@ class Candidate:
     billing_tier: str
     model: str | None
     effort: str
+    backend: str
     skip_reason: str | None = None
 
     def record(self, mode: str | None, outcome: str, reason: str | None, exit_code: int | None) -> dict[str, Any]:
         return {
-            "provider": self.provider, "billing_tier": self.billing_tier, "model": self.model, "effort": self.effort,
+            "provider": self.provider, "backend": self.backend, "billing_tier": self.billing_tier,
+            "model": self.model, "effort": self.effort,
             "mode": mode, "outcome": outcome, "reason_code": reason, "cli_exit_code": exit_code,
         }
 
@@ -605,6 +608,13 @@ def permitted_providers(cfg: RunConfig) -> list[str]:
     return ["anthropic", "openai"] if cfg.provider == "auto" else [cfg.provider]
 
 
+def backend_for(cfg: RunConfig, provider: str, tier: str) -> str:
+    default = DEFAULT_API_BACKEND[provider]
+    if tier == "subscription":
+        return default
+    return cfg.provider_api_backends.get(provider, default)
+
+
 def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str, str]) -> list[Candidate]:
     providers = permitted_providers(cfg)
     previous_provider = prev_meta.get("provider")
@@ -630,7 +640,7 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
                     reason = "missing_api_key"
                 elif is_circuit_open(provider)[0]:
                     reason = "circuit_open"
-            candidates.append(Candidate(provider, tier, model, efforts[provider], reason))
+            candidates.append(Candidate(provider, tier, model, efforts[provider], backend_for(cfg, provider, tier), reason))
     return candidates
 
 
@@ -780,10 +790,12 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                     file=sys.stderr,
                 )
                 response_note_logged = True
-            if provider == "anthropic":
+            if candidate.backend == "claude":
                 result = _invoke_anthropic(cfg, candidate, api_keys[provider], prompt, schema_text, resume_sid)
-            else:
+            elif candidate.backend == "codex":
                 result = _invoke_openai(cfg, candidate, api_keys[provider], prompt, resume_sid)
+            else:
+                result = InvokeResult(reason_code="cli_launch_failed")
             attempts.append(candidate.record(
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,
@@ -828,6 +840,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         )
     route_summary = {
         "provider": chosen.provider,
+        "backend": chosen.backend,
         "billing_tier": chosen.billing_tier,
         "model": chosen.model,
         "effort": chosen.effort,
