@@ -21,6 +21,7 @@ ID: "pi-api-backend"
 | S1 | `bd2b0a62d3c5aca7cd9fbab4b26fb22702669faa` | `uvx pytest -q --tb=short tests -k credit_balance`、`uvx pytest -q tests`、`ruff check src tests` | Red は Claude・Codex と大文字・小文字の全4ケースが `cli_failed`。Green は全4ケースで `quota_exhausted`、provider の circuit が開き、公式 CLI のサブスクリプションに切り替わった。全138件合格、ruff 合格。 |
 | S2 | 本行を追加したコミット | `uvx pytest -q --tb=short tests -k 'api_backend or anthropic_requires_structured_output'`、`uvx pytest -q tests`、`ruff check src tests` | `status`、不正設定、経路の記録で Red を確認。Green は対象9件、全146件、ruff が合格。S5 で Pi 起動が入るまでは、指定された Pi の候補を起動失敗として扱い、公式 CLI を Pi として記録することを避ける。 |
 | S3 | 本行を追加したコミット | `node --test tests/pi_extensions/`、`uvx pytest -q tests`、`ruff check src tests` | Red で引数検査と Git 起動の未実装を確認。Green は Node 8件、pytest 146件、ruff が合格。Git 2.45 未満と版不明を拒み、欠落オブジェクトの自動取得を無効にした。 |
+| S4 | 本行を追加したコミット | `node --test tests/pi_extensions/`、`uvx pytest -q tests`、`ruff check src tests`、`uv build --wheel --out-dir .workbench/build`、Python `zipfile` による wheel の検査 | 入口未実装で Red。Green は Node 9件、pytest 146件、ruff が合格。Node の import フックでテスト中だけ `typebox` を置き換えて入口を検証した。wheel に拡張の入口、core、Pi 用プロンプトの3ファイルが入った。 |
 
 - S3 の実装判断（統括承認）。R4 の署名検証の遮断を満たすため、`%G` に加え、改行・空白修飾子付きの署名プレースホルダーも拒否し、テストで固定した。
 
