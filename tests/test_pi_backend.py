@@ -41,9 +41,36 @@ record = {
 with (root / "pi-calls.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps(record) + "\\n")
 
+mode_file = root / "pi-mode.txt"
+mode = mode_file.read_text(encoding="utf-8") if mode_file.exists() else "ok"
 print(json.dumps({"type": "session", "id": "fixture-pi-session"}))
 message = {"role": "assistant", "provider": provider, "model": model, "stopReason": "stop",
            "content": [{"type": "text", "text": '{"verdict":"pass","findings":[]}'}]}
+if mode == "complete":
+    print("raw stdout fixture")
+    print("[]")
+    for role in ("user", "toolResult"):
+        print(json.dumps({"type": "message_end", "message": {"role": role, "content": "credit_balance_exhausted"}}))
+    first = {**message, "usage": {"input": 2, "output": 3, "cacheRead": 7, "cost": {"total": 0.125}}}
+    last = {**message, "content": [], "usage": {"input": 8, "output": 9, "cacheWrite": 4, "cost": {"total": 0.25}}}
+    for output in (first, last):
+        print(json.dumps({"type": "message_end", "message": output}))
+    print(json.dumps({"type": "agent_end", "messages": [first, {**last, "content": message["content"]}]}))
+    sys.exit(0)
+if mode == "nonzero":
+    print("raw stdout fixture credit_balance_exhausted")
+    print("fixture failure " + os.environ[provider.upper() + "_API_KEY"], file=sys.stderr)
+    sys.exit(4)
+if mode == "no-assistant":
+    sys.exit(0)
+if mode in ("error", "aborted"):
+    message.update(stopReason=mode, errorMessage="500 internal error")
+if mode == "wrong-model":
+    message["model"] = "other-model"
+if mode == "wrong-provider":
+    message["provider"] = "anthropic"
+if mode == "no-json":
+    message["content"] = [{"type": "text", "text": "raw stdout fixture"}]
 print(json.dumps({"type": "message_end", "message": message}))
 ''',
         encoding="utf-8",
@@ -131,3 +158,63 @@ def test_pi_launch_rejects_a_nonempty_workspace(tmp_path, monkeypatch, capsys):
     assert summary["backend"] == "codex"
     assert summary["attempts"][0]["reason_code"] == "unsafe_pi_workspace"
     assert not (tmp_path / "pi-calls.jsonl").exists()
+
+
+def test_pi_output_uses_last_assistant_result_and_totals_usage(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("complete", encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    meta_path = Path(summary["meta_path"])
+    assert summary["backend"] == "pi"
+    assert summary["validated"] and Path(summary["check_path"]).is_file()
+    assert json.loads(Path(summary["output_path"]).read_text()) == {"verdict": "pass", "findings": []}
+    meta = json.loads(meta_path.read_text())
+    assert meta["session_id"] == "fixture-pi-session"
+    assert meta["usage"] == {
+        "input_tokens": 10, "output_tokens": 12, "cache_read_tokens": 7, "cache_write_tokens": 4, "cost_usd": 0.375,
+    }
+    assert json.loads(meta_path.with_name("latest.meta.json").read_text()) == meta
+    assert not (tmp_path / "state" / "circuit-openai.json").exists()
+    assert "raw stdout fixture" not in captured.out + captured.err + json.dumps(meta)
+
+
+@pytest.mark.parametrize(("mode", "reason", "exit_code"), [
+    ("missing", "cli_launch_failed", None), ("nonzero", "cli_failed", 4),
+    ("error", "cli_failed", 0), ("aborted", "cli_failed", 0),
+    ("no-assistant", "invalid_output", 0), ("no-json", "invalid_output", 0),
+    ("wrong-model", "model_mismatch", 0), ("wrong-provider", "model_mismatch", 0),
+])
+def test_pi_output_failure_falls_back_without_a_circuit(tmp_path, monkeypatch, capsys, mode, reason, exit_code):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text(mode, encoding="utf-8")
+    if mode == "missing":
+        pi = tmp_path / "pi-not-installed"
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert (summary["backend"], summary["billing_tier"], summary["fallback_reason"]) == ("codex", "subscription", reason)
+    assert [(attempt["backend"], attempt["outcome"], attempt["reason_code"]) for attempt in summary["attempts"]] == [
+        ("pi", "failed", reason), ("codex", "succeeded", None),
+    ]
+    assert summary["attempts"][0]["cli_exit_code"] == exit_code
+    assert not (tmp_path / "state" / "circuit-openai.json").exists()
+    evidence = captured.out + captured.err + Path(summary["meta_path"]).read_text()
+    assert TEST_API_KEY not in evidence and "raw stdout fixture" not in evidence
+
+
+def test_pi_output_failed_run_saves_attempts_without_child_output(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("nonzero", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--billing", "api-only") == 20
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    raw = Path(summary["failed_run_path"]).read_text()
+    attempt, = json.loads(raw)["attempts"]
+    assert (attempt["backend"], attempt["reason_code"]) == ("pi", "cli_failed")
+    assert "fixture failure ***" in captured.err
+    evidence = captured.out + captured.err + raw
+    assert TEST_API_KEY not in evidence and "raw stdout fixture" not in evidence

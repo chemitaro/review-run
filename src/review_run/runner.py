@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -580,6 +581,47 @@ def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -
     return env
 
 
+@dataclass
+class PiRun:
+    session_id: str | None = None
+    final: dict[str, Any] | None = None
+    usage: dict[str, int | float] = field(default_factory=dict)
+
+
+def parse_pi_events(stdout: str) -> PiRun:
+    run = PiRun()
+    for line in stdout.split("\n"):
+        try:
+            event = json.loads(line, parse_constant=_reject_json_constant)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        event_type = event.get("type")
+        if event_type == "session" and run.session_id is None and isinstance(event.get("id"), str):
+            run.session_id = event["id"]
+        elif event_type == "message_end":
+            message = event.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                run.final = message
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    cost = usage.get("cost")
+                    for key, value in {
+                        "input_tokens": usage.get("input"), "output_tokens": usage.get("output"),
+                        "cache_read_tokens": usage.get("cacheRead"), "cache_write_tokens": usage.get("cacheWrite"),
+                        "cost_usd": cost.get("total") if isinstance(cost, dict) else None,
+                    }.items():
+                        if type(value) is int or (type(value) is float and math.isfinite(value)):
+                            run.usage[key] = run.usage.get(key, 0) + value
+        elif event_type == "agent_end" and isinstance(event.get("messages"), list):
+            for message in reversed(event["messages"]):
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    run.final = message
+                    break
+    return run
+
+
 def _invoke_pi(cfg: RunConfig, candidate: Candidate, api_key: str, prompt: str) -> InvokeResult:
     home = cfg.review_dir / ".review-home" / f"pi-{candidate.provider}"
     workspace = home / "workspace"
@@ -607,30 +649,33 @@ def _invoke_pi(cfg: RunConfig, candidate: Candidate, api_key: str, prompt: str) 
             )
     except (OSError, RuntimeError) as exc:
         return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
-    if proc.returncode:
-        return InvokeResult(reason_code="cli_failed", cli_exit_code=proc.returncode, detail=proc.stderr)
+    run = parse_pi_events(proc.stdout)
+    final = run.final
+    error_text = final.get("errorMessage") if final is not None else None
+    error_text = error_text if isinstance(error_text, str) else ""
+    if proc.returncode or (final is not None and final.get("stopReason") in ("error", "aborted")):
+        reason = "quota_exhausted" if is_quota_exhausted_error(proc.stderr + "\n" + error_text) else "cli_failed"
+        return InvokeResult(reason_code=reason, cli_exit_code=proc.returncode, detail=error_text or proc.stderr)
+    if final is None:
+        return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail="no final assistant message")
 
-    for line in reversed(proc.stdout.splitlines()):
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "message_end":
-            continue
-        message = event.get("message")
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        content = message.get("content")
-        if isinstance(content, list):
-            text = "\n".join(
-                part["text"] for part in content if isinstance(part, dict)
-                and part.get("type") == "text" and isinstance(part.get("text"), str)
-            )
-            payload = _extract_json_object(text)
-            if payload is not None:
-                return InvokeResult(payload=payload, home_dir=str(home), cli_exit_code=0)
-        break
-    return InvokeResult(reason_code="invalid_output", cli_exit_code=0)
+    model, provider = final.get("model"), final.get("provider")
+    if ((isinstance(model, str) and model != candidate.model)
+        or (isinstance(provider, str) and provider != candidate.provider)):
+        return InvokeResult(
+            reason_code="model_mismatch", cli_exit_code=0,
+            detail=f"requested {candidate.provider}/{candidate.model}, received {provider}/{model}",
+        )
+
+    content = final.get("content")
+    text = "\n".join(
+        part["text"] for part in content if isinstance(part, dict)
+        and part.get("type") == "text" and isinstance(part.get("text"), str)
+    ) if isinstance(content, list) else ""
+    payload = _extract_json_object(text)
+    if payload is None:
+        return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail="no JSON object in final assistant text")
+    return InvokeResult(payload=payload, session_id=run.session_id, usage=run.usage, home_dir=str(home), cli_exit_code=0)
 
 
 def find_session_meta(review_dir: Path, session_id: str) -> dict[str, Any]:

@@ -23,6 +23,7 @@ ID: "pi-api-backend"
 | S3 | 本行を追加したコミット | `node --test tests/pi_extensions/`、`uvx pytest -q tests`、`ruff check src tests` | Red で引数検査と Git 起動の未実装を確認。Green は Node 8件、pytest 146件、ruff が合格。Git 2.45 未満と版不明を拒み、欠落オブジェクトの自動取得を無効にした。 |
 | S4 | 本行を追加したコミット | `node --test tests/pi_extensions/`、`uvx pytest -q tests`、`ruff check src tests`、`uv build --wheel --out-dir .workbench/build`、Python `zipfile` による wheel の検査 | 入口未実装で Red。Green は Node 9件、pytest 146件、ruff が合格。Node の import フックでテスト中だけ `typebox` を置き換えて入口を検証した。wheel に拡張の入口、core、Pi 用プロンプトの3ファイルが入った。 |
 | S5 | 本行を追加したコミット | `uvx pytest -q tests -k pi_launch`、`uvx pytest -q tests`、`ruff check src tests` | `--pi-cmd` 未定義で Red。Green は対象3件、全149件、ruff が合格。両 provider で Pi の作業場所、道具、認証を隔離し、一時設定を試行後に削除した。作業場所にファイルがある場合は Pi を起動せず、公式 CLI へ切り替えた。 |
+| S6 | 本行を追加したコミット | `uvx pytest -q tests -k pi_output`、`uvx pytest -q tests`、`ruff check src tests` | Red で最終応答の見落としと失敗・不一致の誤受理を確認。Green は対象10件、全159件、ruff が合格。最終応答・使用量・セッション ID を取得し、枯渇判定は失敗時の最終エラー文と標準エラーに限定した。保存記録に生の出力とキー値が出ないことも確認した。 |
 
 - S3 の実装判断（統括承認）。R4 の署名検証の遮断を満たすため、`%G` に加え、改行・空白修飾子付きの署名プレースホルダーも拒否し、テストで固定した。
 
