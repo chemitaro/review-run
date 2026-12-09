@@ -27,12 +27,16 @@ ID: "pi-api-backend"
 | S7 | 本行を追加したコミット | `git archive 6b818f7` の一時コピーと現行コードで `uvx pytest -q tests -k credit_exhausted_fallback`、`uvx pytest -q tests`、`ruff check src tests` | S5 のコードで対象3件の Red、S6 の枯渇判定と既存の circuit の組み合わせで3件の Green を確認。最終エラー文と標準エラーの両経路で公式 CLI に切り替え、同月に Pi を飛ばし、翌月に再試行した。コードが文に含まれない場合は回路が開かない。全162件、ruff が合格。 |
 | S8 | 本行を追加したコミット | `uvx pytest -q tests -k pi_resume`、`uvx pytest -q tests`、`ruff check src tests` | Red で継続ファイルの未指定と白紙への切り替え漏れを確認。Green は対象9件、全171件、ruff が合格。経路一致時の継続、旧 meta の既定経路、ファイル未発見・経路変更・継続失敗時の引き継ぎを確認した。 |
 | S9 | 本行を追加したコミット | `uvx pytest -q tests -k pi_digest`、`uvx pytest -q tests`、`ruff check src tests` | 一時コピーで既存の digest 比較を外すと追跡ファイルの変更が exit 0 になる Red を確認。現行コードの Green では Pi の実行中の変更が exit 20 になり、`latest.meta.json` は直前の合格結果を保持した。全172件と ruff が合格。 |
+| S10 | 本行を追加したコミット | `uvx pytest -q tests -k 'pi_launch_isolates or release_version or release_help_explains_pi'`、`uvx pytest -q tests`、`ruff check src tests`、`node --test tests/pi_extensions/`、`uv build --wheel --out-dir .workbench/build`、`uv run --project . review-run --version`、Pi 0.73.1 の `--help` と拡張ローダー、`git diff main` の機密パターン検査 | 版・ヘルプ・継承 OAuth 変数の隔離で Red。Green は対象4件、pytest 173件、ruff、Node 9件が合格。CLI と wheel は 0.3.0、wheel の3ファイルを確認。Pi の `--help` は exit 0、拡張ローダーでエラー0件と `git_readonly` の登録を直接確認。差分と Pi のログにキー値・個人絶対パスの検査パターンは一致しなかった。 |
 
 - S3 の実装判断（統括承認）。R4 の署名検証の遮断を満たすため、`%G` に加え、改行・空白修飾子付きの署名プレースホルダーも拒否し、テストで固定した。
 - S8 の実装判断（統括承認）。Pi 0.73.1 がセッションヘッダの `cwd` を使って設定を探すため、R7 に従い、`cwd` が provider の専用 workspace の絶対パスと完全一致する場合だけ継続する。欠落・不一致はファイル未発見として白紙で引き継ぐ。
+- S10 の実装判断。Pi 0.73.1 は `ANTHROPIC_OAUTH_TOKEN` を `ANTHROPIC_API_KEY` より優先する。R6 の認証の隔離を満たすため、Pi の子プロセスからこの OAuth 変数も除き、合成値で検査した。
 
 - U1。Pi 0.73.1 のインストールで解決した `openai` SDK 6.26.0 の `APIError.makeMessage` は、ネストされた `error.message` があればその文に HTTP ステータスを付け、`error.code` は `APIError.code` に別途保持する。Pi の `@mariozechner/pi-ai` 0.73.1 の `openai-responses.js` は、SDK の例外から `error.message` を `output.errorMessage` に格納する。
 - 合成 HTTP 429 で、`error.code` のみに `credit_balance_exhausted` を置くと、SDK は `APIError.code` にコードを保持し、`APIError.message` は `429 You have exhausted your credit balance` になった。この合成の文は 0.2.0 の枯渇パターンにも一致しなかった。本文にコードを含めた場合と、本文がなくエラーオブジェクト全体が文字列化された場合は、出力の文にコードが現れた。実際のクレジット枯渇時に OpenAI が返す本文は未確認。
+- S10 で README に U1 を記載した。OpenAI SDK 6.26.0 がコードをエラー文に含めず、Pi の最終エラー文と標準エラーが既存パターンに一致しない場合、同じ実行で公式 CLI を含む次の候補へ進む。月次 circuit は開かない。
+- 実 Pi の確認は認証情報を渡さずに `--help` と拡張の読み込み・登録を検査した。証拠は `.workbench/implement/pi-api-backend/s10/pi-help.log` と `pi-loader.log`。実 API の確認（U2）は未実施。
 
 ## コードレビュー
 
@@ -40,6 +44,6 @@ ID: "pi-api-backend"
 
 ## 逸脱と判断
 
-- U1 は統括が案 (a) を承認し、承認済み仕様で S1〜S10 を進める。Pi のエラー文と標準エラーのどちらにも枯渇パターンが現れない場合は、同じ実行で公式 CLI を含む次の候補に進むが、月次 circuit は開かない。U2 で実 API の文面を確認した後、必要に応じて 0.3.1 で検知パターンを追加する。
-- S3 は Git の読み取り専用境界の判断待ち。設計 3 の「それ以外は許す」規則では、Git の再マージ差分を許す。このモードは Git オブジェクトディレクトリに一時領域を作成し、部分クローンの欠落オブジェクトも通常の読み出しで取得されうる。読み取り専用を維持する引数・取得制御を統括に相談する。
+- U1 は統括が案 (a) を承認し、承認済み仕様で S1〜S10 を実施した。U2 で実 API の文面を確認した後、必要に応じて 0.3.1 で検知パターンを追加する。
+- S3 着手前に、旧設計の「それ以外は許す」規則では Git の再マージ差分を許し、Git オブジェクトディレクトリに一時領域を作成することが分かった。部分クローンの欠落オブジェクトも通常の読み出しで取得されうるため、読み取り専用を維持する引数・取得制御を統括に相談した。
 - S3 の判断（統括、2026-12-09）: 推奨案を採用し、仕様を改訂した（要件 D15・D16）。`git_readonly` の引数の検査をサブコマンドごとの確認済みのオプション・値だけの厳格な許可リストに改め（`--remerge-diff`・`--diff-merges=remerge|r|on`・`-m`・未確認のオプションはすべて拒む）、git の子プロセスに `GIT_NO_LAZY_FETCH=1` を渡し、Git 2.45 未満・版が読めないときは `git_readonly` を実行しない。plan.md の S3 のテストの一覧に、再マージ差分・未確認のオプション・値・位置引数・環境・版の区分を足した。根拠は [Git のログ処理](https://github.com/git/git/blob/v2.56.0/log-tree.c#L959-L980)、[一時オブジェクト領域](https://github.com/git/git/blob/v2.56.0/tmp-objdir.c#L127-L164)、[部分クローンの仕様](https://git-scm.com/docs/partial-clone#_fetching_missing_objects)。

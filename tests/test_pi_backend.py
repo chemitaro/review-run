@@ -121,7 +121,10 @@ def pi_calls(root: Path) -> list[dict]:
 @pytest.mark.parametrize(("provider", "official"), [("openai", "codex"), ("anthropic", "claude")])
 def test_pi_launch_isolates_workspace_tools_and_credentials(tmp_path, monkeypatch, capsys, provider, official):
     pi = prepare_pi(tmp_path, monkeypatch, provider)
-    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "PI_CODING_AGENT_DIR", "PI_FIXTURE"):
+    for name in (
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "ANTHROPIC_OAUTH_TOKEN",
+        "PI_CODING_AGENT_DIR", "PI_FIXTURE",
+    ):
         monkeypatch.setenv(name, "ambient-fixture")
     other_provider = "anthropic" if provider == "openai" else "openai"
     monkeypatch.setenv(f"TEST_{other_provider.upper()}_CREDIT", "other-fake-key")
@@ -157,6 +160,7 @@ def test_pi_launch_isolates_workspace_tools_and_credentials(tmp_path, monkeypatc
     }
     assert set(call["env_names"]).isdisjoint({
         other_provider.upper() + "_API_KEY", "CODEX_API_KEY", "TEST_OPENAI_CREDIT", "TEST_ANTHROPIC_CREDIT",
+        "ANTHROPIC_OAUTH_TOKEN",
     })
     assert TEST_API_KEY not in json.dumps(call) + captured.out + captured.err
 

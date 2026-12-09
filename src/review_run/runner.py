@@ -568,8 +568,15 @@ def _invoke_openai(
 
 
 def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -> dict[str, str]:
-    key_names = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", cfg.anthropic_key_env, cfg.openai_key_env}
-    env = {name: value for name, value in os.environ.items() if name not in key_names and not name.startswith("PI_")}
+    # Pi gives this OAuth token precedence over ANTHROPIC_API_KEY.
+    credential_names = {
+        "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY",
+        cfg.anthropic_key_env, cfg.openai_key_env,
+    }
+    env = {
+        name: value for name, value in os.environ.items()
+        if name not in credential_names and not name.startswith("PI_")
+    }
     env.update({
         "PI_CODING_AGENT_DIR": str(agent_dir),
         "PI_OFFLINE": "1",

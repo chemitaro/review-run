@@ -5,12 +5,12 @@
 ## 特徴
 
 1. **APIクレジット優先 → 枯渇時はサブスクリプション枠へ自動フォールバック**
-   - 設定ファイル（`~/.config/review-run/config.toml`）および `.env`（`~/.config/review-run/.env`）でAPIキーの環境変数名・値を管理し、隔離設定ディレクトリ（`.workbench/.../.review-home/`）で実行することでサブスクOAuth枠との混線を物理的に防ぎます。
+   - 設定ファイルと `.env` で API クレジット枠のキーを設定できます。API の枠は `api_backend` で公式 CLI または Pi を選び、サブスクリプション枠では公式 CLI を使います。
    - 残高切れ・クォータ超過を検知すると月次サーキットブレーカーを開き、自動的に通常サブスク枠へ切り替えて続行します。
 2. **既定は常にフレッシュ起動、`--resume [SESSION_ID]` で明示的に継続**
    - 引数なしで実行すると常に新しい白紙レビュアーで起動します（別のレビューへ誤って前回セッションを引き継ぐ事故を防止）。
    - `--resume` を付けるとレビューディレクトリ内の `latest.meta.json` の最新セッションを継続し、`--resume <session_id>` で特定のセッションIDからの継続も指定できます。
-   - 継続中に枠が切り替わると、前回の P0/P1 と著者回答メモを引き継いだ新しいセッションに切り替えます。
+   - 枠やバックエンドが切り替わった場合や通常の継続ができない場合は、前回の P0/P1 と著者回答メモを新しいセッションに引き継ぎます。
 3. **安全な `.workbench` 自動解決（`use-workbench ensure` 連携）**
    - `.workbench` が存在しない場合は自己無視 `.gitignore` (`*`) 付きで安全に自動作成し、`git status` を汚しません。異常なパスは確実に弾きます。
 4. **JSON 正本出力 ＋ `validate-review.py` 自動検証**
@@ -94,6 +94,7 @@ YAML や旧版の packet は版2の JSON で作り直します。旧 packet の 
 - `src/review_run/prompts/quality-gate.md`: 最終品質ゲート固有の観点
 - `src/review_run/prompts/re-review-resume.md`: 2回目自動レジュメ時のフォーカス指示
 - `src/review_run/prompts/re-review-handoff.md`: 枠切替等で白紙フォールバックした際の構造化引き継ぎ指示
+- `src/review_run/prompts/pi-readonly.md`: Pi に渡す読み取り専用の指示
 
 実行時には上記 Markdown に加え、`--contract-dir`（既定 `~/.agents/libexec/review-contracts/`）にある詳細メソッド・JSON Schema・`quality-gate` の `active_perspectives` 観点本文を自動で合成します。プロンプトを修正した場合は Markdown を編集して `uv tool install --force` で再導入するだけで反映されます。
 
@@ -118,7 +119,7 @@ effort = "medium"
 [providers.openai]
 model = "gpt-6.2-sol"
 effort = "high"
-billing = "sub-only" # この provider は API の枠を試さない（既定は auto）
+api_backend = "pi"
 ```
 
 ## モデルと推論レベル（effort）
@@ -126,27 +127,50 @@ billing = "sub-only" # この provider は API の枠を試さない（既定は
 - 既定のモデルと effort は、`[providers.anthropic]`・`[providers.openai]` で provider ごとに決めます。コードに固定した既定のモデルはありません。provider の `effort` がなければ `[defaults].effort`（それもなければ `medium`）を使います。
 - `model` のない provider は候補から外れ、そこへはフォールバックしません。許可された provider のどれにもモデルがなければ exit 64 です。値が文字列でない・空のときも exit 64 です。
 - `--model`・`--effort` を付けると、その値を推定や変換をせずに、試すすべての provider へそのまま渡します。provider に合わない値なら、その CLI のエラーとして試行が失敗し、`attempts` に残ります。
-- `review-run status` は、provider ごとに設定ファイルから解決したモデル・effort・billing を表示します。
+- `review-run status` は、provider ごとに設定ファイルから解決したモデル・effort・billing・`api_backend` を表示します。
 
 ## provider ごとの billing
 
 - `[providers.<provider>].billing`（`auto`・`api-only`・`sub-only`、既定は `auto`）で、その provider が試す枠を絞れます。試すのは、全体の billing（`--billing`、なければ `[defaults].billing`）とこの設定の両方が許す枠だけです。許されない枠は候補にせず、`attempts` にも残しません。候補が1つもなければ exit 3、値が正しくなければ exit 64 です。
 - API の枠を試さない provider の API キーは解決しません（`.env` も読みません）。
 - `--resume <SESSION_ID>` の session の枠がこの設定で許されないときは exit 64 です。
-- OpenAI の API の枠では、Codex に `CODEX_API_KEY`（と互換のための `OPENAI_API_KEY`）でキーを渡します。サブスクリプションの枠では、どちらも子プロセスの環境から除きます。
+- OpenAI の API の枠で `codex` を選んだ場合は、`CODEX_API_KEY` と互換用の `OPENAI_API_KEY` でキーを渡します。サブスクリプションの枠では、どちらも子プロセスの環境から除きます。
 - 例: API クレジットを Codex に使えない OpenAI の組織（ChatGPT サブスクリプションの月額 API クレジットの特典に登録されたもの）では、`[providers.openai] billing = "sub-only"` にすると、失敗が決まっている試行を省けます。
+
+## API クレジット枠のバックエンド
+
+`[providers.<provider>].api_backend` で API クレジット枠の実行先を選びます。未指定時の既定は公式 CLI です。サブスクリプション枠は設定値にかかわらず公式 CLI で実行します。
+
+| Provider | 既定 | 指定できる値 |
+|---|---|---|
+| Anthropic | `claude` | `claude`、`pi` |
+| OpenAI | `codex` | `codex`、`pi` |
+
+Pi を使う場合は `npm install -g @mariozechner/pi-coding-agent` で導入します。動作を確認した版は Pi 0.73.1 です。既定の実行ファイル名は `pi` で、`review-run run --pi-cmd <path>` で指定できます。
+
+1. Pi には `read`・`grep`・`find`・`ls`・`git_readonly` を渡します。同梱の拡張だけを明示的に読み込み、拡張・skill・プロンプトテンプレート・テーマ・文脈ファイルの自動探索を止めます。
+2. `git_readonly` は `status`・`diff`・`show`・`log`・`rev-parse`・`ls-files`・`merge-base`・`branch --show-current` とサブコマンドごとの許可リスト内の引数だけを実行します。シェルを介さず、出力は 64 KiB、実行は 15 秒までです。`GIT_NO_LAZY_FETCH=1` で部分クローンの自動取得を止めるため、Git 2.45 以上が必要です。古い Git では他の読み取り道具を使えます。
+3. 実行前後で作業ツリーの digest を照合します。変化した場合は exit 20 で結果を拒みます。
+
+Pi の作業ディレクトリは review-dir 配下の専用ディレクトリです。`PI_CODING_AGENT_DIR` は試行ごとの一時ディレクトリに設定し、試行後に削除します。Pi に渡す認証は選んだプロバイダーの `OPENAI_API_KEY` または `ANTHROPIC_API_KEY` です。レビュー対象の `.pi/` や利用者の Pi の OAuth 設定は読み込みません。
+
+`--resume` は同じ provider・課金枠・バックエンドで、専用作業ディレクトリに対応する保存済みセッションを継続します。継続できない場合は、前回の P0/P1 と著者回答メモを引き継いで新しく起動します。
 
 ## フォールバックの記録
 
 候補は「API クレジットの枠 → サブスクリプションの枠」の順で、各枠の中では provider の順（`auto` は anthropic → openai）に試します。機械的に失敗した候補は、`--billing` の値にかかわらず次の候補へ進みます。
 
-- 標準出力の要約と `round-<n>.meta.json` に、`model`・`effort`・`fallback`・`fallback_reason`・`attempts` を出します。`attempts` は候補ごとの `{provider, billing_tier, model, effort, mode, outcome, reason_code, cli_exit_code}` で、候補から外したもの（`missing_model`・`missing_api_key`・`circuit_open`）も `skipped` として残ります。
+- 標準出力の要約と meta には、選んだ経路の `backend`（`claude`・`codex`・`pi`）、`model`・`effort`・`fallback`・`fallback_reason`・`attempts` を記録します。`attempts` は候補ごとの `{provider, backend, billing_tier, model, effort, mode, outcome, reason_code, cli_exit_code}` で、候補から外したもの（`missing_model`・`missing_api_key`・`circuit_open`）も `skipped` として残ります。
 - 最優先の経路以外で結果を得たとき（resume に失敗して白紙で得たときを含む）は `fallback: true` になり、標準エラーに `review-run: WARNING: fallback <provider>/<tier> -> <provider>/<tier> (<reason_code>)` を1行出します。標準出力は JSON だけです。
-- 子プロセス（claude・codex）の stdout・stderr の生の文字列は、要約・meta・circuit のファイルに残しません。失敗の詳細は、API キーを伏せて1行に縮め、標準エラーにだけ出します。
+- 子プロセスの stdout・stderr の生の文字列は、要約・meta・circuit のファイルに残しません。失敗の詳細は、API キーを伏せて1行に縮め、標準エラーにだけ出します。
 - すべての候補が失敗したとき（exit 20）は、`attempts` を要約と `<review-dir>/failed-runs/` に残し、round の番号と `latest.meta.json` は進めません。
 - `latest.meta.json` は、`validate-review.py` が exit 0 か 10 のときだけ更新します。meta の `validation_exit_code` に検証の終了コードを残します。`--no-validate` の実行では最新の記録を更新せず、要約に `validated: false` を出します。
 - `--output` に既にあるファイル（または付随する `.meta.json`・`.check.json`）を指定すると、上書きせず exit 64 です。
 - `--resume <SESSION_ID>` は、review-dir の meta からその session の provider と枠を探し、その経路で resume します。見つからず `--provider auto` なら exit 64 です。
+
+API クレジット枠の試行で `credit_balance_exhausted` などの枯渇を検知すると、provider 単位で月次サーキットブレーカーが開きます。同じ実行内で次の候補へ進み、以降は月が替わるまでその provider の API 枠を飛ばします。
+
+Pi 0.73.1 が使う OpenAI SDK 6.26.0 では、`error.code` にだけ `credit_balance_exhausted` があり、本文にコードが含まれない場合、Pi に渡るエラー文にコードが現れません。エラー文と標準エラーのどちらも枯渇パターンに一致しない場合は `cli_failed` となり、同じ実行で公式 CLI を含む次の候補へ進みます。月次サーキットブレーカーは開きません。この挙動は合成 HTTP 429 で確認しました。
 
 ## 導入
 

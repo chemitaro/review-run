@@ -1520,9 +1520,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.2.0"
+    assert capsys.readouterr().out.strip() == "review-run 0.3.0"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.2.0"
+    assert metadata["project"]["version"] == "0.3.0"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
@@ -1536,6 +1536,17 @@ def test_release_help_explains_spec_inputs_and_outputs(capsys):
     for text in ("packet_version 2", "authority_paths", "review-run pin",
                  "exit 64", "--no-response-note", "round-<n>.check.json", "original contract"):
         assert text in help_text
+
+
+def test_release_help_explains_pi_api_backend(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", "--help"])
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    for text in ("api_backend", "--pi-cmd", "git_readonly", "Git 2.45", "credit_balance_exhausted", "attempts"):
+        assert text in help_text
+    example = tomllib.loads((SRC_DIR.parent / "config.example.toml").read_text(encoding="utf-8"))
+    assert example["providers"]["openai"]["api_backend"] == "pi"
 
 
 def test_release_readme_explains_spec_inputs_and_outputs():

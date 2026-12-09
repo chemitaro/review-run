@@ -32,6 +32,17 @@ EPILOG = """Configuration & environment variables (secret values are never print
   REVIEW_CONTRACT_DIR               Override default ~/.agents/libexec/review-contracts
   USE_WORKBENCH_SCRIPT              Override default ~/.agents/skills/use-workbench/scripts/use-workbench
 
+API-credit backend
+  Set [providers.<provider>].api_backend to pi, or use the default (claude for Anthropic,
+  codex for OpenAI). Subscription attempts use the official CLI for the provider.
+  Install Pi with npm install -g @mariozechner/pi-coding-agent and override its executable
+  with run --pi-cmd if needed. Pi uses isolated settings and workspace directories and
+  the selected API key via its environment. The available tools are read, grep, find,
+  ls, and git_readonly. git_readonly requires Git 2.45 or later and disallows lazy fetching.
+  Review summaries and metadata record backend for the selected route and for attempts.
+  Recognized quota errors, including credit_balance_exhausted, open the monthly circuit
+  for that provider and advance to the next candidate.
+
 Exit codes (aligned with validate-review.py):
   0   Review passed, or an unvalidated result was written with --no-validate
   10  Valid review failed (P0/P1 findings present; fix and re-run with --resume)
