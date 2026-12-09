@@ -2,6 +2,7 @@
 
 import json
 import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,14 @@ if mode == "nonzero":
     print("raw stdout fixture credit_balance_exhausted")
     print("fixture failure " + os.environ[provider.upper() + "_API_KEY"], file=sys.stderr)
     sys.exit(4)
+if mode == "quota-stderr":
+    print("Error: 429 credit_balance_exhausted", file=sys.stderr)
+    sys.exit(1)
+if mode in ("quota-assistant", "quota-code-omitted"):
+    quota = "429 You have exhausted your credit balance"
+    if mode == "quota-assistant":
+        quota += " (credit_balance_exhausted)"
+    message.update(stopReason="error", errorMessage=quota, content=[])
 if mode == "no-assistant":
     sys.exit(0)
 if mode in ("error", "aborted"):
@@ -218,3 +227,56 @@ def test_pi_output_failed_run_saves_attempts_without_child_output(tmp_path, monk
     assert "fixture failure ***" in captured.err
     evidence = captured.out + captured.err + raw
     assert TEST_API_KEY not in evidence and "raw stdout fixture" not in evidence
+
+
+@pytest.mark.parametrize("mode", ["quota-assistant", "quota-stderr"])
+def test_pi_credit_exhausted_fallback_and_monthly_retry(tmp_path, monkeypatch, capsys, mode):
+    from review_run import circuit
+
+    class Clock(datetime):
+        month_value = 1
+
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, cls.month_value, 1, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(circuit, "datetime", Clock)
+    pi = prepare_pi(tmp_path, monkeypatch)
+    mode_file = tmp_path / "pi-mode.txt"
+    mode_file.write_text(mode, encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["backend"] == "codex"
+    assert summary["fallback"] and summary["fallback_reason"] == "quota_exhausted"
+    assert [
+        (attempt["backend"], attempt["billing_tier"], attempt["outcome"], attempt["reason_code"])
+        for attempt in summary["attempts"]
+    ] == [
+        ("pi", "api_credit", "failed", "quota_exhausted"), ("codex", "subscription", "succeeded", None),
+    ]
+    breaker_text = (tmp_path / "state" / "circuit-openai.json").read_text()
+    breaker = json.loads(breaker_text)
+    assert breaker["open"] and breaker["month"] == "2026-01" and breaker["reason"] == "quota_exhausted"
+    assert TEST_API_KEY not in breaker_text + captured.out + captured.err
+
+    mode_file.write_text("ok", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    skipped = json.loads(capsys.readouterr().out)["attempts"][0]
+    assert (skipped["backend"], skipped["outcome"], skipped["reason_code"]) == ("pi", "skipped", "circuit_open")
+    assert len(pi_calls(tmp_path)) == 1
+
+    Clock.month_value = 2
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    assert json.loads(capsys.readouterr().out)["backend"] == "pi"
+    assert len(pi_calls(tmp_path)) == 2
+
+
+def test_pi_credit_exhausted_fallback_without_recognizable_code_keeps_circuit_closed(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("quota-code-omitted", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["backend"], summary["fallback_reason"]) == ("codex", "cli_failed")
+    assert not (tmp_path / "state" / "circuit-openai.json").exists()
