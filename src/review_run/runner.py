@@ -25,6 +25,9 @@ from .spec_loader import (
     git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section, worktree_head,
 )
 
+PACKAGE_ROOT = Path(__file__).resolve().parent
+PI_EXTENSION_PATH = PACKAGE_ROOT / "pi_extensions" / "readonly_git.ts"
+
 
 @dataclass
 class RunConfig:
@@ -57,6 +60,7 @@ class RunConfig:
     provider_billing: dict[str, str] = field(default_factory=dict)
     provider_api_backends: dict[str, str] = field(default_factory=dict)
     no_response_note: bool = False
+    pi_cmd: str = "pi"
 
 
 @dataclass(frozen=True)
@@ -562,6 +566,73 @@ def _invoke_openai(
     )
 
 
+def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -> dict[str, str]:
+    key_names = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", cfg.anthropic_key_env, cfg.openai_key_env}
+    env = {name: value for name, value in os.environ.items() if name not in key_names and not name.startswith("PI_")}
+    env.update({
+        "PI_CODING_AGENT_DIR": str(agent_dir),
+        "PI_OFFLINE": "1",
+        "PI_SKIP_VERSION_CHECK": "1",
+        "PI_TELEMETRY": "0",
+        "REVIEW_RUN_PI_REPO_ROOT": str(cfg.repo_root.resolve()),
+        f"{provider.upper()}_API_KEY": api_key,
+    })
+    return env
+
+
+def _invoke_pi(cfg: RunConfig, candidate: Candidate, api_key: str, prompt: str) -> InvokeResult:
+    home = cfg.review_dir / ".review-home" / f"pi-{candidate.provider}"
+    workspace = home / "workspace"
+    sessions = home / "sessions"
+    try:
+        if any(path.resolve() != path for path in (workspace, sessions)):
+            return InvokeResult(reason_code="unsafe_pi_workspace")
+        workspace.mkdir(parents=True, exist_ok=True)
+        if any(workspace.iterdir()):
+            return InvokeResult(reason_code="unsafe_pi_workspace")
+        sessions.mkdir(exist_ok=True)
+        system_prompt = (PACKAGE_ROOT / "prompts" / "pi-readonly.md").read_text(encoding="utf-8")
+        cmd = [
+            cfg.pi_cmd, "-p", "--mode", "json",
+            "--provider", candidate.provider, "--model", candidate.model, "--thinking", candidate.effort,
+            "--tools", "read,grep,find,ls,git_readonly", "--no-extensions", "-e", str(PI_EXTENSION_PATH),
+            "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--offline",
+            "--session-dir", str(sessions), "--append-system-prompt",
+            system_prompt.replace("{repo_root}", str(cfg.repo_root.resolve())),
+        ]
+        with tempfile.TemporaryDirectory(prefix="review-run-pi-agent-") as agent_dir:
+            proc = subprocess.run(
+                cmd, input=prompt, cwd=workspace, env=build_pi_env(cfg, candidate.provider, api_key, Path(agent_dir)),
+                capture_output=True, encoding="utf-8", errors="replace", check=False,
+            )
+    except (OSError, RuntimeError) as exc:
+        return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
+    if proc.returncode:
+        return InvokeResult(reason_code="cli_failed", cli_exit_code=proc.returncode, detail=proc.stderr)
+
+    for line in reversed(proc.stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            continue
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "\n".join(
+                part["text"] for part in content if isinstance(part, dict)
+                and part.get("type") == "text" and isinstance(part.get("text"), str)
+            )
+            payload = _extract_json_object(text)
+            if payload is not None:
+                return InvokeResult(payload=payload, home_dir=str(home), cli_exit_code=0)
+        break
+    return InvokeResult(reason_code="invalid_output", cli_exit_code=0)
+
+
 def find_session_meta(review_dir: Path, session_id: str) -> dict[str, Any]:
     def round_number(path: Path) -> int:
         match = re.fullmatch(r"round-(\d+)\.meta\.json", path.name)
@@ -795,7 +866,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             elif candidate.backend == "codex":
                 result = _invoke_openai(cfg, candidate, api_keys[provider], prompt, resume_sid)
             else:
-                result = InvokeResult(reason_code="cli_launch_failed")
+                result = _invoke_pi(cfg, candidate, api_keys[provider], prompt)
             attempts.append(candidate.record(
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,

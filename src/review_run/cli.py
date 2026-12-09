@@ -129,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--no-validate", action="store_true", help="Skip automatic validate-review.py check")
     sp_run.add_argument("--claude-cmd", default="claude", help="Claude CLI executable (default: claude)")
     sp_run.add_argument("--codex-cmd", default="codex", help="Codex CLI executable (default: codex)")
+    sp_run.add_argument("--pi-cmd", default="pi", help="Pi CLI executable for the Pi API-credit backend (default: pi)")
     sp_run.add_argument("--anthropic-key-env", default=None, help="Override env var name holding Anthropic API-credit key")
     sp_run.add_argument("--openai-key-env", default=None, help="Override env var name holding OpenAI API-credit key")
 
@@ -274,6 +275,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         validate=not args.no_validate,
         claude_cmd=args.claude_cmd,
         codex_cmd=args.codex_cmd,
+        pi_cmd=args.pi_cmd,
         anthropic_key_env=args.anthropic_key_env or ucfg.anthropic_key_env,
         openai_key_env=args.openai_key_env or ucfg.openai_key_env,
         env_file=ucfg.env_file,
