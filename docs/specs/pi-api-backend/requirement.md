@@ -28,7 +28,7 @@ ID: "pi-api-backend"
 - **R1（バックエンドの設定）**: `config.toml` の `[providers.<provider>]` に `api_backend` を書ける。Anthropic は `"claude"`・`"pi"`、OpenAI は `"codex"`・`"pi"` を受け付け、既定は今の挙動と同じ（Anthropic `"claude"`、OpenAI `"codex"`）。それ以外の値・型は exit 64。`api_backend` は API の枠にだけ効き、サブスクリプションの枠は常に公式 CLI。
 - **R2（自動の経路）**: 利用側が `--billing`・バックエンドを指定しない通常の `review-run run` で、候補は今と同じ順（API の枠 → サブスクリプションの枠、各枠の中で provider の順）に試され、API の枠の候補は `api_backend` のバックエンドで実行される。
 - **R3（Pi の読み取り専用）**: Pi で実行するとき、Pi が使える道具は `read`・`grep`・`find`・`ls`・`git_readonly` だけで、組み込みの `bash`・`write`・`edit` は渡さない。Pi の拡張・skill・プロンプトのテンプレート・テーマ・文脈のファイル（`AGENTS.md`・`CLAUDE.md`）の自動の探索を止め、review-run が同梱する拡張だけを明示して読み込む。
-- **R4（`git_readonly`）**: review-run のパッケージは TypeScript の Pi 拡張を同梱し、Pi に道具 `git_readonly` を1つだけ登録する。`git_readonly` は、シェルを介さず `git --no-pager` を実行し、許すのは `status`・`diff`・`show`・`log`・`rev-parse`・`ls-files`・`merge-base`・`branch --show-current` だけ。危険な引数（`-c`、`--config-env`、`--ext-diff`、`--textconv`、`--output`、`--git-dir`、`--work-tree` など。全体は設計書）は実行せずに拒む。出力は 64 KiB で切り詰め、15 秒で打ち切る。
+- **R4（`git_readonly`）**: review-run のパッケージは TypeScript の Pi 拡張を同梱し、Pi に道具 `git_readonly` を1つだけ登録する。`git_readonly` は、シェルを介さず `git --no-pager` を実行し、許すのは `status`・`diff`・`show`・`log`・`rev-parse`・`ls-files`・`merge-base`・`branch --show-current` だけ。オプションはサブコマンドごとに、読み取りだけで外部のコマンドを起動しないと確かめたもの（とその値）だけを許可リストで通し、それ以外（`--remerge-diff` のような `.git/` の下に書くもの、`-c`、`--config-env`、`--ext-diff`、`--textconv`、`--output`、`--git-dir`、`--work-tree`、省略形、未確認のオプションすべて。全体は設計書）は実行せずに拒む。git の子プロセスには `GIT_NO_LAZY_FETCH=1` を渡し、部分クローンでの欠落オブジェクトの自動取得（ネットワークとオブジェクトの格納への書き込み）をさせない。これを保証できない git（2.45 未満）では `git_readonly` を実行せずにエラーにする。出力は 64 KiB で切り詰め、15 秒で打ち切る。
 - **R5（二段の防御の維持）**: どのバックエンドでも、レビューの前後の `get_worktree_digest` の比較を続け、変化があれば結果を拒む（exit 20、今と同じ）。
 - **R6（認証の隔離）**: Pi の設定ディレクトリ（`PI_CODING_AGENT_DIR`）は実行ごとの一時ディレクトリにし、終わったら消す。利用者の `~/.pi/agent`（OAuth の `auth.json`、全体の設定・拡張）を読まない。API キーは環境変数（OpenAI は `OPENAI_API_KEY`、Anthropic は `ANTHROPIC_API_KEY`）でだけ渡し、コマンドラインの引数・記録・標準出力に出さない。Pi の子プロセスには、使わない provider の API キーと、review-run の API キーの変数（`auth.*_key_env`）を渡さない。
 - **R7（レビュー対象の設定を読まない）**: Pi は、レビュー対象のリポジトリにある Pi の設定（`.pi/settings.json`・`.pi/extensions`・`.pi/SYSTEM.md` など）を読まず、そこに書かれたパッケージの導入やコマンドを実行しない。
@@ -52,7 +52,9 @@ ID: "pi-api-backend"
 - Pi が要求と違うモデル（あいまいな一致の置き換え）で応答した: `model_mismatch` で失敗にする。circuit は開かない。
 - `--resume <SESSION_ID>` の Pi のセッションのファイルが review-dir に無い: 継続をやめ、白紙で引き継ぐ（今の resume の失敗と同じ）。
 - `api_backend` と `--resume` のセッションの経路のバックエンドが違う（設定を途中で替えた）: そのセッションは継続しない（白紙で引き継ぐ）。exit 64 にはしない。
-- `git_readonly` に、許可されないサブコマンド・危険な引数・NUL を含む引数・多すぎる引数が渡された: git を起動せず、道具のエラーとしてレビュアーに返す。
+- `git_readonly` に、許可されないサブコマンド・許可リストに無い引数（危険な引数を含む）・NUL を含む引数・多すぎる引数・リポジトリの外を指す位置引数（`/` で始まる、`..` の部分を含む）が渡された: git を起動せず、道具のエラーとしてレビュアーに返す。
+- `git_readonly` の git が 2.45 未満、または版が読めない: 本体の git を起動せず、版の不足を道具のエラーとしてレビュアーに返す（レビュアーは `read`・`grep`・`find`・`ls` で続ける。レビューの試行自体は失敗にしない）。
+- 部分クローンで、読もうとしたオブジェクトが手元に無い: git は取得せずに失敗し、その終了コードと標準エラーを道具の結果として返す。
 - `git_readonly` の git が 15 秒を超える: 強制終了し、時間切れを道具のエラーとして返す。出力が 64 KiB を超える: 切り詰め、切り詰めた旨を付けて返す。
 - `git_readonly` のリポジトリの位置（環境変数）が無い・ディレクトリでない: git を起動せずにエラー。
 - `credit_balance_exhausted` の文字列が Pi のエラーの文に現れない形で返る可能性（下の未決事項 U1）: そのときは既存の英語の文言（`insufficient_quota`・`exceeded your current quota` など）でだけ検知され、検知できなければ `cli_failed` として次の候補へ進む（同じ実行は完了するが、circuit は開かない）。
@@ -65,8 +67,8 @@ ID: "pi-api-backend"
 - AC5: Pi の子プロセスの環境で、`PI_CODING_AGENT_DIR` は実行ごとの一時ディレクトリ（試行の後に存在しない）、使う provider のキーの変数だけがキーを持ち、もう一方の provider のキー・`CODEX_API_KEY`・`auth.*_key_env` の変数は無い。作業ディレクトリはレビュー対象のリポジトリではなく、review-dir の下の Pi 専用の空のディレクトリで、`REVIEW_RUN_PI_REPO_ROOT` がレビュー対象のリポジトリの絶対パス。
 - AC6: レビュー対象のリポジトリに `.pi/settings.json`（パッケージ・`npmCommand` を含む）を置いても、Pi の作業ディレクトリにも設定ディレクトリにも `.pi` が入らず、起動の引数が AC4 のとおり（設定の探索の場所が対象のリポジトリにならない）。
 - AC7: `git_readonly` は、許可した8つの形（`branch` は `branch --show-current` だけ）で git を `shell: false` で起動し、`--no-pager` と `--no-optional-locks` を付け、`diff`・`show`・`log` には `--no-ext-diff` と `--no-textconv` を付ける。
-- AC8: `git_readonly` は、許可しないサブコマンド（`commit`・`push`・`config`・`checkout`・`branch -D` など）、危険な引数とその省略形・`=` 付きの形（例: `--output=x`、`--out`、`--ext-diff`、`--textconv`、`-c`、`-cfoo`、`-C`、`--git-dir=…`、`--work-tree`、`--config-env`、`--exec-path`、`--no-index`、`--namespace`）、NUL を含む引数、64 個を超える引数、4096 文字を超える引数を、git を起動せずに拒む。
-- AC9: `git_readonly` の出力は UTF-8 で 64 KiB を超えると切り詰められ、切り詰めた印が付く。15 秒を超える git は強制終了され、時間切れのエラーになる。git の子プロセスの環境に、`GIT_DIR`・`GIT_WORK_TREE`・`GIT_EXTERNAL_DIFF`・`GIT_CONFIG*`・`*_API_KEY` が無い。
+- AC8: `git_readonly` は、許可しないサブコマンド（`commit`・`push`・`config`・`checkout`・`branch -D` など）、サブコマンドごとの許可リストに無い引数（例: `--remerge-diff`、`--diff-merges=remerge`、`--diff-merges=r`、`--diff-merges=on`、`-m`、`--show-signature`、`--format=%G?`、`--output=x`、`--out`、`--rem`、`--ext-diff`、`--textconv`、`-c`、`-cfoo`、`-C`、`--git-dir=…`、`--work-tree`、`--config-env`、`--exec-path`、`--no-index`、`--namespace`、`--color`、`-sb`、許可リストに無い未知のオプション `--frobnicate`）、許可した値の外の値（`--porcelain=v3`、`-n abc`）、`/` で始まる位置引数と `..` の部分を含む位置引数、NUL を含む引数、64 個を超える引数、4096 文字を超える引数を、git を起動せずに拒む。
+- AC9: `git_readonly` の出力は UTF-8 で 64 KiB を超えると切り詰められ、切り詰めた印が付く。15 秒を超える git は強制終了され、時間切れのエラーになる。git の子プロセスの環境に、`GIT_DIR`・`GIT_WORK_TREE`・`GIT_EXTERNAL_DIFF`・`GIT_CONFIG*`・`*_API_KEY` が無く、`GIT_NO_LAZY_FETCH=1` がある。`git --version` が 2.45 未満・読めない git では、本体の git を起動せずにエラーになる。
 - AC10: Pi の JSON の行から、セッション ID（ヘッダの `id`）、最後の assistant の応答の文、使用量を読み、文の JSON をレビューの結果として受け取る。`validate-review.py` の検証、`round-<n>.*`、`latest.meta.json` の規則は今と同じに働く。
 - AC11: OpenAI の API の枠（Pi）の最後の応答のエラーの文に `credit_balance_exhausted`（または既存の枯渇の文字列）が含まれるとき、その試行は `quota_exhausted`、OpenAI の circuit が開き、同じ実行の中で `codex`（サブスクリプションの枠）で結果を得て、`fallback: true`、`fallback_reason: "quota_exhausted"`。次の実行では OpenAI の API の枠が `circuit_open` で `skipped` になる。
 - AC12: `classify_failure`（と `is_quota_exhausted_error`）が `credit_balance_exhausted` を大文字・小文字を問わず枯渇と判定する。Claude・Codex の経路の API の枠で同じ文字列が出ても枯渇として circuit が開く。
@@ -92,6 +94,8 @@ ID: "pi-api-backend"
   - 起動時のネットワーク（更新の確認・テレメトリ）は `--offline`（`PI_OFFLINE=1`）で止まる。
   - 一時的なエラー（429 を含む）は Pi が既定で最大3回まで再試行する（2・4・8 秒）。
 - Pi の API キーのエラーの文は、OpenAI・Anthropic の SDK の `error.message`（例: `429 <サーバーの message>`）で、エラーのコード（`code`）が文に含まれない可能性がある（pi-ai 0.73.1 の `providers/openai-responses.js`・`anthropic.js` を読んだ。SDK 側の文の組み立ては未確認）。
+- Git の版: `git_readonly` は Git 2.45.0 以上を要する（欠落オブジェクトの自動取得を止める `GIT_NO_LAZY_FETCH` が入った版。2026-12-09 の手元は Homebrew の 2.56.0、Apple Git 2.54.0）。それより古い git では `git_readonly` だけが使えず、Pi のレビュアーは `read`・`grep`・`find`・`ls` で続ける。README の Pi の導入の節に書く。
+- Git 2.56.0 の確認した事実（S3 着手前、実装担当の報告。`log-tree.c`・`tmp-objdir.c`・部分クローンの文書）: `--remerge-diff`（`--diff-merges=remerge`）は再マージの結果を一時のオブジェクトのディレクトリ（`.git/objects/` の下）に書く。部分クローンでは通常のオブジェクトの読み出しが欠落オブジェクトを自動で取得し、Git の状態を更新しうる。`--no-optional-locks` と外部の差分の禁止だけでは R4 を満たせない。
 - 脅威のモデル: 信頼しないのはレビュアー（モデル。レビュー対象の文書によるプロンプトの注入を受けうる）が作る道具の引数。利用者のリポジトリの Git の設定（`.git/config`）は、利用者自身が `git status` を打つのと同じ扱い（信頼する）。レビュー対象のリポジトリにコミットされた Pi の設定（`.pi/`）は信頼しない（R7）。
 - 公開リポジトリ: 文書・テスト・例に、実の API キー、本人の環境の絶対パス、内部の機密を書かない。
 
@@ -101,7 +105,7 @@ ID: "pi-api-backend"
 | D1 | API の枠の実行エンジンに Pi を使えるようにし、`[providers.<provider>] api_backend` でプロバイダごとに切り替える。OpenAI は `"pi"` が本命、Anthropic は `"pi"` か `"claude"` を選べる | 本人（統括の依頼書で伝達）、2026-12-09 | 依頼書 task_4b8044ab449a「背景と確定要件」1 |
 | D2 | サブスクリプションの枠は公式 CLI（`claude -p`・`codex exec`）のまま | 本人（同上） | 同 1 |
 | D3 | 利用側は `--billing`・バックエンドを指定せず、自動で API の枠 → 枯渇時の circuit → サブスクリプションの枠 | 本人（同上） | 同 1 |
-| D4 | Pi は `read,grep,find,ls` と同梱の `git_readonly` だけ。`git_readonly` は `shell: false`、8つの形の許可リスト、危険な引数の拒否、64 KiB・15 秒 | 本人（同上） | 同 2 |
+| D4 | Pi は `read,grep,find,ls` と同梱の `git_readonly` だけ。`git_readonly` は `shell: false`、8つの形の許可リスト、危険な引数の拒否（D15 でオプションの許可リストに改めた）、64 KiB・15 秒 | 本人（同上） | 同 2 |
 | D5 | Pi の設定ディレクトリを一時ディレクトリに隔離し、キーは環境変数だけ | 本人（同上） | 同 3 |
 | D6 | `credit_balance_exhausted` を `QUOTA_PATTERNS` に足し、枯渇で circuit を開いて同じ実行の中でサブスクリプションの枠へ | 本人（同上） | 同 3 |
 | D7 | `api_backend` の既定は 0.2.0 と同じ（Anthropic `claude`、OpenAI `codex`）。`config.example.toml` では OpenAI を `"pi"` にして推奨を示す | 仕様担当（Opus 5.5）、2026-12-09。統括へ報告 | 既存の利用者の設定を書き換えずに 0.3.0 へ上げられる。Pi は別に導入が要り、未導入の環境で既定を Pi にすると毎回 `cli_launch_failed` の警告が出る |
@@ -112,6 +116,8 @@ ID: "pi-api-backend"
 | D12 | 要求と違うモデルで応答したら `model_mismatch` で失敗にする | 仕様担当、2026-12-09 | Pi の `--model` はあいまいな一致で別のモデルを選びうる。現場の試用（`docs/review/20261207-field-trial-findings.md` P3）の「意図しないモデルでのレビューが合格の証拠になる」を避ける |
 | D13 | circuit は provider 単位のまま（バックエンドで分けない）、月次のまま | 仕様担当、2026-12-09 | クレジットは provider のアカウントの残高で、バックエンドを替えても同じく枯れている。依頼書は「月次（または設定可能な）」で、月次で足りる |
 | D14 | 計画の `merge` は `agent` | 本人、2026-12-08 | 本人の発言「私の承認なくあなたの方で品質ゲートクリアしているものについてはマージをしながら進めてください」（review-run の作業での記録。plan.md の関門） |
+| D15 | `git_readonly` の引数の検査を、拒否リストからサブコマンドごとの確認済みのオプション・値だけの厳格な許可リストに改める。8つのサブコマンドの形と既存の許可の例は保つ | 統括（推奨案の採用）、2026-12-09 | 拒否リストにないオプション `--remerge-diff` が `.git/objects/` に書く（上の「制約・前提」）。未知・将来のオプションを既定で拒むため |
+| D16 | git の子プロセスに `GIT_NO_LAZY_FETCH=1` を渡し、Git 2.45 未満・版が読めないときは `git_readonly` を実行しない | 統括（推奨案の採用）、2026-12-09 | 部分クローンの自動取得はネットワークに出てオブジェクトの格納を書き換え、事後の作業ツリーの digest で検知できない。古い git は変数を黙って無視する |
 
 ## 未決事項
 | ID | 内容 | 持ち主 | 扱い |

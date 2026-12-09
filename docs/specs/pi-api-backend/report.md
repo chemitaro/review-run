@@ -30,4 +30,5 @@ ID: "pi-api-backend"
 ## 逸脱と判断
 
 - U1 は統括が案 (a) を承認し、承認済み仕様で S1〜S10 を進める。Pi のエラー文と標準エラーのどちらにも枯渇パターンが現れない場合は、同じ実行で公式 CLI を含む次の候補に進むが、月次 circuit は開かない。U2 で実 API の文面を確認した後、必要に応じて 0.3.1 で検知パターンを追加する。
-- S3 は Git の読み取り専用境界の判断待ち。設計 3 の「それ以外は許す」規則では、Git の再マージ差分を許す。このモードは Git オブジェクトディレクトリに一時領域を作成し、部分クローンの欠落オブジェクトも通常の読み出しで取得されうる。読み取り専用を維持する引数・取得制御を統括に相談する。根拠は [Git のログ処理](https://github.com/git/git/blob/v2.56.0/log-tree.c#L959-L980)、[一時オブジェクト領域](https://github.com/git/git/blob/v2.56.0/tmp-objdir.c#L127-L164)、[部分クローンの仕様](https://git-scm.com/docs/partial-clone#_fetching_missing_objects)。
+- S3 は Git の読み取り専用境界の判断待ち。設計 3 の「それ以外は許す」規則では、Git の再マージ差分を許す。このモードは Git オブジェクトディレクトリに一時領域を作成し、部分クローンの欠落オブジェクトも通常の読み出しで取得されうる。読み取り専用を維持する引数・取得制御を統括に相談する。
+- S3 の判断（統括、2026-12-09）: 推奨案を採用し、仕様を改訂した（要件 D15・D16）。`git_readonly` の引数の検査をサブコマンドごとの確認済みのオプション・値だけの厳格な許可リストに改め（`--remerge-diff`・`--diff-merges=remerge|r|on`・`-m`・未確認のオプションはすべて拒む）、git の子プロセスに `GIT_NO_LAZY_FETCH=1` を渡し、Git 2.45 未満・版が読めないときは `git_readonly` を実行しない。plan.md の S3 のテストの一覧に、再マージ差分・未確認のオプション・値・位置引数・環境・版の区分を足した。根拠は [Git のログ処理](https://github.com/git/git/blob/v2.56.0/log-tree.c#L959-L980)、[一時オブジェクト領域](https://github.com/git/git/blob/v2.56.0/tmp-objdir.c#L127-L164)、[部分クローンの仕様](https://git-scm.com/docs/partial-clone#_fetching_missing_objects)。

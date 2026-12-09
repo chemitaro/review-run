@@ -12,7 +12,7 @@ ID: "pi-api-backend"
 ## 方針
 - 候補（`Candidate`）に「バックエンド」を足す。バックエンドは `(provider, billing_tier)` と設定から決まる純粋な関数で決め、候補の順・枠の絞り込み・circuit・フォールバックの仕組み（`plan_attempts`・`execute_review` のループ）はそのまま使う。サブスクリプションの枠は常に公式 CLI。
 - Pi の呼び出しは、`_invoke_anthropic`・`_invoke_openai` と同じ形の `_invoke_pi` を1つ足し、`InvokeResult` を返す。ループの分岐は `candidate.backend` で選ぶ。
-- 読み取り専用は三段で守る: (1) Pi に渡す道具を許可リストで絞る（`--tools`）、(2) 唯一の追加の道具 `git_readonly` は引数を検査し、シェルを介さず読み取りのサブコマンドだけを実行する、(3) 事後に `get_worktree_digest` を比べる（既存）。加えて、Pi の設定ディレクトリと作業ディレクトリを review-run が用意した場所にし、利用者とレビュー対象の Pi の設定・拡張を読ませない。
+- 読み取り専用は三段で守る: (1) Pi に渡す道具を許可リストで絞る（`--tools`）、(2) 唯一の追加の道具 `git_readonly` は、サブコマンドごとに確認済みのオプションと値だけを通す厳格な許可リストで引数を検査し、部分クローンの欠落オブジェクトの自動取得（lazy fetch）を止めたうえで、シェルを介さず読み取りのサブコマンドだけを実行する、(3) 事後に `get_worktree_digest` を比べる（既存）。加えて、Pi の設定ディレクトリと作業ディレクトリを review-run が用意した場所にし、利用者とレビュー対象の Pi の設定・拡張を読ませない。
 - 拡張は、Pi に依存しない純粋なロジック（`readonly_git_core.ts`）と、Pi に登録するだけの薄い部分（`readonly_git.ts`）に分け、ロジックを Node の組み込みのテストで直接確かめる。
 
 ### 採らなかった案
@@ -21,8 +21,11 @@ ID: "pi-api-backend"
 | `api_backend` の既定を OpenAI `"pi"` にする | Pi は別の導入が要り、未導入の環境で毎回 `cli_launch_failed` の警告になる。既存の設定の利用者の挙動が黙って変わる（要件 D7） |
 | Pi をレビュー対象のリポジトリを作業ディレクトリにして起動する | 作業ディレクトリの `.pi/settings.json` のパッケージの自動導入・`npmCommand` で任意のコードが動く（要件 D8） |
 | `--no-builtin-tools` で組み込みを全部切り、`read` などを拡張で作り直す | 組み込みの `read`・`grep`・`find`・`ls` は読み取りだけで、作り直す利点がない。`--tools` の許可リストで十分 |
-| `git_readonly` に任意の git の引数を通し、危険なものだけ拒む（拒否リストだけ） | サブコマンドの許可リストと拒否リストの両方にする（要件 D4）。拒否リストだけでは新しい git の書き込みのサブコマンドを防げない |
-| `git_readonly` で `-c core.fsmonitor=false` などを付け、リポジトリの Git の設定の外部コマンドも止める | 脅威のモデルでリポジトリの Git の設定は利用者のもの（要件「制約・前提」）。`git-lfs` などの正当なフィルタを壊す。モデルが操作できる外部コマンドの入口（`--ext-diff`・`--textconv`・`--output`）は引数の検査と強制の `--no-ext-diff`・`--no-textconv` で閉じる |
+| `git_readonly` に任意の git の引数を通し、危険なものだけ拒む（拒否リストだけ） | 拒否リストだけでは新しい git の書き込みのサブコマンドを防げない |
+| サブコマンドの許可リスト＋オプションの拒否リスト（S3 着手前の旧版） | 拒否リストにないオプションを通すため、Git 2.56.0 の `--remerge-diff`（`--diff-merges=remerge`・`-m` と `log.diffMerges`）が `.git/objects/` に一時のオブジェクトのディレクトリを作る（`log-tree.c`・`tmp-objdir.c`）のを防げなかった。Git が今後足すオプションも同じく通ってしまう（要件 D15） |
+| 欠落オブジェクトの自動取得を止めず、部分クローンでは事後の digest に任せる | 自動取得はネットワークに出てオブジェクトの格納とパックを書き換え、作業ツリーの digest では検知できない（要件 D16） |
+| Git の版が古い（2.45 未満）ときも、`GIT_NO_LAZY_FETCH` が効かないまま実行する | 部分クローンで自動取得が起こりうる。安全側に倒して `git_readonly` を使えなくし、レビュアーは `read`・`grep`・`find`・`ls` だけで続ける（要件 D16） |
+| `git_readonly` で `-c core.fsmonitor=false` などを付け、リポジトリの Git の設定の外部コマンドも止める | 脅威のモデルでリポジトリの Git の設定は利用者のもの（要件「制約・前提」）。`git-lfs` などの正当なフィルタを壊す。モデルが操作できる外部コマンドの入口（`--ext-diff`・`--textconv`・`--output`・署名の検証）は、許可リストに入れないことと強制の `--no-ext-diff`・`--no-textconv` で閉じる |
 | 枯渇の判定に Pi の標準出力の全体を使う（Claude・Codex と同じ） | Pi の JSON の出力はプロンプトと文書を含み、誤判定する（要件 D11） |
 | circuit をバックエンドごとに分ける | クレジットは provider のアカウントで共通（要件 D13） |
 | Pi の `--resume` を使う | 対話の選択画面で、非対話で使えない（要件 D10） |
@@ -138,10 +141,12 @@ def find_pi_session_file(session_dir: Path, session_id: str) -> Path | None
 ### 拡張（`readonly_git_core.ts`）
 ```ts
 export const ALLOWED_SUBCOMMANDS = ["status", "diff", "show", "log", "rev-parse", "ls-files", "merge-base", "branch"] as const;
-export const BLOCKED_LONG_OPTIONS = ["--config-env", "--config", "--exec-path", "--exec", "--ext-diff", "--textconv",
-  "--output", "--git-dir", "--work-tree", "--namespace", "--no-index", "--super-prefix", "--attr-source",
-  "--open-files-in-pager", "--paginate", "--upload-pack", "--receive-pack"];
-export const SAFE_LONG_OPTIONS = ["--no-ext-diff", "--no-textconv"];
+export type Subcommand = typeof ALLOWED_SUBCOMMANDS[number];
+// サブコマンドごとの確認済みのオプション。トークン全体の完全一致（FLAGS）か、正規表現の全体一致（PATTERNS）だけを通す。
+export const OPTION_FLAGS: Record<Subcommand, readonly string[]>;     // 下の表
+export const OPTION_PATTERNS: Record<Subcommand, readonly RegExp[]>;  // 下の表
+export const VALUE_OPTIONS: Record<Subcommand, Record<string, RegExp>>; // 次のトークンを値に取るもの: log・show の "-n" → /^\d{1,6}$/ だけ
+export const MIN_GIT_VERSION = [2, 45] as const;   // GIT_NO_LAZY_FETCH が入った版
 export const MAX_OUTPUT_BYTES = 64 * 1024;
 export const MAX_STDERR_BYTES = 8 * 1024;
 export const TIMEOUT_MS = 15_000;
@@ -149,25 +154,57 @@ export const MAX_ARGS = 64;
 export const MAX_ARG_LENGTH = 4096;
 
 export class GitArgError extends Error {}
+export class GitVersionError extends Error {}
 export function buildGitArgv(args: string[]): string[];          // 検査して git に渡す argv（"git" を含まない）を返す。違反は GitArgError
 export function gitChildEnv(base: Record<string, string | undefined>): Record<string, string>;
+export function parseGitVersion(stdout: string): [number, number, number] | null;   // "git version 2.56.0" → [2,56,0]。"2.54.0 (Apple Git-157)" も読む
+export function ensureGitVersion(gitCmd: string, env: Record<string, string>): Promise<void>;  // gitCmd ごとに結果を覚える。満たさなければ GitVersionError
 export interface GitRunResult { exitCode: number | null; stdout: string; stderr: string; truncated: boolean; timedOut: boolean }
 export function runGitReadonly(repoRoot: string, args: string[],
   opts?: { gitCmd?: string; timeoutMs?: number; maxOutputBytes?: number; signal?: AbortSignal }): Promise<GitRunResult>;
 export function formatGitResult(r: GitRunResult): string;
 ```
-- `buildGitArgv` の規則（どれか1つでも違反すれば `GitArgError`、git は起動しない）:
-  1. `args` は文字列の配列で、長さ 1〜`MAX_ARGS`。各要素は `MAX_ARG_LENGTH` 文字以下で `\0` を含まない。
-  2. `args[0]` は `ALLOWED_SUBCOMMANDS` のどれか。`branch` は `args` 全体が `["branch", "--show-current"]` のときだけ。
-  3. `args[1..]` の各要素 `t`:
-     - `t === "--"` は許す（以降も同じ規則で検査する。安全側に倒す）。
-     - `t` が `--` で始まる: `name = t.split("=")[0]`。`SAFE_LONG_OPTIONS` にあれば許す。`BLOCKED_LONG_OPTIONS` のどれか `b` について `b === name`、または `name.length > 2 && b.startsWith(name)`（git の長い引数の省略形。例 `--out`・`--ext`・`--text`）なら拒む。
-     - `t` が `-` で始まり `--` で始まらない: 2文字目が `c` か `C` なら拒む（`-c`・`-cfoo`・`-C`・`-C/path`）。
-     - それ以外（位置引数・パス）は許す。
-  4. 返す argv: `["--no-pager", "--no-optional-locks", args[0], ...(diff|show|log なら ["--no-ext-diff", "--no-textconv"] : []), ...args.slice(1)]`。
-- `gitChildEnv`: `base` の写しから、`GIT_` で始まる変数と、名前が `_API_KEY` で終わる変数を除き、`GIT_PAGER=cat`、`PAGER=cat`、`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0` を入れる。
-- `runGitReadonly`: `repoRoot` が絶対パスの既存のディレクトリでなければ `GitArgError`。`spawn(gitCmd ?? "git", argv, { cwd: repoRoot, env, shell: false, stdio: ["ignore", "pipe", "pipe"] })`。標準出力は `maxOutputBytes` まで貯め、超えたら `truncated = true` にして子を `SIGKILL`。標準エラーは `MAX_STDERR_BYTES` まで。`timeoutMs` で `SIGKILL` し `timedOut = true`。`signal` の abort でも `SIGKILL`。バイト列は UTF-8 として（壊れた並びは置換文字で）文字にする。
+
+#### 許可するオプション（確認済みのものだけ。表に無いトークンはすべて拒む）
+表の「完全一致」はトークン全体の一致、「パターン」は `^…$` の全体一致（表の中の `\|` は正規表現の `|`）。git の長い引数の省略形（例 `--rem`・`--out`・`--stat` 以外の `--sta`）は完全一致しないので、すべて拒まれる。
+
+| サブコマンド | 完全一致（`OPTION_FLAGS`） | パターン（`OPTION_PATTERNS`） |
+|---|---|---|
+| `status` | `-s` `--short` `-b` `--branch` `--long` `--porcelain` `--porcelain=v1` `--porcelain=v2` `-z` `--ignored` `--no-renames` `--renames` `--ahead-behind` `--no-ahead-behind` | `--untracked-files=(no\|normal\|all)`、`-u(no\|normal\|all)` |
+| `diff` | 下の「差分の共通」、`--cached` `--staged` `--merge-base` `-R` `--check` | 下の「差分の共通のパターン」 |
+| `show` | 「差分の共通」「履歴の共通」、`-s` `--no-patch` `--cc` | 「差分の共通のパターン」「履歴の共通のパターン」、`--diff-merges=(off\|none\|first-parent\|1\|separate\|combined\|c\|dense-combined\|cc)` |
+| `log` | 「差分の共通」「履歴の共通」、`--follow` `--graph` `--reverse` `--all` `--merges` `--no-merges` `--first-parent` `--date-order` `--topo-order` `--left-right` `--cc` | 「差分の共通のパターン」「履歴の共通のパターン」、`-\d{1,6}`、`--max-count=\d{1,6}`、`--skip=\d{1,6}`、`--(since\|until\|after\|before)=[0-9A-Za-z:._ +-]{1,64}`、`--(author\|committer\|grep)=.{1,256}`、`-S.{1,256}`、`-G.{1,256}`、`--diff-merges=(off\|none\|first-parent\|1\|separate\|combined\|c\|dense-combined\|cc)` |
+| `rev-parse` | `--verify` `-q` `--quiet` `--short` `--abbrev-ref` `--symbolic-full-name` `--show-toplevel` `--show-prefix` `--is-inside-work-tree` | `--short=\d{1,2}` |
+| `ls-files` | `-c` `--cached` `-m` `--modified` `-d` `--deleted` `-o` `--others` `--exclude-standard` `-s` `--stage` `-z` `--full-name` `--error-unmatch` | なし |
+| `merge-base` | `--is-ancestor` `--all` `--octopus` | なし |
+| `branch` | `--show-current`（`args` 全体が `["branch", "--show-current"]` のときだけ） | なし |
+
+- 差分の共通（完全一致）: `-p` `--patch` `--stat` `--numstat` `--shortstat` `--summary` `--name-only` `--name-status` `--raw` `--no-color` `--word-diff` `-w` `--ignore-all-space` `-b` `--ignore-space-change` `--ignore-blank-lines` `-M` `--find-renames` `--no-renames` `--full-index` `--no-ext-diff` `--no-textconv`
+- 差分の共通のパターン: `-U\d{1,4}`、`--unified=\d{1,4}`、`--diff-filter=[ACDMRTUXBacdmrtuxb*]{1,16}`、`--word-diff=(plain|porcelain|none)`、`-M\d{1,3}%?`
+- 履歴の共通（完全一致）: `--oneline` `--abbrev-commit` `--no-abbrev-commit` `--decorate` `--no-decorate`
+- 履歴の共通のパターン: `--(format|pretty)=…`（値は `%G` を含まない 512 文字以下。`%G?`・`%GG` などは署名の検証で gpg を起動するため）、`--date=(relative|local|iso|iso-strict|rfc|short|raw|unix|default)`、`--decorate=(short|full|no)`
+- 許可リストに入れないことで拒む主なもの（テストで固定する。表に無いので拒まれる、の例）: `--remerge-diff`・`--diff-merges=remerge`・`--diff-merges=r`・`--diff-merges=on`・`-m`（`log.diffMerges` の設定で再マージ差分になりうる）、`--output`、`--ext-diff`、`--textconv`、`--no-index`、`--show-signature`、`--git-dir`・`--work-tree`・`--namespace`・`--exec-path`・`--config-env`・`--super-prefix`・`--attr-source`・`--paginate`・`--open-files-in-pager`、`-c`・`-C`、`--color`・`--color=…`、短い引数の束ね（`-sb`・`-pw`）、表に無い値（`--porcelain=v3`・`--date=format:…`）。
+- 表を広げるときは、そのオプションが `.git/` の下・作業ツリー・ネットワークに書かない・外部のコマンドを起動しないことを Git のソースで確かめ、拒否と許可の両方のテストを足す（要件 D15）。
+
+#### `buildGitArgv` の規則（どれか1つでも違反すれば `GitArgError`、git は起動しない）
+1. `args` は文字列の配列で、長さ 1〜`MAX_ARGS`。各要素は `MAX_ARG_LENGTH` 文字以下で `\0` を含まない。
+2. `args[0]` は `ALLOWED_SUBCOMMANDS` のどれか。`branch` は `args` 全体が `["branch", "--show-current"]` のときだけ。
+3. `args[1..]` を左から順に見る。`--` を見るまでの各トークン `t`:
+   - `t === "--"`: 以降はパスの位置に入る（次の 4）。
+   - `t` が `VALUE_OPTIONS[sub]` の名前と完全一致: 次のトークンが無い、またはその正規表現に全体一致しなければ拒む。一致すれば2つとも許し、2つ先へ進む。
+   - `t` が `-` で始まる（`-` だけのトークンを含む）: `OPTION_FLAGS[sub]` に完全一致するか、`OPTION_PATTERNS[sub]` のどれかに全体一致すれば許す。それ以外は拒む。
+   - それ以外（リビジョン・パス）: 5 の位置引数の規則。
+4. `--` の後の各トークン: `-` で始まれば拒む（安全側）。それ以外は 5 の位置引数の規則。
+5. 位置引数の規則: `/` で始まる、または `/` で区切った部分のどれかがちょうど `..` なら拒む（`git diff` は作業ツリーの外のパスを渡されると暗黙に `--no-index` で動き、リポジトリの外のファイルを読む）。それ以外は許す（`main...HEAD`・`HEAD:README.md`・`HEAD~1..` は通る）。
+6. 返す argv: `["--no-pager", "--no-optional-locks", args[0], ...(diff|show|log なら ["--no-ext-diff", "--no-textconv"] : []), ...args.slice(1)]`。
+
+#### 環境と実行
+- `gitChildEnv`: `base` の写しから、`GIT_` で始まる変数と、名前が `_API_KEY` で終わる変数を除き、`GIT_PAGER=cat`、`PAGER=cat`、`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`、`GIT_NO_LAZY_FETCH=1` を入れる。`GIT_NO_LAZY_FETCH=1` は、部分クローン（promisor remote）で欠落オブジェクトを読むときの自動取得を止める（Git 2.45.0 から。欠落していれば git は取得せずにエラーで終わり、その結果をそのままレビュアーに返す）。
+- `parseGitVersion`: 標準出力の `git version (\d+)\.(\d+)(?:\.(\d+))?` を読む（3つめが無ければ 0）。読めなければ `null`。
+- `ensureGitVersion`: `spawn(gitCmd, ["--version"], { env, shell: false })` を `TIMEOUT_MS` で1回だけ実行し、`gitCmd` ごとに結果（成功・`GitVersionError`）を覚える。終了コードが 0 でない・読めない・`MIN_GIT_VERSION` 未満なら `GitVersionError("git_readonly requires git >= 2.45 (GIT_NO_LAZY_FETCH); found <版|unknown>")`。古い git では `GIT_NO_LAZY_FETCH` が黙って無視され自動取得を止められないため、安全側に倒して使えなくする。
+- `runGitReadonly` の順: (1) `buildGitArgv(args)`（違反は `GitArgError`、何も起動しない）、(2) `repoRoot` が絶対パスの既存のディレクトリでなければ `GitArgError`、(3) `env = gitChildEnv(process.env)`、`ensureGitVersion(gitCmd ?? "git", env)`、(4) `spawn(gitCmd ?? "git", argv, { cwd: repoRoot, env, shell: false, stdio: ["ignore", "pipe", "pipe"] })`。標準出力は `maxOutputBytes` まで貯め、超えたら `truncated = true` にして子を `SIGKILL`。標準エラーは `MAX_STDERR_BYTES` まで。`timeoutMs` で `SIGKILL` し `timedOut = true`。`signal` の abort でも `SIGKILL`。バイト列は UTF-8 として（壊れた並びは置換文字で）文字にする。
 - `formatGitResult`: `exit_code: <n|null>` の1行、標準出力、切り詰めたら `[git_readonly: output truncated at 65536 bytes]`、時間切れなら `[git_readonly: timed out after 15000 ms]`、標準エラーがあれば `stderr:` の節。
+- 拒否・版の不足・場所の誤りは、入口（`readonly_git.ts`）の `execute` から例外として投げ、Pi が道具のエラーとしてレビュアーに返す。レビュアーは `read`・`grep`・`find`・`ls` で続けられる。
 
 ### 拡張（`readonly_git.ts`）
 ```ts
@@ -237,9 +274,9 @@ flowchart TD
 | AC4 | mock の `pi` が `sys.argv` と標準入力の先頭を記録 | 引数の並び、`bash`・`write`・`edit`・キーの値が無いこと、標準入力にプロンプト |
 | AC5 | mock の `pi` が環境の名前の一覧・`PI_CODING_AGENT_DIR` の値・`os.getcwd()` を記録 | 試行の後に `PI_CODING_AGENT_DIR` のパスが無い、キーの変数の有無、作業ディレクトリが `.review-home/pi-<provider>/workspace`、`REVIEW_RUN_PI_REPO_ROOT` |
 | AC6 | レビュー対象の一時リポジトリに `.pi/settings.json` をコミットしておく | mock の pi が記録した作業ディレクトリ・設定ディレクトリに `.pi` が無い、引数が AC4 のとおり |
-| AC7 | `node --test` で `buildGitArgv` と、偽の git（引数を出力するだけの実行ファイル）を `gitCmd` に渡した `runGitReadonly` | 返る argv の先頭・強制の引数、偽の git が受け取った argv、`shell` を使わないこと（引数にシェルの記号を入れても文字どおり渡る） |
-| AC8 | `node --test` の表駆動のテスト | 各危険な入力で `GitArgError`、偽の git が呼ばれていない（記録のファイルが無い） |
-| AC9 | `node --test`、大量に出力する偽の git・眠り続ける偽の git（`timeoutMs` を短く渡す）、`gitChildEnv` | 切り詰めの印と長さ、`timedOut`、環境の名前 |
+| AC7 | `node --test` で `buildGitArgv` と、偽の git（`--version` には `git version 2.56.0` を返し、それ以外は受け取った argv と環境をファイルに書く実行ファイル）を `gitCmd` に渡した `runGitReadonly` | 許可リストの各形が通ること、返る argv の先頭・強制の引数、偽の git が受け取った argv、`shell` を使わないこと（引数にシェルの記号を入れても文字どおり渡る） |
+| AC8 | `node --test` の表駆動のテスト | 各危険な入力（`--remerge-diff` 系、表に無いオプション、省略形、位置引数の規則の違反を含む）で `GitArgError`、偽の git が呼ばれていない（記録のファイルが無い） |
+| AC9 | `node --test`、大量に出力する偽の git・眠り続ける偽の git（`timeoutMs` を短く渡す）、`gitChildEnv`、偽の git が受け取った環境、`--version` に古い版・読めない文を返す偽の git、`parseGitVersion` | 切り詰めの印と長さ、`timedOut`、環境の名前と `GIT_NO_LAZY_FETCH=1`、古い版で `GitVersionError` かつ本体の git が起動されていない |
 | AC10 | mock の `pi` が JSON の行（ヘッダ、`message_end`、`agent_end`）を出す | `round-1.json` が結果、meta の `session_id`・`usage`・`backend`、`validate-review.py`（契約の実物、無ければ既存のテストと同じく偽の validator） |
 | AC11 | mock の `pi` が `stopReason: "error"`、`errorMessage: "429 ... credit_balance_exhausted ..."` を出し 0 で終わる、mock の codex は成功 | `attempts` の1件目が `quota_exhausted`、circuit のファイル、`fallback_reason`、2回目の実行で `circuit_open` の `skipped` |
 | AC12 | `classify_failure`・`is_quota_exhausted_error` の単体、mock の claude・codex の失敗 | 判定と circuit のファイル |
