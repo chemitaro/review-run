@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from test_review_run import commit_fixture, make_fake_contracts, make_mock_codex, run_mock_review
+from test_review_run import codex_calls, commit_fixture, make_fake_contracts, make_mock_codex, run_mock_review
 
 
 TEST_API_KEY = "sk-test-pi-key"
@@ -31,6 +31,7 @@ prompt = sys.stdin.read()
 record = {
     "args": args,
     "prompt_head": prompt[:200],
+    "prompt_full": prompt,
     "cwd": str(Path.cwd()),
     "workspace_contents": sorted(p.name for p in Path.cwd().iterdir()),
     "agent_dir": str(agent),
@@ -44,7 +45,14 @@ with (root / "pi-calls.jsonl").open("a", encoding="utf-8") as log:
 
 mode_file = root / "pi-mode.txt"
 mode = mode_file.read_text(encoding="utf-8") if mode_file.exists() else "ok"
-print(json.dumps({"type": "session", "id": "fixture-pi-session"}))
+header = {"type": "session", "id": "fixture-pi-session", "cwd": str(Path.cwd())}
+if mode == "save-session":
+    session_dir = Path(args[args.index("--session-dir") + 1]) / "nested"
+    session_dir.mkdir(exist_ok=True)
+    (session_dir / "review.jsonl").write_text(json.dumps(header) + "\\n", encoding="utf-8")
+if mode == "reject-resume" and "--session" in args:
+    sys.exit(1)
+print(json.dumps(header))
 message = {"role": "assistant", "provider": provider, "model": model, "stopReason": "stop",
            "content": [{"type": "text", "text": '{"verdict":"pass","findings":[]}'}]}
 if mode == "complete":
@@ -280,3 +288,104 @@ def test_pi_credit_exhausted_fallback_without_recognizable_code_keeps_circuit_cl
     summary = json.loads(capsys.readouterr().out)
     assert (summary["backend"], summary["fallback_reason"]) == ("codex", "cli_failed")
     assert not (tmp_path / "state" / "circuit-openai.json").exists()
+
+
+def save_pi_session(root, pi, capsys):
+    mode = root / "pi-mode.txt"
+    mode.write_text("save-session", encoding="utf-8")
+    assert run_mock_review(root, "--pi-cmd", str(pi)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    meta = json.loads(Path(summary["meta_path"]).read_text())
+    prior = {"findings": [{"priority": "P1", "title": "Previous fixture issue"}]}
+    Path(summary["output_path"]).write_text(json.dumps(prior), encoding="utf-8")
+    (Path(summary["meta_path"]).parent / "review-response.md").write_text("Author fixture response", encoding="utf-8")
+    mode.write_text("ok", encoding="utf-8")
+    return meta, Path(meta["home_dir"]) / "sessions" / "nested" / "review.jsonl"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_pi_resume_reuses_matching_session_file(tmp_path, monkeypatch, capsys, explicit):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    meta, session_file = save_pi_session(tmp_path, pi, capsys)
+    flags = ["--resume", meta["session_id"]] if explicit else ["--resume"]
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), *flags) == 0
+    summary = json.loads(capsys.readouterr().out)
+    first, second = pi_calls(tmp_path)
+    assert second["args"][-2:] == ["--session", str(session_file)]
+    assert second["cwd"] == first["cwd"]
+    assert first["agent_dir"] != second["agent_dir"]
+    assert summary["resumed"] and summary["attempts"][0]["mode"] == "resume"
+    assert "Previous fixture issue" not in second["prompt_full"]
+    assert "Author fixture response" in second["prompt_full"]
+
+
+@pytest.mark.parametrize("issue", ["missing-file", "missing-cwd", "wrong-cwd", "symlink"])
+def test_pi_resume_uses_fresh_handoff_when_session_is_unusable(tmp_path, monkeypatch, capsys, issue):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    _, session_file = save_pi_session(tmp_path, pi, capsys)
+    header = json.loads(session_file.read_text())
+    if issue == "missing-file":
+        session_file.unlink()
+    elif issue == "symlink":
+        outside = tmp_path / "external-session.jsonl"
+        session_file.rename(outside)
+        session_file.symlink_to(outside)
+    else:
+        if issue == "missing-cwd":
+            header.pop("cwd")
+        else:
+            header["cwd"] = str(tmp_path)
+        session_file.write_text(json.dumps(header) + "\n", encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert not summary["resumed"]
+    assert [attempt["mode"] for attempt in summary["attempts"]] == ["fresh"]
+    second = pi_calls(tmp_path)[-1]
+    assert "--session" not in second["args"]
+    assert "Previous fixture issue" in second["prompt_full"]
+    assert "Author fixture response" in second["prompt_full"]
+
+
+def test_pi_resume_backend_change_uses_fresh_handoff(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    meta, _ = save_pi_session(tmp_path, pi, capsys)
+    config = tmp_path / "config.toml"
+    config.write_text(config.read_text().replace('api_backend = "pi"', 'api_backend = "codex"'), encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume", meta["session_id"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["backend"] == "codex" and not summary["resumed"]
+    call, = codex_calls(tmp_path)
+    assert "resume" not in call["args"]
+    assert "Previous fixture issue" in call["prompt_full"]
+    assert "Author fixture response" in call["prompt_full"]
+
+
+def test_pi_resume_preserves_legacy_codex_meta_route(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    config = tmp_path / "config.toml"
+    config.write_text(config.read_text().replace('api_backend = "pi"', 'api_backend = "codex"'), encoding="utf-8")
+    review_dir = tmp_path.with_name(tmp_path.name + "-review")
+    review_dir.mkdir()
+    (review_dir / "latest.meta.json").write_text(json.dumps({
+        "provider": "openai", "billing_tier": "api_credit", "session_id": "legacy-codex-session",
+    }), encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["backend"] == "codex" and summary["resumed"]
+    call, = codex_calls(tmp_path)
+    assert "legacy-codex-session" in call["args"]
+
+
+def test_pi_resume_failure_retries_once_with_fresh_handoff(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    save_pi_session(tmp_path, pi, capsys)
+    (tmp_path / "pi-mode.txt").write_text("reject-resume", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert [(attempt["mode"], attempt["reason_code"]) for attempt in summary["attempts"]] == [
+        ("resume", "cli_failed"), ("fresh", None),
+    ]
+    _, resumed, fresh = pi_calls(tmp_path)
+    assert "--session" in resumed["args"] and "--session" not in fresh["args"]
+    assert "Previous fixture issue" in fresh["prompt_full"]

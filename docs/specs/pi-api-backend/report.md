@@ -25,8 +25,10 @@ ID: "pi-api-backend"
 | S5 | 本行を追加したコミット | `uvx pytest -q tests -k pi_launch`、`uvx pytest -q tests`、`ruff check src tests` | `--pi-cmd` 未定義で Red。Green は対象3件、全149件、ruff が合格。両 provider で Pi の作業場所、道具、認証を隔離し、一時設定を試行後に削除した。作業場所にファイルがある場合は Pi を起動せず、公式 CLI へ切り替えた。 |
 | S6 | 本行を追加したコミット | `uvx pytest -q tests -k pi_output`、`uvx pytest -q tests`、`ruff check src tests` | Red で最終応答の見落としと失敗・不一致の誤受理を確認。Green は対象10件、全159件、ruff が合格。最終応答・使用量・セッション ID を取得し、枯渇判定は失敗時の最終エラー文と標準エラーに限定した。保存記録に生の出力とキー値が出ないことも確認した。 |
 | S7 | 本行を追加したコミット | `git archive 6b818f7` の一時コピーと現行コードで `uvx pytest -q tests -k credit_exhausted_fallback`、`uvx pytest -q tests`、`ruff check src tests` | S5 のコードで対象3件の Red、S6 の枯渇判定と既存の circuit の組み合わせで3件の Green を確認。最終エラー文と標準エラーの両経路で公式 CLI に切り替え、同月に Pi を飛ばし、翌月に再試行した。コードが文に含まれない場合は回路が開かない。全162件、ruff が合格。 |
+| S8 | 本行を追加したコミット | `uvx pytest -q tests -k pi_resume`、`uvx pytest -q tests`、`ruff check src tests` | Red で継続ファイルの未指定と白紙への切り替え漏れを確認。Green は対象9件、全171件、ruff が合格。経路一致時の継続、旧 meta の既定経路、ファイル未発見・経路変更・継続失敗時の引き継ぎを確認した。 |
 
 - S3 の実装判断（統括承認）。R4 の署名検証の遮断を満たすため、`%G` に加え、改行・空白修飾子付きの署名プレースホルダーも拒否し、テストで固定した。
+- S8 の実装判断（統括承認）。Pi 0.73.1 がセッションヘッダの `cwd` を使って設定を探すため、R7 に従い、`cwd` が provider の専用 workspace の絶対パスと完全一致する場合だけ継続する。欠落・不一致はファイル未発見として白紙で引き継ぐ。
 
 - U1。Pi 0.73.1 のインストールで解決した `openai` SDK 6.26.0 の `APIError.makeMessage` は、ネストされた `error.message` があればその文に HTTP ステータスを付け、`error.code` は `APIError.code` に別途保持する。Pi の `@mariozechner/pi-ai` 0.73.1 の `openai-responses.js` は、SDK の例外から `error.message` を `output.errorMessage` に格納する。
 - 合成 HTTP 429 で、`error.code` のみに `credit_balance_exhausted` を置くと、SDK は `APIError.code` にコードを保持し、`APIError.message` は `429 You have exhausted your credit balance` になった。この合成の文は 0.2.0 の枯渇パターンにも一致しなかった。本文にコードを含めた場合と、本文がなくエラーオブジェクト全体が文字列化された場合は、出力の文にコードが現れた。実際のクレジット枯渇時に OpenAI が返す本文は未確認。
