@@ -52,6 +52,9 @@ if mode == "save-session":
     (session_dir / "review.jsonl").write_text(json.dumps(header) + "\\n", encoding="utf-8")
 if mode == "reject-resume" and "--session" in args:
     sys.exit(1)
+if mode == "mutate-worktree":
+    tracked = Path(os.environ["REVIEW_RUN_PI_REPO_ROOT"]) / "tracked.txt"
+    tracked.write_text("changed during Pi review", encoding="utf-8")
 print(json.dumps(header))
 message = {"role": "assistant", "provider": provider, "model": model, "stopReason": "stop",
            "content": [{"type": "text", "text": '{"verdict":"pass","findings":[]}'}]}
@@ -389,3 +392,30 @@ def test_pi_resume_failure_retries_once_with_fresh_handoff(tmp_path, monkeypatch
     _, resumed, fresh = pi_calls(tmp_path)
     assert "--session" in resumed["args"] and "--session" not in fresh["args"]
     assert "Previous fixture issue" in fresh["prompt_full"]
+
+
+def test_pi_digest_rejects_result_without_advancing_latest(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    tracked = tmp_path / "tracked.txt"
+    tracked.write_text("original tracked contents", encoding="utf-8")
+    commit_fixture(tmp_path, tracked.name)
+    (tmp_path / "contracts" / "worktree-digest.py").write_text(
+        "from hashlib import sha256\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "print(sha256((Path(sys.argv[2]) / 'tracked.txt').read_bytes()).hexdigest())\n",
+        encoding="utf-8",
+    )
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    first = json.loads(capsys.readouterr().out)
+    latest = Path(first["meta_path"]).with_name("latest.meta.json")
+    accepted = latest.read_bytes()
+    (tmp_path / "pi-mode.txt").write_text("mutate-worktree", encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 20
+    rejected = json.loads(capsys.readouterr().out)
+    assert rejected["backend"] == "pi"
+    assert "worktree digest changed" in rejected["error"]
+    assert tracked.read_text() == "changed during Pi review"
+    assert latest.read_bytes() == accepted
+    assert not latest.with_name("round-2.check.json").exists()
