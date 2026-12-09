@@ -11,6 +11,7 @@ ID: "pi-api-backend"
 ## レビュー記録
 - 仕様レビュー: 合格（1回目、2026-12-09）。合格したコミット `02cf465d63a94d1d8e8d6ae8c44483e4904565fa`（`requirement.md`・`design.md`・`plan.md`）。`review-run 0.2.0` `--kind spec`、Opus 5.5 / medium（anthropic、subscription。API の枠は `circuit_open` で飛ばした）。結果 `.workbench/spec-review/pi-api-backend/round-1.json`、検証 `round-1.check.json`（`status: pass`、`valid: true`）、meta `round-1.meta.json`。P0 0・P1 0・P2 1・P3 0。
   - P2（実装担当への申し送り）: 明示の `--resume <SESSION_ID>` で meta が見つからない（`explicit_owner is None`、`--provider` 指定時だけ許される）とき、設計「経路の比較（resume）」の比較相手が未定義。実装では 0.2.0 の挙動（`explicit_owner is None` なら指定 ID をそのまま返す。`tests/test_review_run.py` の `sess-explicit-999` が固定）を残し、バックエンドの比較は見つけた meta があるときだけ行う。Pi の候補では、そのうえで `find_pi_session_file` が見つけられなければ白紙で起動する。
+- 仕様レビュー（S3 の境界の改訂、2回目）: 合格（2026-12-09）。合格したコミット `1f0624d720871a9bbb6eaabb91c6959bed25d79c`（`requirement.md`・`design.md`・`plan.md`。要件 D15・D16）。`review-run run --kind spec --resume` で1回目と同じレビュアーのセッションを継続（Opus 5.5 / medium、anthropic、subscription。API の枠は `circuit_open` で飛ばした）。作業ツリーは停止した実装担当の未追跡ファイルを含む dirty で、digest `5ba53320f2f02ecfc8f6728078e39aa3bcd668b284ef89fd40c1211c8a35e2aa` を前後で確かめた（不変）。結果 `.workbench/spec-review/pi-api-backend/round-2.json`、検証 `round-2.check.json`（`status: pass`、`valid: true`）、meta `round-2.meta.json`。P0 0・P1 0・P2 0・P3 0。
 
 ## 実装の記録
 
