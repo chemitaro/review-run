@@ -10,6 +10,8 @@ from typing import Any
 
 DEFAULT_ANTHROPIC_KEY_ENV = "REVIEW_RUN_ANTHROPIC_API_KEY"
 DEFAULT_OPENAI_KEY_ENV = "REVIEW_RUN_OPENAI_API_KEY"
+DEFAULT_API_BACKEND = {"anthropic": "claude", "openai": "codex"}
+API_BACKEND_CHOICES = {provider: (backend, "pi") for provider, backend in DEFAULT_API_BACKEND.items()}
 
 
 @dataclass
@@ -25,6 +27,7 @@ class UserConfig:
     provider_models: dict[str, str] = field(default_factory=dict)
     provider_efforts: dict[str, str] = field(default_factory=dict)
     provider_billing: dict[str, str] = field(default_factory=dict)
+    provider_api_backends: dict[str, str] = field(default_factory=dict)
 
 
 BILLING_CHOICES = ("auto", "api-only", "sub-only")
@@ -123,6 +126,12 @@ def load_user_config(explicit_config: Path | None = None, explicit_env_file: Pat
             if settings["billing"] not in BILLING_CHOICES:
                 raise RuntimeError(f"providers.{provider}.billing must be one of {', '.join(BILLING_CHOICES)}")
             cfg.provider_billing[provider] = settings["billing"]
+        if "api_backend" in settings:
+            backend = settings["api_backend"]
+            choices = API_BACKEND_CHOICES[provider]
+            if not isinstance(backend, str) or backend not in choices:
+                raise RuntimeError(f"providers.{provider}.api_backend must be one of {', '.join(choices)}")
+            cfg.provider_api_backends[provider] = backend
 
     return cfg
 

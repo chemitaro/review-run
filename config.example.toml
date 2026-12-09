@@ -22,11 +22,17 @@ inline_limit_kb = 120
 # billing (auto | api-only | sub-only, default auto) limits the tiers tried for that provider,
 # on top of [defaults].billing / --billing. Use "sub-only" when the provider's API key cannot be used
 # (for example an OpenAI organization that refuses Codex usage with its API credits).
+# api_backend selects the API-credit CLI. Subscription attempts use the official provider CLI.
+# For Pi, install with npm install -g @mariozechner/pi-coding-agent (or set run --pi-cmd).
+# Pi uses isolated settings and read-only tools. git_readonly requires Git 2.45 or later.
+# Summaries and metadata record backend. Recognized credit_balance_exhausted errors open the monthly circuit.
 [providers.anthropic]
 model = "claude-opus-5-5"
 effort = "medium"
+# api_backend = "pi"   # claude (default) | pi
 
 [providers.openai]
 model = "gpt-6.2-sol"
 effort = "high"
+api_backend = "pi"     # codex (default) | pi
 # billing = "sub-only"

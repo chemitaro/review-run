@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .circuit import is_circuit_open, reset_circuit
-from .config import load_user_config, resolve_secret_value
+from .config import DEFAULT_API_BACKEND, load_user_config, resolve_secret_value
 from .contracts import resolve_contract_dir
 from .pin import pin_documents
 from .runner import RunConfig, execute_review, load_latest_meta
@@ -31,6 +31,17 @@ EPILOG = """Configuration & environment variables (secret values are never print
   REVIEW_RUN_OPENAI_API_KEY         Default OpenAI API-credit key env name (overridable in config.toml)
   REVIEW_CONTRACT_DIR               Override default ~/.agents/libexec/review-contracts
   USE_WORKBENCH_SCRIPT              Override default ~/.agents/skills/use-workbench/scripts/use-workbench
+
+API-credit backend
+  Set [providers.<provider>].api_backend to pi, or use the default (claude for Anthropic,
+  codex for OpenAI). Subscription attempts use the official CLI for the provider.
+  Install Pi with npm install -g @mariozechner/pi-coding-agent and override its executable
+  with run --pi-cmd if needed. Pi uses isolated settings and workspace directories and
+  the selected API key via its environment. The available tools are read, grep, find,
+  ls, and git_readonly. git_readonly requires Git 2.45 or later and disallows lazy fetching.
+  Review summaries and metadata record backend for the selected route and for attempts.
+  Recognized quota errors, including credit_balance_exhausted, open the monthly circuit
+  for that provider and advance to the next candidate.
 
 Exit codes (aligned with validate-review.py):
   0   Review passed, or an unvalidated result was written with --no-validate
@@ -129,6 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--no-validate", action="store_true", help="Skip automatic validate-review.py check")
     sp_run.add_argument("--claude-cmd", default="claude", help="Claude CLI executable (default: claude)")
     sp_run.add_argument("--codex-cmd", default="codex", help="Codex CLI executable (default: codex)")
+    sp_run.add_argument("--pi-cmd", default="pi", help="Pi CLI executable for the Pi API-credit backend (default: pi)")
     sp_run.add_argument("--anthropic-key-env", default=None, help="Override env var name holding Anthropic API-credit key")
     sp_run.add_argument("--openai-key-env", default=None, help="Override env var name holding OpenAI API-credit key")
 
@@ -183,6 +195,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "model": ucfg.provider_models.get("anthropic"),
             "effort": ucfg.provider_efforts.get("anthropic", ucfg.effort),
             "billing": ucfg.provider_billing.get("anthropic", "auto"),
+            "api_backend": ucfg.provider_api_backends.get("anthropic", DEFAULT_API_BACKEND["anthropic"]),
         },
         "openai": {
             "api_key_set": bool(resolve_secret_value(oai_env, ucfg.env_file)),
@@ -192,6 +205,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "model": ucfg.provider_models.get("openai"),
             "effort": ucfg.provider_efforts.get("openai", ucfg.effort),
             "billing": ucfg.provider_billing.get("openai", "auto"),
+            "api_backend": ucfg.provider_api_backends.get("openai", DEFAULT_API_BACKEND["openai"]),
         },
     }
     if args.review_dir:
@@ -262,6 +276,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         provider_models=ucfg.provider_models,
         provider_efforts=ucfg.provider_efforts,
         provider_billing=ucfg.provider_billing,
+        provider_api_backends=ucfg.provider_api_backends,
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,
@@ -271,6 +286,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         validate=not args.no_validate,
         claude_cmd=args.claude_cmd,
         codex_cmd=args.codex_cmd,
+        pi_cmd=args.pi_cmd,
         anthropic_key_env=args.anthropic_key_env or ucfg.anthropic_key_env,
         openai_key_env=args.openai_key_env or ucfg.openai_key_env,
         env_file=ucfg.env_file,

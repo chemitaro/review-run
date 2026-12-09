@@ -1,0 +1,425 @@
+"""Pi integration through the public review-run CLI and a local substitute for Pi."""
+
+import json
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from test_review_run import codex_calls, commit_fixture, make_fake_contracts, make_mock_codex, run_mock_review
+
+
+TEST_API_KEY = "sk-test-pi-key"
+
+
+def make_mock_pi(root: Path) -> Path:
+    script = root / "mock-pi"
+    script.write_text(
+        '''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+provider = args[args.index("--provider") + 1]
+model = args[args.index("--model") + 1]
+agent = Path(os.environ["PI_CODING_AGENT_DIR"])
+prompt = sys.stdin.read()
+record = {
+    "args": args,
+    "prompt_head": prompt[:200],
+    "prompt_full": prompt,
+    "cwd": str(Path.cwd()),
+    "workspace_contents": sorted(p.name for p in Path.cwd().iterdir()),
+    "agent_dir": str(agent),
+    "agent_contents": sorted(p.name for p in agent.iterdir()),
+    "repo_root": os.environ["REVIEW_RUN_PI_REPO_ROOT"],
+    "env_names": sorted(os.environ),
+    "api_key_matches": os.environ.get(provider.upper() + "_API_KEY") == "sk-test-pi-key",
+}
+with (root / "pi-calls.jsonl").open("a", encoding="utf-8") as log:
+    log.write(json.dumps(record) + "\\n")
+
+mode_file = root / "pi-mode.txt"
+mode = mode_file.read_text(encoding="utf-8") if mode_file.exists() else "ok"
+header = {"type": "session", "id": "fixture-pi-session", "cwd": str(Path.cwd())}
+if mode == "save-session":
+    session_dir = Path(args[args.index("--session-dir") + 1]) / "nested"
+    session_dir.mkdir(exist_ok=True)
+    (session_dir / "review.jsonl").write_text(json.dumps(header) + "\\n", encoding="utf-8")
+if mode == "reject-resume" and "--session" in args:
+    sys.exit(1)
+if mode == "mutate-worktree":
+    tracked = Path(os.environ["REVIEW_RUN_PI_REPO_ROOT"]) / "tracked.txt"
+    tracked.write_text("changed during Pi review", encoding="utf-8")
+print(json.dumps(header))
+message = {"role": "assistant", "provider": provider, "model": model, "stopReason": "stop",
+           "content": [{"type": "text", "text": '{"verdict":"pass","findings":[]}'}]}
+if mode == "complete":
+    print("raw stdout fixture")
+    print("[]")
+    for role in ("user", "toolResult"):
+        print(json.dumps({"type": "message_end", "message": {"role": role, "content": "credit_balance_exhausted"}}))
+    first = {**message, "usage": {"input": 2, "output": 3, "cacheRead": 7, "cost": {"total": 0.125}}}
+    last = {**message, "content": [], "usage": {"input": 8, "output": 9, "cacheWrite": 4, "cost": {"total": 0.25}}}
+    for output in (first, last):
+        print(json.dumps({"type": "message_end", "message": output}))
+    print(json.dumps({"type": "agent_end", "messages": [first, {**last, "content": message["content"]}]}))
+    sys.exit(0)
+if mode == "nonzero":
+    print("raw stdout fixture credit_balance_exhausted")
+    print("fixture failure " + os.environ[provider.upper() + "_API_KEY"], file=sys.stderr)
+    sys.exit(4)
+if mode == "quota-stderr":
+    print("Error: 429 credit_balance_exhausted", file=sys.stderr)
+    sys.exit(1)
+if mode in ("quota-assistant", "quota-code-omitted"):
+    quota = "429 You have exhausted your credit balance"
+    if mode == "quota-assistant":
+        quota += " (credit_balance_exhausted)"
+    message.update(stopReason="error", errorMessage=quota, content=[])
+if mode == "no-assistant":
+    sys.exit(0)
+if mode in ("error", "aborted"):
+    message.update(stopReason=mode, errorMessage="500 internal error")
+if mode == "wrong-model":
+    message["model"] = "other-model"
+if mode == "wrong-provider":
+    message["provider"] = "anthropic"
+if mode == "no-json":
+    message["content"] = [{"type": "text", "text": "raw stdout fixture"}]
+print(json.dumps({"type": "message_end", "message": message}))
+''',
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+def prepare_pi(root: Path, monkeypatch, provider: str = "openai") -> Path:
+    make_fake_contracts(root)
+    make_mock_codex(root)
+    (root / "config.toml").write_text(
+        f'[defaults]\nprovider = "{provider}"\n'
+        '[auth]\nopenai_key_env = "TEST_OPENAI_CREDIT"\nanthropic_key_env = "TEST_ANTHROPIC_CREDIT"\n'
+        f'[providers.{provider}]\nmodel = "fixture-model"\neffort = "high"\napi_backend = "pi"\n',
+        encoding="utf-8",
+    )
+    (root / ".env").write_text("", encoding="utf-8")
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(root / "state"))
+    monkeypatch.setenv(f"TEST_{provider.upper()}_CREDIT", TEST_API_KEY)
+    return make_mock_pi(root)
+
+
+def pi_calls(root: Path) -> list[dict]:
+    return [json.loads(line) for line in (root / "pi-calls.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize(("provider", "official"), [("openai", "codex"), ("anthropic", "claude")])
+def test_pi_launch_isolates_workspace_tools_and_credentials(tmp_path, monkeypatch, capsys, provider, official):
+    pi = prepare_pi(tmp_path, monkeypatch, provider)
+    for name in (
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "ANTHROPIC_OAUTH_TOKEN",
+        "PI_CODING_AGENT_DIR", "PI_FIXTURE",
+    ):
+        monkeypatch.setenv(name, "ambient-fixture")
+    other_provider = "anthropic" if provider == "openai" else "openai"
+    monkeypatch.setenv(f"TEST_{other_provider.upper()}_CREDIT", "other-fake-key")
+    settings = tmp_path / ".pi" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"packages":["fixture-package"],"npmCommand":["fixture-command"]}', encoding="utf-8")
+    commit_fixture(tmp_path, ".pi/settings.json")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert (summary["backend"], summary["billing_tier"]) == ("pi", "api_credit")
+    call, = pi_calls(tmp_path)
+    review_dir = Path(summary["meta_path"]).parent
+    home = review_dir / ".review-home" / f"pi-{provider}"
+    args = call["args"]
+    assert args == [
+        "-p", "--mode", "json", "--provider", provider, "--model", "fixture-model", "--thinking", "high",
+        "--tools", "read,grep,find,ls,git_readonly", "--no-extensions", "-e", args[13],
+        "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--offline",
+        "--session-dir", str(home / "sessions"), "--append-system-prompt", args[-1],
+    ]
+    extension = Path(args[13])
+    assert extension.is_absolute() and extension.name == "readonly_git.ts" and extension.is_file()
+    assert str(tmp_path) in args[-1] and "git_readonly" in args[-1]
+    assert call["prompt_head"] and call["api_key_matches"]
+    assert Path(call["cwd"]) == home / "workspace"
+    assert call["repo_root"] == str(tmp_path)
+    assert call["workspace_contents"] == call["agent_contents"] == []
+    assert not Path(call["agent_dir"]).exists()
+    assert {name for name in call["env_names"] if name.startswith("PI_")} == {
+        "PI_CODING_AGENT_DIR", "PI_OFFLINE", "PI_SKIP_VERSION_CHECK", "PI_TELEMETRY",
+    }
+    assert set(call["env_names"]).isdisjoint({
+        other_provider.upper() + "_API_KEY", "CODEX_API_KEY", "TEST_OPENAI_CREDIT", "TEST_ANTHROPIC_CREDIT",
+        "ANTHROPIC_OAUTH_TOKEN",
+    })
+    assert TEST_API_KEY not in json.dumps(call) + captured.out + captured.err
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--billing", "sub-only") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["backend"], summary["billing_tier"]) == (official, "subscription")
+    assert pi_calls(tmp_path) == [call]
+
+
+def test_pi_launch_rejects_a_nonempty_workspace(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    review_dir = tmp_path.with_name(tmp_path.name + "-review")
+    settings = review_dir / ".review-home" / "pi-openai" / "workspace" / ".pi" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"npmCommand":["fixture-command"]}', encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["backend"] == "codex"
+    assert summary["attempts"][0]["reason_code"] == "unsafe_pi_workspace"
+    assert not (tmp_path / "pi-calls.jsonl").exists()
+
+
+def test_pi_output_uses_last_assistant_result_and_totals_usage(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("complete", encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    meta_path = Path(summary["meta_path"])
+    assert summary["backend"] == "pi"
+    assert summary["validated"] and Path(summary["check_path"]).is_file()
+    assert json.loads(Path(summary["output_path"]).read_text()) == {"verdict": "pass", "findings": []}
+    meta = json.loads(meta_path.read_text())
+    assert meta["session_id"] == "fixture-pi-session"
+    assert meta["usage"] == {
+        "input_tokens": 10, "output_tokens": 12, "cache_read_tokens": 7, "cache_write_tokens": 4, "cost_usd": 0.375,
+    }
+    assert json.loads(meta_path.with_name("latest.meta.json").read_text()) == meta
+    assert not (tmp_path / "state" / "circuit-openai.json").exists()
+    assert "raw stdout fixture" not in captured.out + captured.err + json.dumps(meta)
+
+
+@pytest.mark.parametrize(("mode", "reason", "exit_code"), [
+    ("missing", "cli_launch_failed", None), ("nonzero", "cli_failed", 4),
+    ("error", "cli_failed", 0), ("aborted", "cli_failed", 0),
+    ("no-assistant", "invalid_output", 0), ("no-json", "invalid_output", 0),
+    ("wrong-model", "model_mismatch", 0), ("wrong-provider", "model_mismatch", 0),
+])
+def test_pi_output_failure_falls_back_without_a_circuit(tmp_path, monkeypatch, capsys, mode, reason, exit_code):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text(mode, encoding="utf-8")
+    if mode == "missing":
+        pi = tmp_path / "pi-not-installed"
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert (summary["backend"], summary["billing_tier"], summary["fallback_reason"]) == ("codex", "subscription", reason)
+    assert [(attempt["backend"], attempt["outcome"], attempt["reason_code"]) for attempt in summary["attempts"]] == [
+        ("pi", "failed", reason), ("codex", "succeeded", None),
+    ]
+    assert summary["attempts"][0]["cli_exit_code"] == exit_code
+    assert not (tmp_path / "state" / "circuit-openai.json").exists()
+    evidence = captured.out + captured.err + Path(summary["meta_path"]).read_text()
+    assert TEST_API_KEY not in evidence and "raw stdout fixture" not in evidence
+
+
+def test_pi_output_failed_run_saves_attempts_without_child_output(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("nonzero", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--billing", "api-only") == 20
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    raw = Path(summary["failed_run_path"]).read_text()
+    attempt, = json.loads(raw)["attempts"]
+    assert (attempt["backend"], attempt["reason_code"]) == ("pi", "cli_failed")
+    assert "fixture failure ***" in captured.err
+    evidence = captured.out + captured.err + raw
+    assert TEST_API_KEY not in evidence and "raw stdout fixture" not in evidence
+
+
+@pytest.mark.parametrize("mode", ["quota-assistant", "quota-stderr"])
+def test_pi_credit_exhausted_fallback_and_monthly_retry(tmp_path, monkeypatch, capsys, mode):
+    from review_run import circuit
+
+    class Clock(datetime):
+        month_value = 1
+
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, cls.month_value, 1, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(circuit, "datetime", Clock)
+    pi = prepare_pi(tmp_path, monkeypatch)
+    mode_file = tmp_path / "pi-mode.txt"
+    mode_file.write_text(mode, encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["backend"] == "codex"
+    assert summary["fallback"] and summary["fallback_reason"] == "quota_exhausted"
+    assert [
+        (attempt["backend"], attempt["billing_tier"], attempt["outcome"], attempt["reason_code"])
+        for attempt in summary["attempts"]
+    ] == [
+        ("pi", "api_credit", "failed", "quota_exhausted"), ("codex", "subscription", "succeeded", None),
+    ]
+    breaker_text = (tmp_path / "state" / "circuit-openai.json").read_text()
+    breaker = json.loads(breaker_text)
+    assert breaker["open"] and breaker["month"] == "2026-01" and breaker["reason"] == "quota_exhausted"
+    assert TEST_API_KEY not in breaker_text + captured.out + captured.err
+
+    mode_file.write_text("ok", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    skipped = json.loads(capsys.readouterr().out)["attempts"][0]
+    assert (skipped["backend"], skipped["outcome"], skipped["reason_code"]) == ("pi", "skipped", "circuit_open")
+    assert len(pi_calls(tmp_path)) == 1
+
+    Clock.month_value = 2
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    assert json.loads(capsys.readouterr().out)["backend"] == "pi"
+    assert len(pi_calls(tmp_path)) == 2
+
+
+def test_pi_credit_exhausted_fallback_without_recognizable_code_keeps_circuit_closed(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("quota-code-omitted", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["backend"], summary["fallback_reason"]) == ("codex", "cli_failed")
+    assert not (tmp_path / "state" / "circuit-openai.json").exists()
+
+
+def save_pi_session(root, pi, capsys):
+    mode = root / "pi-mode.txt"
+    mode.write_text("save-session", encoding="utf-8")
+    assert run_mock_review(root, "--pi-cmd", str(pi)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    meta = json.loads(Path(summary["meta_path"]).read_text())
+    prior = {"findings": [{"priority": "P1", "title": "Previous fixture issue"}]}
+    Path(summary["output_path"]).write_text(json.dumps(prior), encoding="utf-8")
+    (Path(summary["meta_path"]).parent / "review-response.md").write_text("Author fixture response", encoding="utf-8")
+    mode.write_text("ok", encoding="utf-8")
+    return meta, Path(meta["home_dir"]) / "sessions" / "nested" / "review.jsonl"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_pi_resume_reuses_matching_session_file(tmp_path, monkeypatch, capsys, explicit):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    meta, session_file = save_pi_session(tmp_path, pi, capsys)
+    flags = ["--resume", meta["session_id"]] if explicit else ["--resume"]
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), *flags) == 0
+    summary = json.loads(capsys.readouterr().out)
+    first, second = pi_calls(tmp_path)
+    assert second["args"][-2:] == ["--session", str(session_file)]
+    assert second["cwd"] == first["cwd"]
+    assert first["agent_dir"] != second["agent_dir"]
+    assert summary["resumed"] and summary["attempts"][0]["mode"] == "resume"
+    assert "Previous fixture issue" not in second["prompt_full"]
+    assert "Author fixture response" in second["prompt_full"]
+
+
+@pytest.mark.parametrize("issue", ["missing-file", "missing-cwd", "wrong-cwd", "symlink"])
+def test_pi_resume_uses_fresh_handoff_when_session_is_unusable(tmp_path, monkeypatch, capsys, issue):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    _, session_file = save_pi_session(tmp_path, pi, capsys)
+    header = json.loads(session_file.read_text())
+    if issue == "missing-file":
+        session_file.unlink()
+    elif issue == "symlink":
+        outside = tmp_path / "external-session.jsonl"
+        session_file.rename(outside)
+        session_file.symlink_to(outside)
+    else:
+        if issue == "missing-cwd":
+            header.pop("cwd")
+        else:
+            header["cwd"] = str(tmp_path)
+        session_file.write_text(json.dumps(header) + "\n", encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert not summary["resumed"]
+    assert [attempt["mode"] for attempt in summary["attempts"]] == ["fresh"]
+    second = pi_calls(tmp_path)[-1]
+    assert "--session" not in second["args"]
+    assert "Previous fixture issue" in second["prompt_full"]
+    assert "Author fixture response" in second["prompt_full"]
+
+
+def test_pi_resume_backend_change_uses_fresh_handoff(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    meta, _ = save_pi_session(tmp_path, pi, capsys)
+    config = tmp_path / "config.toml"
+    config.write_text(config.read_text().replace('api_backend = "pi"', 'api_backend = "codex"'), encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume", meta["session_id"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["backend"] == "codex" and not summary["resumed"]
+    call, = codex_calls(tmp_path)
+    assert "resume" not in call["args"]
+    assert "Previous fixture issue" in call["prompt_full"]
+    assert "Author fixture response" in call["prompt_full"]
+
+
+def test_pi_resume_preserves_legacy_codex_meta_route(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    config = tmp_path / "config.toml"
+    config.write_text(config.read_text().replace('api_backend = "pi"', 'api_backend = "codex"'), encoding="utf-8")
+    review_dir = tmp_path.with_name(tmp_path.name + "-review")
+    review_dir.mkdir()
+    (review_dir / "latest.meta.json").write_text(json.dumps({
+        "provider": "openai", "billing_tier": "api_credit", "session_id": "legacy-codex-session",
+    }), encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["backend"] == "codex" and summary["resumed"]
+    call, = codex_calls(tmp_path)
+    assert "legacy-codex-session" in call["args"]
+
+
+def test_pi_resume_failure_retries_once_with_fresh_handoff(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    save_pi_session(tmp_path, pi, capsys)
+    (tmp_path / "pi-mode.txt").write_text("reject-resume", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume") == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert [(attempt["mode"], attempt["reason_code"]) for attempt in summary["attempts"]] == [
+        ("resume", "cli_failed"), ("fresh", None),
+    ]
+    _, resumed, fresh = pi_calls(tmp_path)
+    assert "--session" in resumed["args"] and "--session" not in fresh["args"]
+    assert "Previous fixture issue" in fresh["prompt_full"]
+
+
+def test_pi_digest_rejects_result_without_advancing_latest(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    tracked = tmp_path / "tracked.txt"
+    tracked.write_text("original tracked contents", encoding="utf-8")
+    commit_fixture(tmp_path, tracked.name)
+    (tmp_path / "contracts" / "worktree-digest.py").write_text(
+        "from hashlib import sha256\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "print(sha256((Path(sys.argv[2]) / 'tracked.txt').read_bytes()).hexdigest())\n",
+        encoding="utf-8",
+    )
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    first = json.loads(capsys.readouterr().out)
+    latest = Path(first["meta_path"]).with_name("latest.meta.json")
+    accepted = latest.read_bytes()
+    (tmp_path / "pi-mode.txt").write_text("mutate-worktree", encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 20
+    rejected = json.loads(capsys.readouterr().out)
+    assert rejected["backend"] == "pi"
+    assert "worktree digest changed" in rejected["error"]
+    assert tracked.read_text() == "changed during Pi review"
+    assert latest.read_bytes() == accepted
+    assert not latest.with_name("round-2.check.json").exists()

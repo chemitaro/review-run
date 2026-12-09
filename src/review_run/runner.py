@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -18,12 +19,15 @@ from typing import Any, NoReturn
 from uuid import uuid4
 
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
-from .config import resolve_secret_value
+from .config import DEFAULT_API_BACKEND, resolve_secret_value
 from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
 from .spec_loader import (
     BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, binding_record, campaign_documents,
     git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section, worktree_head,
 )
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+PI_EXTENSION_PATH = PACKAGE_ROOT / "pi_extensions" / "readonly_git.ts"
 
 
 @dataclass
@@ -55,7 +59,9 @@ class RunConfig:
     env_file: Path | None = None
     inline_limit_bytes: int = 120_000
     provider_billing: dict[str, str] = field(default_factory=dict)
+    provider_api_backends: dict[str, str] = field(default_factory=dict)
     no_response_note: bool = False
+    pi_cmd: str = "pi"
 
 
 @dataclass(frozen=True)
@@ -64,11 +70,13 @@ class Candidate:
     billing_tier: str
     model: str | None
     effort: str
+    backend: str
     skip_reason: str | None = None
 
     def record(self, mode: str | None, outcome: str, reason: str | None, exit_code: int | None) -> dict[str, Any]:
         return {
-            "provider": self.provider, "billing_tier": self.billing_tier, "model": self.model, "effort": self.effort,
+            "provider": self.provider, "backend": self.backend, "billing_tier": self.billing_tier,
+            "model": self.model, "effort": self.effort,
             "mode": mode, "outcome": outcome, "reason_code": reason, "cli_exit_code": exit_code,
         }
 
@@ -559,6 +567,132 @@ def _invoke_openai(
     )
 
 
+def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -> dict[str, str]:
+    # Pi gives this OAuth token precedence over ANTHROPIC_API_KEY.
+    credential_names = {
+        "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY",
+        cfg.anthropic_key_env, cfg.openai_key_env,
+    }
+    env = {
+        name: value for name, value in os.environ.items()
+        if name not in credential_names and not name.startswith("PI_")
+    }
+    env.update({
+        "PI_CODING_AGENT_DIR": str(agent_dir),
+        "PI_OFFLINE": "1",
+        "PI_SKIP_VERSION_CHECK": "1",
+        "PI_TELEMETRY": "0",
+        "REVIEW_RUN_PI_REPO_ROOT": str(cfg.repo_root.resolve()),
+        f"{provider.upper()}_API_KEY": api_key,
+    })
+    return env
+
+
+@dataclass
+class PiRun:
+    session_id: str | None = None
+    final: dict[str, Any] | None = None
+    usage: dict[str, int | float] = field(default_factory=dict)
+
+
+def parse_pi_events(stdout: str) -> PiRun:
+    run = PiRun()
+    for line in stdout.split("\n"):
+        try:
+            event = json.loads(line, parse_constant=_reject_json_constant)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        event_type = event.get("type")
+        if event_type == "session" and run.session_id is None and isinstance(event.get("id"), str):
+            run.session_id = event["id"]
+        elif event_type == "message_end":
+            message = event.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                run.final = message
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    cost = usage.get("cost")
+                    for key, value in {
+                        "input_tokens": usage.get("input"), "output_tokens": usage.get("output"),
+                        "cache_read_tokens": usage.get("cacheRead"), "cache_write_tokens": usage.get("cacheWrite"),
+                        "cost_usd": cost.get("total") if isinstance(cost, dict) else None,
+                    }.items():
+                        if type(value) is int or (type(value) is float and math.isfinite(value)):
+                            run.usage[key] = run.usage.get(key, 0) + value
+        elif event_type == "agent_end" and isinstance(event.get("messages"), list):
+            for message in reversed(event["messages"]):
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    run.final = message
+                    break
+    return run
+
+
+def pi_home(cfg: RunConfig, provider: str) -> Path:
+    return cfg.review_dir / ".review-home" / f"pi-{provider}"
+
+
+def _invoke_pi(
+    cfg: RunConfig, candidate: Candidate, api_key: str, prompt: str, session_file: Path | None,
+) -> InvokeResult:
+    home = pi_home(cfg, candidate.provider)
+    workspace = home / "workspace"
+    sessions = home / "sessions"
+    try:
+        if any(path.resolve() != path for path in (workspace, sessions)):
+            return InvokeResult(reason_code="unsafe_pi_workspace")
+        workspace.mkdir(parents=True, exist_ok=True)
+        if any(workspace.iterdir()):
+            return InvokeResult(reason_code="unsafe_pi_workspace")
+        sessions.mkdir(exist_ok=True)
+        system_prompt = load_prompt_file("pi-readonly.md")
+        cmd = [
+            cfg.pi_cmd, "-p", "--mode", "json",
+            "--provider", candidate.provider, "--model", candidate.model, "--thinking", candidate.effort,
+            "--tools", "read,grep,find,ls,git_readonly", "--no-extensions", "-e", str(PI_EXTENSION_PATH),
+            "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--offline",
+            "--session-dir", str(sessions), "--append-system-prompt",
+            system_prompt.replace("{repo_root}", str(cfg.repo_root.resolve())),
+        ]
+        if session_file is not None:
+            cmd.extend(["--session", str(session_file)])
+        with tempfile.TemporaryDirectory(prefix="review-run-pi-agent-") as agent_dir:
+            proc = subprocess.run(
+                cmd, input=prompt, cwd=workspace, env=build_pi_env(cfg, candidate.provider, api_key, Path(agent_dir)),
+                capture_output=True, encoding="utf-8", errors="replace", check=False,
+            )
+    except (OSError, RuntimeError) as exc:
+        return InvokeResult(reason_code="cli_launch_failed", detail=str(exc))
+    run = parse_pi_events(proc.stdout)
+    final = run.final
+    error_text = final.get("errorMessage") if final is not None else None
+    error_text = error_text if isinstance(error_text, str) else ""
+    if proc.returncode or (final is not None and final.get("stopReason") in ("error", "aborted")):
+        reason = "quota_exhausted" if is_quota_exhausted_error(proc.stderr + "\n" + error_text) else "cli_failed"
+        return InvokeResult(reason_code=reason, cli_exit_code=proc.returncode, detail=error_text or proc.stderr)
+    if final is None:
+        return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail="no final assistant message")
+
+    model, provider = final.get("model"), final.get("provider")
+    if ((isinstance(model, str) and model != candidate.model)
+        or (isinstance(provider, str) and provider != candidate.provider)):
+        return InvokeResult(
+            reason_code="model_mismatch", cli_exit_code=0,
+            detail=f"requested {candidate.provider}/{candidate.model}, received {provider}/{model}",
+        )
+
+    content = final.get("content")
+    text = "\n".join(
+        part["text"] for part in content if isinstance(part, dict)
+        and part.get("type") == "text" and isinstance(part.get("text"), str)
+    ) if isinstance(content, list) else ""
+    payload = _extract_json_object(text)
+    if payload is None:
+        return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail="no JSON object in final assistant text")
+    return InvokeResult(payload=payload, session_id=run.session_id, usage=run.usage, home_dir=str(home), cli_exit_code=0)
+
+
 def find_session_meta(review_dir: Path, session_id: str) -> dict[str, Any]:
     def round_number(path: Path) -> int:
         match = re.fullmatch(r"round-(\d+)\.meta\.json", path.name)
@@ -572,18 +706,48 @@ def find_session_meta(review_dir: Path, session_id: str) -> dict[str, Any]:
     return {}
 
 
+def find_pi_session_file(session_dir: Path, session_id: str) -> Path | None:
+    try:
+        if session_dir.resolve() != session_dir:
+            return None
+        candidates = sorted(session_dir.rglob("*.jsonl"))
+    except (OSError, RuntimeError):
+        return None
+    # Pi reuses the header's cwd when opening a session. Keep its settings lookup in the isolated workspace.
+    workspace = str(session_dir.with_name("workspace"))
+    for path in candidates:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open(encoding="utf-8") as stream:
+                header = json.loads(stream.readline(), parse_constant=_reject_json_constant)
+        except (OSError, ValueError):
+            continue
+        if (isinstance(header, dict) and header.get("type") == "session"
+            and header.get("id") == session_id and header.get("cwd") == workspace):
+            return path
+    return None
+
+
+def route_of(meta: dict[str, Any]) -> tuple[Any, Any, Any]:
+    provider = meta.get("provider")
+    legacy_backend = DEFAULT_API_BACKEND.get(provider) if isinstance(provider, str) else None
+    return provider, meta.get("billing_tier"), meta.get("backend", legacy_backend)
+
+
 def resolve_resume(
     cfg: RunConfig, prev_meta: dict[str, Any], candidate: Candidate, explicit_owner: tuple[str, str] | None,
 ) -> str | None:
     if not cfg.resume_target:
         return None
-    route = (candidate.provider, candidate.billing_tier)
+    route = (candidate.provider, candidate.billing_tier, candidate.backend)
+    previous_route = route_of(prev_meta)
     if cfg.resume_target == "latest":
-        if route == (prev_meta.get("provider"), prev_meta.get("billing_tier")):
+        if route == previous_route:
             session_id = prev_meta.get("session_id")
             return str(session_id) if session_id else None
         return None
-    if explicit_owner is None or route == explicit_owner:
+    if explicit_owner is None or route == previous_route:
         return cfg.resume_target
     return None
 
@@ -603,6 +767,13 @@ def allowed_tiers(cfg: RunConfig, provider: str) -> list[str]:
 
 def permitted_providers(cfg: RunConfig) -> list[str]:
     return ["anthropic", "openai"] if cfg.provider == "auto" else [cfg.provider]
+
+
+def backend_for(cfg: RunConfig, provider: str, tier: str) -> str:
+    default = DEFAULT_API_BACKEND[provider]
+    if tier == "subscription":
+        return default
+    return cfg.provider_api_backends.get(provider, default)
 
 
 def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str, str]) -> list[Candidate]:
@@ -630,7 +801,7 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
                     reason = "missing_api_key"
                 elif is_circuit_open(provider)[0]:
                     reason = "circuit_open"
-            candidates.append(Candidate(provider, tier, model, efforts[provider], reason))
+            candidates.append(Candidate(provider, tier, model, efforts[provider], backend_for(cfg, provider, tier), reason))
     return candidates
 
 
@@ -761,7 +932,10 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         provider, tier = candidate.provider, candidate.billing_tier
         resume_sid = resolve_resume(cfg, prev_meta, candidate, explicit_owner)
         wanted_resume = resume_sid is not None
-        can_resume = wanted_resume
+        pi_session = None
+        if resume_sid is not None and candidate.backend == "pi":
+            pi_session = find_pi_session_file(pi_home(cfg, provider) / "sessions", resume_sid)
+        can_resume = wanted_resume and (candidate.backend != "pi" or pi_session is not None)
         mode = "resume" if can_resume else "fresh"
         while True:
             include_prior = not can_resume and bool(prev_meta) and (bool(cfg.resume_target) or cfg.with_prior)
@@ -780,10 +954,12 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                     file=sys.stderr,
                 )
                 response_note_logged = True
-            if provider == "anthropic":
+            if candidate.backend == "claude":
                 result = _invoke_anthropic(cfg, candidate, api_keys[provider], prompt, schema_text, resume_sid)
-            else:
+            elif candidate.backend == "codex":
                 result = _invoke_openai(cfg, candidate, api_keys[provider], prompt, resume_sid)
+            else:
+                result = _invoke_pi(cfg, candidate, api_keys[provider], prompt, pi_session)
             attempts.append(candidate.record(
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,
@@ -796,6 +972,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 break
             can_resume = False
             resume_sid = None
+            pi_session = None
             mode = "fresh"
 
         if result.payload is not None:
@@ -828,6 +1005,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         )
     route_summary = {
         "provider": chosen.provider,
+        "backend": chosen.backend,
         "billing_tier": chosen.billing_tier,
         "model": chosen.model,
         "effort": chosen.effort,

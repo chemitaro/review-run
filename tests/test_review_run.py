@@ -52,6 +52,10 @@ if mode == "quota_fail_api" and rec["has_api_key"]:
     sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
     sys.exit(1)
 
+if mode.lower() == "credit_balance_exhausted" and rec["has_api_key"]:
+    sys.stderr.write("Error: 429 " + json.dumps({{"code": mode}}) + "\\n")
+    sys.exit(1)
+
 if mode == "mutate-before-fallback":
     changes = Path({str(mode_file.with_name('mutations.json'))!r})
     for path, new_contents in json.loads(changes.read_text(encoding="utf-8")).items():
@@ -166,6 +170,9 @@ with (root / "codex.jsonl").open("a", encoding="utf-8") as log:
                           "openai_api_key": os.environ.get("OPENAI_API_KEY")}) + "\\n")
 mode_file = root / "codex-mode.txt"
 mode = mode_file.read_text(encoding="utf-8") if mode_file.exists() else "ok"
+if mode.lower() == "credit_balance_exhausted" and os.environ.get("OPENAI_API_KEY"):
+    sys.stderr.write("Error: 429 " + json.dumps({"code": mode}) + "\\n")
+    sys.exit(1)
 if mode != "resume-stale" or "resume" in args:
     Path(args[args.index("-o") + 1]).write_text('{"verdict":"pass","findings":[]}', encoding="utf-8")
 if mode == "resume-stale" and "resume" in args:
@@ -319,6 +326,49 @@ def test_status_shows_provider_billing(tmp_path, capsys, monkeypatch):
     assert (status["anthropic"]["billing"], status["openai"]["billing"]) == ("auto", "sub-only")
 
 
+@pytest.mark.parametrize(("openai_config", "openai_backend"), [("", "codex"), ('api_backend = "pi"\n', "pi")])
+def test_status_shows_api_backend(tmp_path, capsys, monkeypatch, openai_config, openai_backend):
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path))
+    write_models(tmp_path, openai_config)
+    assert main(["status", "--config", str(tmp_path / "config.toml"), "--env-file", str(tmp_path / ".env")]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert (status["anthropic"]["api_backend"], status["openai"]["api_backend"]) == ("claude", openai_backend)
+
+
+@pytest.mark.parametrize(("provider", "value"), [("anthropic", '"codex"'), ("openai", "123")])
+def test_invalid_api_backend_stops_before_launch(tmp_path, capsys, provider, value):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    config = tmp_path / "config.toml"
+    config.write_text(f'[providers.{provider}]\nmodel = "test"\napi_backend = {value}\n', encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--provider", provider) == 64
+    assert f"providers.{provider}.api_backend" in json.loads(capsys.readouterr().out)["error"]
+    assert not (tmp_path / "calls.jsonl").exists()
+    assert codex_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize(("provider", "backend"), [("anthropic", "claude"), ("openai", "codex")])
+@pytest.mark.parametrize(("billing", "tier"), [("api-only", "api_credit"), ("sub-only", "subscription")])
+def test_api_backend_is_recorded_for_the_official_route(tmp_path, capsys, monkeypatch, provider, backend, billing, tier):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    config = tmp_path / "config.toml"
+    override = 'api_backend = "pi"\n' if billing == "sub-only" else ""
+    config.write_text(f'[providers.{provider}]\nmodel = "test"\n{override}', encoding="utf-8")
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv(f"REVIEW_RUN_{provider.upper()}_API_KEY", "mock-key")
+
+    assert run_mock_review(tmp_path, "--provider", provider, "--billing", billing) == 0
+    summary = json.loads(capsys.readouterr().out)
+    meta_path = Path(summary["meta_path"])
+    for data in (summary, json.loads(meta_path.read_text()), json.loads(meta_path.with_name("latest.meta.json").read_text())):
+        assert data["backend"] == backend
+        assert [(attempt["backend"], attempt["billing_tier"]) for attempt in data["attempts"]] == [(backend, tier)]
+    calls = tmp_path / {"claude": "calls.jsonl", "codex": "codex.jsonl"}[backend]
+    assert json.loads(calls.read_text())["has_api_key"] is (tier == "api_credit")
+
+
 def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys, monkeypatch):
     make_fake_contracts(tmp_path)
     make_mock_codex(tmp_path)
@@ -336,7 +386,7 @@ def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys
     summary = json.loads(capsys.readouterr().out)
     assert summary["provider"] == "openai"
     assert summary["attempts"][0] == {
-        "provider": "anthropic", "billing_tier": "subscription", "model": None, "effort": "medium",
+        "provider": "anthropic", "backend": "claude", "billing_tier": "subscription", "model": None, "effort": "medium",
         "mode": None, "outcome": "skipped", "reason_code": "missing_model", "cli_exit_code": None,
     }
     assert not (tmp_path / "calls.jsonl").exists()
@@ -486,6 +536,36 @@ def test_resume_launch_failure_is_recorded_before_fresh_success(tmp_path, capsys
     assert [(a["mode"], a["outcome"], a["reason_code"], a["cli_exit_code"]) for a in summary["attempts"]] == [
         ("resume", "failed", "cli_launch_failed", None), ("fresh", "succeeded", None, 0),
     ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "key_env", "mode_file"),
+    [
+        ("anthropic", "REVIEW_RUN_ANTHROPIC_API_KEY", "mode.txt"),
+        ("openai", "REVIEW_RUN_OPENAI_API_KEY", "codex-mode.txt"),
+    ],
+)
+@pytest.mark.parametrize("code", ["credit_balance_exhausted", "CREDIT_BALANCE_EXHAUSTED"])
+def test_credit_balance_opens_provider_circuit(tmp_path, capsys, monkeypatch, provider, key_env, mode_file, code):
+    make_fake_contracts(tmp_path)
+    make_mock_codex(tmp_path)
+    write_models(tmp_path)
+    state = tmp_path / "state"
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(state))
+    monkeypatch.setenv(key_env, "mock-key")
+    (tmp_path / mode_file).write_text(code, encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--provider", provider) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["fallback_reason"] == "quota_exhausted"
+    assert [
+        (attempt["billing_tier"], attempt["outcome"], attempt["reason_code"])
+        for attempt in summary["attempts"]
+    ] == [
+        ("api_credit", "failed", "quota_exhausted"),
+        ("subscription", "succeeded", None),
+    ]
+    assert json.loads((state / f"circuit-{provider}.json").read_text(encoding="utf-8"))["open"] is True
 
 
 def test_quota_fallback_is_visible_in_stdout_stderr_and_meta(tmp_path, capsys, monkeypatch):
@@ -885,7 +965,7 @@ def test_anthropic_requires_structured_output(tmp_path, capsys):
     assert run_mock_review(tmp_path, "--provider", "anthropic", "--billing", "sub-only", "--model", "test") == 20
     attempts = json.loads(capsys.readouterr().out)["attempts"]
     assert attempts == [{
-        "provider": "anthropic", "billing_tier": "subscription", "model": "test",
+        "provider": "anthropic", "backend": "claude", "billing_tier": "subscription", "model": "test",
         "effort": "medium", "mode": "fresh", "outcome": "failed",
         "reason_code": "missing_structured_output", "cli_exit_code": 0,
     }]
@@ -1440,9 +1520,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.2.0"
+    assert capsys.readouterr().out.strip() == "review-run 0.3.0"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.2.0"
+    assert metadata["project"]["version"] == "0.3.0"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
@@ -1456,6 +1536,17 @@ def test_release_help_explains_spec_inputs_and_outputs(capsys):
     for text in ("packet_version 2", "authority_paths", "review-run pin",
                  "exit 64", "--no-response-note", "round-<n>.check.json", "original contract"):
         assert text in help_text
+
+
+def test_release_help_explains_pi_api_backend(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", "--help"])
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    for text in ("api_backend", "--pi-cmd", "git_readonly", "Git 2.45", "credit_balance_exhausted", "attempts"):
+        assert text in help_text
+    example = tomllib.loads((SRC_DIR.parent / "config.example.toml").read_text(encoding="utf-8"))
+    assert example["providers"]["openai"]["api_backend"] == "pi"
 
 
 def test_release_readme_explains_spec_inputs_and_outputs():
