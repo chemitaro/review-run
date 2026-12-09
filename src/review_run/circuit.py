@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 QUOTA_PATTERNS = (
+    "credit_balance_exhausted",
     "insufficient_quota",
     "credit balance is too low",
     "exceeded your current quota",
