@@ -41,6 +41,8 @@ ID: "pi-api-backend"
 ## コードレビュー
 
 ## 最終品質ゲート
+- 合格（attempt 1、2026-12-09）。合格したコミット `4b4bf657cc2f9c3898d007b71b4cd3a5af3dcf44`（範囲 `a6c6d550a591c782267a99a8e7a2f7655b030616..4b4bf657`）。`review-run 0.2.0` `--kind quality-gate`、Opus 5.5 / medium（anthropic、subscription。API の枠は `circuit_open` で飛ばした）。観点は functional-correctness・requirements-closure・test-adequacy・security-baseline・compatibility-regression。結果 `.workbench/final-quality-gate/pi-api-backend/attempts/01/review.json`、検証 `review.check.json`（`status: pass`、`valid: true`、網羅完了）、meta `review.meta.json`。P0 0・P1 0・P2 0・P3 0。
+- 全テスト（同コミット）: `uvx pytest -q tests` 173件合格、`ruff check src tests` 合格、`node --test tests/pi_extensions/` 9件合格、`uv build --wheel --out-dir .workbench/build` 成功（拡張の入口・core・Pi 用プロンプトの同梱を確認）。manifest `.workbench/final-quality-gate/pi-api-backend/attempts/01/tests/manifest.json`、closure `.workbench/final-quality-gate/pi-api-backend/closure.md`。
 
 ## 逸脱と判断
 
