@@ -62,7 +62,12 @@ if mode == "mutate-before-fallback":
         Path(path).write_text(new_contents, encoding="utf-8")
     sys.exit(1)
 
-if mode == "resume-stale" and rec["resume"]:
+if mode in ("mutate", "mutate-resume-stale"):
+    changes = Path({str(mode_file.with_name('mutations.json'))!r})
+    for path, new_contents in json.loads(changes.read_text(encoding="utf-8")).items():
+        Path(path).write_text(new_contents, encoding="utf-8")
+
+if mode in ("resume-stale", "mutate-resume-stale") and rec["resume"]:
     sys.exit(1)
 
 if mode == "secret-failure":
@@ -90,6 +95,62 @@ print(json.dumps(out))
     return script
 
 
+# Fake contract. --kind prior-obligations and --kind quality-gate append their arguments, the SHA-256 of the
+# --campaign and --prior files, and how many reviewer calls were logged before them to validate-calls.jsonl.
+# prior-obligations returns prior-obligations.json (default []) in the contract's shape, unless
+# prior-obligations-mode.json gives {"exit": <code>, "stdout_b64": <raw bytes>}.
+FAKE_VALIDATE_REVIEW = """#!/usr/bin/env python3
+import base64, hashlib, json, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+def digest(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except (OSError, TypeError):
+        return None
+
+kind = option("--kind")
+if kind in ("prior-obligations", "quality-gate"):
+    logs = [root.parent / name for name in ("calls.jsonl", "codex.jsonl", "pi-calls.jsonl")]
+    record = {
+        "kind": kind, "args": args, "campaign": option("--campaign"), "prior": option("--prior"),
+        "expected_sha": option("--expected-sha"),
+        "campaign_sha256": digest(option("--campaign")), "prior_sha256": digest(option("--prior")),
+        "reviewer_calls_before": sum(len(log.read_text().splitlines()) for log in logs if log.exists()),
+    }
+    with (root / "validate-calls.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\\n")
+if kind == "prior-obligations":
+    mode = root / "prior-obligations-mode.json"
+    if mode.exists():
+        behavior = json.loads(mode.read_text(encoding="utf-8"))
+        sys.stdout.buffer.write(base64.b64decode(behavior["stdout_b64"]))
+        sys.exit(behavior["exit"])
+    listed = root / "prior-obligations.json"
+    obligations = json.loads(listed.read_text(encoding="utf-8")) if listed.exists() else []
+    summary = {"kind": "prior-obligations", "valid": True, "status": None, "errors": [],
+               "prior_obligations": obligations}
+    sys.stdout.buffer.write((json.dumps(summary, ensure_ascii=False) + "\\n").encode("utf-8"))
+    sys.exit(0)
+print(json.dumps({"ok": True, "exit_code": 0}))
+sys.exit(0)
+"""
+
+
+def validate_calls(contract_dir: Path, kind: str | None = None) -> list[dict]:
+    log = contract_dir / "validate-calls.jsonl"
+    if not log.exists():
+        return []
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    return [call for call in calls if kind is None or call["kind"] == kind]
+
+
 def make_fake_contracts(tmp: Path) -> Path:
     cdir = tmp / "contracts"
     (cdir / "schemas").mkdir(parents=True)
@@ -97,14 +158,7 @@ def make_fake_contracts(tmp: Path) -> Path:
         (cdir / "schemas" / name).write_text('{"type": "object"}\n', encoding="utf-8")
     for name in ("spec-review-method.md", "code-review-method.md", "quality-gate-method.md"):
         (cdir / name).write_text("# method\n", encoding="utf-8")
-    (cdir / "validate-review.py").write_text(
-        """#!/usr/bin/env python3
-import json, sys
-print(json.dumps({"ok": True, "exit_code": 0}))
-sys.exit(0)
-""",
-        encoding="utf-8",
-    )
+    (cdir / "validate-review.py").write_text(FAKE_VALIDATE_REVIEW, encoding="utf-8")
     (cdir / "worktree-digest.py").write_text(
         """#!/usr/bin/env python3
 print("digest-clean-123")
@@ -1520,9 +1574,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.3.0"
+    assert capsys.readouterr().out.strip() == "review-run 0.3.1"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.3.0"
+    assert metadata["project"]["version"] == "0.3.1"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
@@ -1536,6 +1590,22 @@ def test_release_help_explains_spec_inputs_and_outputs(capsys):
     for text in ("packet_version 2", "authority_paths", "review-run pin",
                  "exit 64", "--no-response-note", "round-<n>.check.json", "original contract"):
         assert text in help_text
+
+
+def test_release_with_prior_help_names_only_what_it_passes(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", "--help"])
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "obligations" not in help_text.replace("prior obligations", "")
+    for text in ("--with-prior", "prior P0/P1 findings", "prior obligations", "every route"):
+        assert text in help_text
+    readme = (SRC_DIR.parent / "README.md").read_text(encoding="utf-8")
+    for text in ("## quality-gate の前回の義務", "`--kind prior-obligations`", "`prior_obligation_dispositions`",
+                 "`prior_obligations`", "`--resume <session_id>`", "`validation_exit_code`",
+                 "src/review_run/prompts/prior-obligations.md"):
+        assert text in readme
+    assert "next_obligations" not in readme
 
 
 def test_release_help_explains_pi_api_backend(capsys):

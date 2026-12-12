@@ -84,6 +84,24 @@ YAML や旧版の packet は版2の JSON で作り直します。旧 packet の 
 
 取り込んだ場合はパスと由来（`auto` または `explicit`）を標準エラーに出し、`round-<n>.meta.json` の `response_note` に `path`・`source`・`sha256` を記録します。取り込まなかった場合は `null` です。最新結果を更新した場合は `latest.meta.json` にも同じ値を記録します。
 
+## quality-gate の前回の義務
+
+`--kind quality-gate` の検査（`validate-review.py --kind quality-gate --prior`）は、前回の結果の P0・P1 の指摘、`incomplete` の観点、`unreviewed_areas`、`unresolved_items` を「前回の義務」として数え、今回の結果の `prior_obligation_dispositions` が同じ件数・順序・ID で処置を書いているかを確かめます。review-run は、どの経路でも、この一覧をレビュアーに渡します。
+
+- **取得**: レビュアーを起動する前に、前回の結果とキャンペーンを一時ディレクトリに1回だけ写し、契約の `validate-review.py --kind prior-obligations` を1回呼んで一覧を取ります。一覧の導出は契約だけが持ち、review-run は値を加工しません。最後の検査の `--campaign`・`--prior` と、白紙のセッションへの引き継ぎの前回の P0/P1 の本文にも同じ写しを使います。実行の途中で元のファイルが書き換わっても、取得と検査は同じ内容を見ます。
+- **全経路で同じ欄**: `--resume`（再開）、`--resume <session_id>`、`--with-prior`、どちらもない新しいセッション、再開に失敗した後の新しいセッション、provider や課金枠の切り替え、Claude・Codex・Pi のどれでも、プロンプトに同じ「前回の義務（prior_obligations）」の欄を入れます。欄は一覧の JSON 配列と、指摘・観点の義務が指す前回の項目の参照（JSON オブジェクト）を持ちます。前回がない初回や義務が0件のときは、空の配列と `prior_obligation_dispositions: []` を返す規則を入れます。`spec`・`code` には入れません。
+- **前回があるはず**: `latest.meta.json` が存在する（壊れたシンボリックリンクを含む）か、`--resume <session_id>` でその回の meta が見つかったときです。このとき前回の結果を読めない、または一覧を取れないなら、空の一覧で続けずにレビュアーを起動せずに終わります（`round-<n>.*`・`failed-runs`・`latest.meta.json` は書きません）。`--no-validate` でも同じです。
+
+| 状況 | 終了コード |
+|---|---|
+| `latest.meta.json` が壊れている・JSON のオブジェクトでない、`output_path` がない・読めない、写しを作れない、契約が前回を不正とした（契約の 20） | `20` |
+| 契約が `--kind prior-obligations` に対応していない（古い契約の 64 を含む）・出力が壊れている、`validate-review.py` がない | `64` |
+| `--resume <session_id>` の meta が見つからない、または最初に見つかった meta の `validation_exit_code` が整数の `0`・`10` でない（無効・未検査の回） | `64` |
+
+- **契約**: `--kind prior-obligations` を持つ `review-contracts`（`~/.agents` の `libexec/review-contracts`）が必要です。古い契約では quality-gate の再レビューが exit 64 で止まります。
+- **検査の `--prior`**: 前回の結果を固定したときは必ず `--prior` を付けます。渡すはずのファイルがないときに黙って外さず、exit 20 にします。
+- **記録**: quality-gate の `round-<n>.meta.json`（と更新するときの `latest.meta.json`）に、`prior_obligations` として元のパス（`source_path`）・SHA-256（`sha256`）・義務の ID の並び（`obligation_ids`）を残します。前回がないときと `spec`・`code` では `null` です。
+
 ## 組み込みプロンプト（Markdown で直接メンテナンス可能）
 
 プロンプト本文は Python コードへハードコードせず、`src/review_run/prompts/` に Markdown として同梱しています。
@@ -94,6 +112,7 @@ YAML や旧版の packet は版2の JSON で作り直します。旧 packet の 
 - `src/review_run/prompts/quality-gate.md`: 最終品質ゲート固有の観点
 - `src/review_run/prompts/re-review-resume.md`: 2回目自動レジュメ時のフォーカス指示
 - `src/review_run/prompts/re-review-handoff.md`: 枠切替等で白紙フォールバックした際の構造化引き継ぎ指示
+- `src/review_run/prompts/prior-obligations.md`: quality-gate の「前回の義務」の欄の見出しと処置の規則（一覧の JSON は実行時に付ける）
 - `src/review_run/prompts/pi-readonly.md`: Pi に渡す読み取り専用の指示
 
 実行時には上記 Markdown に加え、`--contract-dir`（既定 `~/.agents/libexec/review-contracts/`）にある詳細メソッド・JSON Schema・`quality-gate` の `active_perspectives` 観点本文を自動で合成します。プロンプトを修正した場合は Markdown を編集して `uv tool install --force` で再導入するだけで反映されます。

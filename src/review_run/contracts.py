@@ -52,6 +52,81 @@ def get_worktree_digest(contract_dir: Path, repo_root: Path) -> str | None:
     return proc.stdout.strip()
 
 
+PRIOR_OBLIGATION_KINDS = frozenset({"finding", "incomplete_perspective", "unreviewed_area", "unresolved_item"})
+PRIOR_OBLIGATION_KEYS = frozenset({"obligation_id", "kind", "value"})
+
+
+class PriorObligationsError(Exception):
+    """The prior obligations could not be listed; the run stops before any reviewer starts."""
+
+    def __init__(self, exit_code: int, errors: list[str]) -> None:
+        super().__init__("; ".join(errors))
+        self.exit_code = exit_code
+        self.errors = errors
+
+
+def _string_errors(summary: dict[str, Any]) -> list[str]:
+    errors = summary.get("errors")
+    return [error for error in errors if isinstance(error, str)] if isinstance(errors, list) else []
+
+
+def _is_obligation(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.keys() == PRIOR_OBLIGATION_KEYS
+        and all(isinstance(value, str) for value in item.values())
+        and item["kind"] in PRIOR_OBLIGATION_KINDS
+    )
+
+
+def fetch_prior_obligations(
+    contract_dir: Path, campaign_path: Path, prior_path: Path, expected_sha: str,
+) -> list[dict[str, str]]:
+    """List the prior result's obligations with validate-review.py --kind prior-obligations, unchanged."""
+    script = contract_dir / "validate-review.py"
+    if not script.is_file():
+        raise PriorObligationsError(64, [f"validate-review.py not found at {script}"])
+    cmd = [
+        sys.executable, str(script), "--kind", "prior-obligations",
+        "--campaign", str(campaign_path), "--prior", str(prior_path), "--expected-sha", expected_sha,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=False)
+    except OSError as exc:
+        raise PriorObligationsError(64, [f"could not run validate-review.py: {exc}"]) from exc
+    try:
+        stdout = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PriorObligationsError(64, ["prior-obligations output is not valid UTF-8"]) from exc
+    line = stdout.strip()
+    try:
+        if not line or "\n" in line:
+            raise ValueError("expected exactly one line")
+        summary = json.loads(line)
+        if not isinstance(summary, dict):
+            raise ValueError("expected a JSON object")
+    except ValueError as exc:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        detail = f"{exc}; stderr: {stderr[:200]}" if stderr else str(exc)
+        raise PriorObligationsError(64, [f"prior-obligations output is not one JSON line: {detail}"]) from exc
+    if proc.returncode == 0:
+        obligations = summary.get("prior_obligations")
+        if (
+            summary.get("valid") is True
+            and summary.get("kind") == "prior-obligations"
+            and isinstance(obligations, list)
+            and all(_is_obligation(item) for item in obligations)
+        ):
+            return obligations
+        raise PriorObligationsError(64, ["prior-obligations output does not match the contract"])
+    if proc.returncode == 20:
+        raise PriorObligationsError(20, _string_errors(summary) or ["prior-obligations rejected the prior result"])
+    raise PriorObligationsError(64, [
+        f"validate-review.py does not support --kind prior-obligations or failed (exit {proc.returncode})",
+        *_string_errors(summary),
+    ])
+
+
 def run_validate_review(
     contract_dir: Path,
     kind: str,
@@ -63,6 +138,9 @@ def run_validate_review(
     script = contract_dir / "validate-review.py"
     if not script.is_file():
         return 20, {"ok": False, "error": f"validate-review.py not found at {script}"}, ""
+    if kind == "quality-gate" and prior_path is not None and not prior_path.is_file():
+        # A prior result was bound to this run; dropping --prior would silently skip its obligations.
+        return 20, {"ok": False, "error": f"prior result not found at {prior_path}"}, ""
 
     cmd = [
         sys.executable,
@@ -76,7 +154,7 @@ def run_validate_review(
     ]
     if kind == "quality-gate" and campaign_path:
         cmd.extend(["--campaign", str(campaign_path)])
-    if kind == "quality-gate" and prior_path and prior_path.is_file():
+    if kind == "quality-gate" and prior_path is not None:
         cmd.extend(["--prior", str(prior_path)])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
