@@ -255,13 +255,9 @@ def extract_prior_summary(prev_result_path: Path | None) -> str:
                 or finding.get("severity") in ("P0", "P1")
             ):
                 blockers.append(finding)
-    obligations = data.get("next_obligations") or []
-    parts = []
-    if blockers:
-        parts.append("Prior P0/P1 findings:\n" + json.dumps(blockers, ensure_ascii=False, indent=2))
-    if obligations:
-        parts.append("Prior obligations:\n" + json.dumps(obligations, ensure_ascii=False, indent=2))
-    return "\n\n".join(parts)
+    if not blockers:
+        return ""
+    return "Prior P0/P1 findings:\n" + json.dumps(blockers, ensure_ascii=False, indent=2)
 
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
@@ -278,6 +274,20 @@ def load_prompt_file(filename: str) -> str:
     if not p.is_file():
         raise RuntimeError(f"Prompt template not found: {p}")
     return p.read_text(encoding="utf-8").strip()
+
+
+PRIOR_DETAILS_HEADING = "### 前回の結果の該当項目（参照）"
+
+
+def render_prior_obligations(obligations: list[dict[str, str]], details: dict[str, dict[str, Any]]) -> str:
+    """Render the quality-gate prior obligations section; the list is passed through unchanged."""
+    # No str.format(): the JSON braces must reach the reviewer as they are.
+    return "\n\n".join([
+        load_prompt_file("prior-obligations.md"),
+        "```json\n" + json.dumps(obligations, ensure_ascii=False, indent=2) + "\n```",
+        PRIOR_DETAILS_HEADING,
+        "```json\n" + json.dumps(details, ensure_ascii=False, indent=2) + "\n```",
+    ])
 
 
 def load_active_perspectives(contract_dir: Path, campaign: LoadedInput) -> str:

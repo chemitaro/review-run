@@ -31,7 +31,8 @@ ID: "resume-prior-obligations"
 |---|---|---|---|
 | S0 | `78e0194`（記録のみ。S1 と同じコミット） | `uvx pytest -q tests`、`ruff check src tests`、`node --test tests/pi_extensions/`、`python3 <unit1-contracts>/validate-review.py --help`、`git -C <unit1> log -1` | 173 passed、ruff 合格、node 9 pass。基準と一致。`--kind` に `prior-obligations` あり |
 | S1 | `78e0194` | Red: `uvx pytest -q tests -k fetch_prior_obligations`（`PriorObligationsError` の ImportError）。Green: 同（24 passed）、`uvx pytest -q tests`（197 passed）、`ruff check src tests`（合格） | fake の契約（`FAKE_VALIDATE_REVIEW`）を `--kind prior-obligations` に答え、呼び出しを `validate-calls.jsonl` に記録する形に広げた。0・20・64・2・複数行・`valid` 偽・キーの過不足・`kind` の外・UTF-8 でないバイト・スクリプトなし・`OSError` を design の分類どおりに確認 |
-| S2 | 本コミット | Red: `uvx pytest -q tests -k validate_review_prior`（前回のファイルがないとき 0 が返り 1 failed）。Green: 同（4 passed）、`uvx pytest -q tests`（201 passed）、`ruff check src tests`（合格） | quality-gate で前回のパスが渡されファイルでないとき、契約を呼ばず 20。あれば `--prior` が付く。spec・code は前回のパスを無視（今のまま）。呼び出し元は `runner.py` の1箇所だけ |
+| S2 | `6bb98bf` | Red: `uvx pytest -q tests -k validate_review_prior`（前回のファイルがないとき 0 が返り 1 failed）。Green: 同（4 passed）、`uvx pytest -q tests`（201 passed）、`ruff check src tests`（合格） | quality-gate で前回のパスが渡されファイルでないとき、契約を呼ばず 20。あれば `--prior` が付く。spec・code は前回のパスを無視（今のまま）。呼び出し元は `runner.py` の1箇所だけ |
+| S3 | 本コミット | Red: `uvx pytest -q tests -k 'prior_summary or render_prior_obligations or rereview_template'`（`render_prior_obligations` の ImportError で収集の失敗。加えて `git archive HEAD` の写しに新しいテストを置き、`prior_summary`・`rereview_template` の3件が失敗することを確認）。Green: 同（5 passed）、`uvx pytest -q tests`（206 passed）、`ruff check src tests`（合格） | `prompts/prior-obligations.md` を新設。`render_prior_obligations()` は見出し・規則・一覧のフェンス・参照の小見出し・参照のフェンスを返し、`.format()` を使わない。`extract_prior_summary()` は P0・P1 の本文だけ。`re-review-*.md` から `next_obligations` を除いた。欄の取り出しの補助関数 `prior_section()` をテストに置いた |
 
 ## コードレビュー
 

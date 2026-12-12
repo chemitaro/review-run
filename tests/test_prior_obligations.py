@@ -13,6 +13,7 @@ import pytest
 from test_review_run import make_fake_contracts, validate_calls
 
 from review_run.contracts import PriorObligationsError, fetch_prior_obligations, run_validate_review
+from review_run.runner import PROMPTS_DIR, extract_prior_summary, render_prior_obligations
 
 FOUR_KINDS = [
     {"obligation_id": "finding:QG-1", "kind": "finding", "value": "QG-1"},
@@ -20,6 +21,23 @@ FOUR_KINDS = [
     {"obligation_id": "unreviewed_area:0123456789abcdef", "kind": "unreviewed_area", "value": "src/ 日本語 の\n範囲"},
     {"obligation_id": "unresolved_item:fedcba9876543210", "kind": "unresolved_item", "value": "未解決 item"},
 ]
+
+
+SECTION_HEADING = "## 前回の義務（prior_obligations）"
+DETAILS_HEADING = "### 前回の結果の該当項目（参照）"
+
+
+def prior_section(prompt: str) -> tuple[list, dict] | None:
+    """Return the obligation list and the details object of the prompt's prior obligations section, or None."""
+    if SECTION_HEADING not in prompt:
+        return None
+    section = prompt.split(SECTION_HEADING, 1)[1]
+
+    def first_fence(text: str):
+        body = text.split("```json\n", 1)[1]
+        return json.loads(body.split("\n```", 1)[0])
+
+    return first_fence(section), first_fence(section.split(DETAILS_HEADING, 1)[1])
 
 
 def set_contract_output(contract_dir: Path, exit_code: int, stdout: bytes | str) -> None:
@@ -166,3 +184,37 @@ def test_validate_review_prior_is_ignored_for_spec_and_code(fetch_inputs, kind):
         contract_dir, kind, result, "a" * 40, None, prior.with_name("missing-prior.json"),
     )
     assert (code, record) == (0, {"ok": True, "exit_code": 0})
+
+
+def test_prior_summary_ignores_next_obligations(tmp_path):
+    prior = tmp_path / "prior.json"
+    prior.write_text(json.dumps({
+        "findings": [{"id": "QG-1", "severity": "P1", "title": "blocking"}, {"id": "QG-2", "severity": "P2"}],
+        "next_obligations": [{"obligation_id": "finding:SHOULD-NOT-APPEAR"}],
+    }), encoding="utf-8")
+    summary = extract_prior_summary(prior)
+    assert "blocking" in summary and "QG-2" not in summary
+    assert "SHOULD-NOT-APPEAR" not in summary and "obligations" not in summary
+
+
+@pytest.mark.parametrize("name", ["re-review-resume.md", "re-review-handoff.md"])
+def test_rereview_template_has_no_next_obligations(name):
+    text = (PROMPTS_DIR / name).read_text(encoding="utf-8")
+    assert "next_obligations" not in text
+    assert "prior_obligation_dispositions" not in text
+
+
+DETAILS = {
+    "finding:QG-1": {"id": "QG-1", "severity": "P1", "title": "前回の\n指摘", "evidence": ["a b"]},
+    "perspective:security": {"id": "security", "status": "incomplete", "reason": "途中"},
+}
+
+
+@pytest.mark.parametrize(("obligations", "details"), [([], {}), (FOUR_KINDS, DETAILS)])
+def test_render_prior_obligations_round_trips_list_and_details(obligations, details):
+    text = render_prior_obligations(obligations, details)
+    assert text.startswith(SECTION_HEADING)
+    assert prior_section(text) == (obligations, details)
+    for rule in ("同じ順序", "still_open", "prior_obligation_dispositions: []", "evidence"):
+        assert rule in text
+    assert "next_obligations" not in text
