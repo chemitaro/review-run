@@ -508,3 +508,54 @@ def test_prior_obligations_route_pi(tmp_path, capsys, monkeypatch, mode, flags, 
     assert len(prompts) == len(modes)
     assert_same_section(prompts)
     assert len(validate_calls(tmp_path / "contracts", "prior-obligations")) == 1
+
+
+# ---- S5: the check and the handoff use the snapshot ----------------------------------------------------------
+
+
+def sha_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("target", ["prior", "campaign"])
+def test_prior_snapshot_is_used_by_the_check_after_inputs_change(tmp_path, capsys, target):
+    prepare_prior(tmp_path)
+    prior = review_dir_of(tmp_path) / "round-1.json"
+    campaign = tmp_path / "auto-campaign.json"
+    path = prior if target == "prior" else campaign
+    (tmp_path / "mutations.json").write_text(json.dumps({str(path): '{"rewritten": true}'}), encoding="utf-8")
+    (tmp_path / "mode.txt").write_text("mutate", encoding="utf-8")
+    original_prior = sha_of(prior)
+    code, summary, _ = run_qg(tmp_path, "--provider", "anthropic", *SUB_ONLY, "--resume", capsys=capsys)
+    assert code == 0, summary
+    assert sha_of(path) == hashlib.sha256(b'{"rewritten": true}').hexdigest()
+    fetched, = validate_calls(tmp_path / "contracts", "prior-obligations")
+    checked, = validate_calls(tmp_path / "contracts", "quality-gate")
+    assert checked["prior_sha256"] == fetched["prior_sha256"] == original_prior
+    assert checked["campaign_sha256"] == fetched["campaign_sha256"]
+    assert checked["campaign_sha256"] != sha_of(campaign) if target == "campaign" else True
+    assert checked["prior"] == fetched["prior"] and checked["campaign"] == fetched["campaign"]
+    assert json.loads(Path(summary["meta_path"]).read_text())["prior_obligations"]["sha256"] == original_prior
+
+
+def test_prior_snapshot_feeds_the_handoff_after_a_failed_resume(tmp_path, capsys):
+    prepare_prior(tmp_path)
+    prior = review_dir_of(tmp_path) / "round-1.json"
+    mutated = {**PRIOR_RESULT, "findings": [{**PRIOR_FINDING, "title": "MUTATED TITLE"}]}
+    (tmp_path / "mutations.json").write_text(json.dumps({str(prior): json.dumps(mutated)}), encoding="utf-8")
+    (tmp_path / "mode.txt").write_text("mutate-resume-stale", encoding="utf-8")
+    code, summary, prompts = run_qg(tmp_path, "--provider", "anthropic", *SUB_ONLY, "--resume", capsys=capsys)
+    assert code == 0, summary
+    assert [a["mode"] for a in summary["attempts"]] == ["resume", "fresh"]
+    handoff = prompts[1].split("Prior P0/P1 findings:", 1)[1]
+    assert "前回の\\nブロッカー" in handoff and "MUTATED TITLE" not in handoff
+    assert_same_section(prompts)
+
+
+def test_prior_snapshot_directory_is_removed_after_a_failed_run(tmp_path, capsys):
+    prepare_prior(tmp_path)
+    (tmp_path / "mode.txt").write_text("secret-failure", encoding="utf-8")
+    code, summary, _ = run_qg(tmp_path, "--provider", "anthropic", *SUB_ONLY, capsys=capsys)
+    assert code == 20 and summary["failed_run_path"]
+    fetched, = validate_calls(tmp_path / "contracts", "prior-obligations")
+    assert not Path(fetched["prior"]).parent.exists()

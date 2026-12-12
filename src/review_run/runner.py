@@ -483,6 +483,8 @@ def build_prompt(
         )
         sections.append(handoff_tpl)
         prev_out = Path(prev_meta["output_path"]) if prev_meta.get("output_path") else None
+        if prior_context is not None and prior_context.prior_snapshot is not None:
+            prev_out = prior_context.prior_snapshot  # The bound snapshot, never the file re-read later.
         prior_text = extract_prior_summary(prev_out)
         if prior_text:
             sections.append(prior_text)
@@ -1181,14 +1183,13 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
     exit_code = 0
     check_path: Path | None = None
     if cfg.validate:
-        prior_res = Path(prev_meta["output_path"]) if prev_meta.get("output_path") else None
         exit_code, check_record, _ = run_validate_review(
             contract_dir=cfg.contract_dir,
             kind=cfg.kind,
             result_path=output_path,
             expected_sha=expected_sha,
-            campaign_path=cfg.campaign_path,
-            prior_path=prior_res,
+            campaign_path=prior_context.campaign_snapshot if prior_context else cfg.campaign_path,
+            prior_path=prior_context.prior_snapshot if prior_context else None,
         )
         meta_record["validation_exit_code"] = exit_code
         write_json(meta_path, meta_record)

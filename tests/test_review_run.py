@@ -62,7 +62,12 @@ if mode == "mutate-before-fallback":
         Path(path).write_text(new_contents, encoding="utf-8")
     sys.exit(1)
 
-if mode == "resume-stale" and rec["resume"]:
+if mode in ("mutate", "mutate-resume-stale"):
+    changes = Path({str(mode_file.with_name('mutations.json'))!r})
+    for path, new_contents in json.loads(changes.read_text(encoding="utf-8")).items():
+        Path(path).write_text(new_contents, encoding="utf-8")
+
+if mode in ("resume-stale", "mutate-resume-stale") and rec["resume"]:
     sys.exit(1)
 
 if mode == "secret-failure":
