@@ -23,8 +23,14 @@ ID: "resume-prior-obligations"
 
 ## 実装の記録
 
+- 実装担当: claude Opus 5.5（`claude-opus-5-5`）/ medium（plan.md `## モデルと推論` のとおり。S0〜S9 を1つのセッションで担当）。開始のコミット `1859a63ab5f7f4d6f3b175850742c9dc09e28af6`。
+- 基準: 仕様作成のときの実測（`365fba4`）があったが、最初の実装担当として開始のコミットで `test_commands` の 1・3・4 を流し直して記録した（`.workbench/implement/resume-prior-obligations/start.md`）。既存の失敗なし。
+- 単位1: `/Volumes/990p2t/workspace/worktrees/orca/.agents/prior-obligations-mode` の `33a8d4dba617ea475d88a61402af260d8f63e9c6`（`feat(review-contracts): 前回の品質ゲート結果から義務一覧を取得`）。`validate-review.py --help` の `--kind` に `prior-obligations` がある。古い `~/.agents` の契約は `--kind prior-obligations` を exit 64・1行の JSON で拒むことを手元で確かめた。
+
 | ステップ | コミット | 実行したコマンド | 結果 |
 |---|---|---|---|
+| S0 | （記録のみ。S1 と同じコミット） | `uvx pytest -q tests`、`ruff check src tests`、`node --test tests/pi_extensions/`、`python3 <unit1-contracts>/validate-review.py --help`、`git -C <unit1> log -1` | 173 passed、ruff 合格、node 9 pass。基準と一致。`--kind` に `prior-obligations` あり |
+| S1 | 本コミット（`fetch_prior_obligations`） | Red: `uvx pytest -q tests -k fetch_prior_obligations`（`PriorObligationsError` の ImportError）。Green: 同（24 passed）、`uvx pytest -q tests`（197 passed）、`ruff check src tests`（合格） | fake の契約（`FAKE_VALIDATE_REVIEW`）を `--kind prior-obligations` に答え、呼び出しを `validate-calls.jsonl` に記録する形に広げた。0・20・64・2・複数行・`valid` 偽・キーの過不足・`kind` の外・UTF-8 でないバイト・スクリプトなし・`OSError` を design の分類どおりに確認 |
 
 ## コードレビュー
 

@@ -1,0 +1,135 @@
+"""Prior obligations of quality-gate re-reviews: contract call, prompt section, every route, and stops."""
+
+from __future__ import annotations
+
+import base64
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from test_review_run import make_fake_contracts, validate_calls
+
+from review_run.contracts import PriorObligationsError, fetch_prior_obligations
+
+FOUR_KINDS = [
+    {"obligation_id": "finding:QG-1", "kind": "finding", "value": "QG-1"},
+    {"obligation_id": "perspective:security", "kind": "incomplete_perspective", "value": "security"},
+    {"obligation_id": "unreviewed_area:0123456789abcdef", "kind": "unreviewed_area", "value": "src/ 日本語 の\n範囲"},
+    {"obligation_id": "unresolved_item:fedcba9876543210", "kind": "unresolved_item", "value": "未解決 item"},
+]
+
+
+def set_contract_output(contract_dir: Path, exit_code: int, stdout: bytes | str) -> None:
+    raw = stdout.encode("utf-8") if isinstance(stdout, str) else stdout
+    (contract_dir / "prior-obligations-mode.json").write_text(
+        json.dumps({"exit": exit_code, "stdout_b64": base64.b64encode(raw).decode("ascii")}), encoding="utf-8",
+    )
+
+
+def contract_summary(**overrides) -> str:
+    summary = {"kind": "prior-obligations", "valid": True, "status": None, "errors": [], "prior_obligations": []}
+    summary.update(overrides)
+    return json.dumps(summary, ensure_ascii=False) + "\n"
+
+
+@pytest.fixture
+def fetch_inputs(tmp_path):
+    contract_dir = make_fake_contracts(tmp_path)
+    campaign = tmp_path / "campaign.json"
+    campaign.write_text("{}", encoding="utf-8")
+    prior = tmp_path / "prior.json"
+    prior.write_text("{}", encoding="utf-8")
+    return contract_dir, campaign, prior
+
+
+def fetch(inputs):
+    contract_dir, campaign, prior = inputs
+    return fetch_prior_obligations(contract_dir, campaign, prior, "a" * 40)
+
+
+@pytest.mark.parametrize("obligations", [FOUR_KINDS, []])
+def test_fetch_prior_obligations_returns_the_list_unchanged(fetch_inputs, obligations):
+    contract_dir, campaign, prior = fetch_inputs
+    (contract_dir / "prior-obligations.json").write_text(json.dumps(obligations), encoding="utf-8")
+    assert fetch(fetch_inputs) == obligations
+    call, = validate_calls(contract_dir)
+    assert call["args"] == [
+        "--kind", "prior-obligations", "--campaign", str(campaign), "--prior", str(prior), "--expected-sha", "a" * 40,
+    ]
+
+
+@pytest.mark.parametrize(("errors", "expected"), [
+    (["prior result is not valid"], ["prior result is not valid"]),
+    ("not a list", ["prior-obligations rejected the prior result"]),
+    (["kept", 3, None, {"x": 1}], ["kept"]),
+])
+def test_fetch_prior_obligations_maps_contract_rejection_to_20(fetch_inputs, errors, expected):
+    set_contract_output(fetch_inputs[0], 20, contract_summary(valid=False, errors=errors, prior_obligations=None))
+    with pytest.raises(PriorObligationsError) as caught:
+        fetch(fetch_inputs)
+    assert caught.value.exit_code == 20
+    assert caught.value.errors == expected
+
+
+@pytest.mark.parametrize(("exit_code", "stdout"), [
+    (64, contract_summary(valid=False, errors=["argument --kind: invalid choice"])),
+    (2, contract_summary(valid=False)),
+    (0, contract_summary() + contract_summary()),
+    (0, "not json\n"),
+    (0, "[]\n"),
+    (0, contract_summary(valid=False)),
+    (0, contract_summary(kind="quality-gate")),
+    (0, contract_summary(prior_obligations={"x": 1})),
+    (0, contract_summary(prior_obligations=[{**FOUR_KINDS[0], "extra": "x"}])),
+    (0, contract_summary(prior_obligations=[{"obligation_id": "finding:QG-1", "kind": "finding"}])),
+    (0, contract_summary(prior_obligations=[{**FOUR_KINDS[0], "kind": "warning"}])),
+    (0, contract_summary(prior_obligations=[{**FOUR_KINDS[0], "value": 1}])),
+    (0, contract_summary(prior_obligations=["finding:QG-1"])),
+    (0, b'{"kind": "prior-obligations", "valid": true, "errors": [], "prior_obligations": '
+        b'[{"obligation_id": "finding:QG-1", "kind": "finding", "value": "QG-\xff"}]}\n'),
+    (0, b"\xfe\xff\n"),
+])
+def test_fetch_prior_obligations_rejects_unsupported_or_broken_output_with_64(fetch_inputs, exit_code, stdout):
+    set_contract_output(fetch_inputs[0], exit_code, stdout)
+    with pytest.raises(PriorObligationsError) as caught:
+        fetch(fetch_inputs)
+    assert caught.value.exit_code == 64
+    assert caught.value.errors
+
+
+def test_fetch_prior_obligations_unsupported_exit_keeps_string_errors(fetch_inputs):
+    set_contract_output(fetch_inputs[0], 64, contract_summary(valid=False, errors=["invalid choice", 7]))
+    with pytest.raises(PriorObligationsError) as caught:
+        fetch(fetch_inputs)
+    assert caught.value.exit_code == 64
+    assert "exit 64" in caught.value.errors[0]
+    assert caught.value.errors[1:] == ["invalid choice"]
+
+
+def test_fetch_prior_obligations_without_script_is_64(fetch_inputs):
+    (fetch_inputs[0] / "validate-review.py").unlink()
+    with pytest.raises(PriorObligationsError) as caught:
+        fetch(fetch_inputs)
+    assert caught.value.exit_code == 64
+    assert "validate-review.py not found" in caught.value.errors[0]
+
+
+def test_fetch_prior_obligations_launch_failure_is_64(fetch_inputs):
+    with patch("review_run.contracts.subprocess.run", side_effect=OSError("mock launch failure")):
+        with pytest.raises(PriorObligationsError) as caught:
+            fetch(fetch_inputs)
+    assert caught.value.exit_code == 64
+    assert "could not run validate-review.py" in caught.value.errors[0]
+    assert "mock launch failure" in str(caught.value)
+
+
+def test_fetch_prior_obligations_uses_the_current_interpreter(fetch_inputs):
+    real_run = subprocess.run
+    with patch("review_run.contracts.subprocess.run", side_effect=real_run) as run:
+        fetch(fetch_inputs)
+    command = run.call_args.args[0]
+    assert command[1] == str(fetch_inputs[0] / "validate-review.py")
+    assert run.call_args.kwargs.get("text") is not True

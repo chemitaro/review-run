@@ -90,6 +90,62 @@ print(json.dumps(out))
     return script
 
 
+# Fake contract. --kind prior-obligations and --kind quality-gate append their arguments, the SHA-256 of the
+# --campaign and --prior files, and how many reviewer calls were logged before them to validate-calls.jsonl.
+# prior-obligations returns prior-obligations.json (default []) in the contract's shape, unless
+# prior-obligations-mode.json gives {"exit": <code>, "stdout_b64": <raw bytes>}.
+FAKE_VALIDATE_REVIEW = """#!/usr/bin/env python3
+import base64, hashlib, json, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+def digest(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except (OSError, TypeError):
+        return None
+
+kind = option("--kind")
+if kind in ("prior-obligations", "quality-gate"):
+    logs = [root.parent / name for name in ("calls.jsonl", "codex.jsonl", "pi-calls.jsonl")]
+    record = {
+        "kind": kind, "args": args, "campaign": option("--campaign"), "prior": option("--prior"),
+        "expected_sha": option("--expected-sha"),
+        "campaign_sha256": digest(option("--campaign")), "prior_sha256": digest(option("--prior")),
+        "reviewer_calls_before": sum(len(log.read_text().splitlines()) for log in logs if log.exists()),
+    }
+    with (root / "validate-calls.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\\n")
+if kind == "prior-obligations":
+    mode = root / "prior-obligations-mode.json"
+    if mode.exists():
+        behavior = json.loads(mode.read_text(encoding="utf-8"))
+        sys.stdout.buffer.write(base64.b64decode(behavior["stdout_b64"]))
+        sys.exit(behavior["exit"])
+    listed = root / "prior-obligations.json"
+    obligations = json.loads(listed.read_text(encoding="utf-8")) if listed.exists() else []
+    summary = {"kind": "prior-obligations", "valid": True, "status": None, "errors": [],
+               "prior_obligations": obligations}
+    sys.stdout.buffer.write((json.dumps(summary, ensure_ascii=False) + "\\n").encode("utf-8"))
+    sys.exit(0)
+print(json.dumps({"ok": True, "exit_code": 0}))
+sys.exit(0)
+"""
+
+
+def validate_calls(contract_dir: Path, kind: str | None = None) -> list[dict]:
+    log = contract_dir / "validate-calls.jsonl"
+    if not log.exists():
+        return []
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    return [call for call in calls if kind is None or call["kind"] == kind]
+
+
 def make_fake_contracts(tmp: Path) -> Path:
     cdir = tmp / "contracts"
     (cdir / "schemas").mkdir(parents=True)
@@ -97,14 +153,7 @@ def make_fake_contracts(tmp: Path) -> Path:
         (cdir / "schemas" / name).write_text('{"type": "object"}\n', encoding="utf-8")
     for name in ("spec-review-method.md", "code-review-method.md", "quality-gate-method.md"):
         (cdir / name).write_text("# method\n", encoding="utf-8")
-    (cdir / "validate-review.py").write_text(
-        """#!/usr/bin/env python3
-import json, sys
-print(json.dumps({"ok": True, "exit_code": 0}))
-sys.exit(0)
-""",
-        encoding="utf-8",
-    )
+    (cdir / "validate-review.py").write_text(FAKE_VALIDATE_REVIEW, encoding="utf-8")
     (cdir / "worktree-digest.py").write_text(
         """#!/usr/bin/env python3
 print("digest-clean-123")
