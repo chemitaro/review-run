@@ -654,3 +654,97 @@ def test_prior_obligations_unavailable_stops_before_reviewer(tmp_path, capsys, m
     assert not (review_dir / "failed-runs").exists()
     assert list(scratch.iterdir()) == []
     assert validate_calls(contract_dir, "quality-gate") == []
+
+
+# ---- S7: --resume <session ID> must bind a valid prior result ------------------------------------------------
+
+MISSING = object()
+
+
+def write_round(review_dir: Path, number: int, session: str, code, result=PRIOR_RESULT) -> dict:
+    output = review_dir / f"round-{number}.json"
+    output.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    meta = {"round": number, "kind": "quality-gate", "provider": "anthropic", "billing_tier": "subscription",
+            "session_id": session, "reviewed_sha": f"sha-{number}", "output_path": str(output)}
+    if code is not MISSING:
+        meta["validation_exit_code"] = code
+    (review_dir / f"round-{number}.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+def explicit_setup(tmp: Path) -> Path:
+    commit_fixture(tmp)
+    contract_dir = make_fake_contracts(tmp)
+    (contract_dir / "prior-obligations.json").write_text(json.dumps(FOUR_KINDS), encoding="utf-8")
+    review_dir = review_dir_of(tmp)
+    review_dir.mkdir()
+    return review_dir
+
+
+def run_explicit(tmp: Path, capsys, session: str = "sess-S"):
+    return run_qg(tmp, "--provider", "anthropic", *SUB_ONLY, "--resume", session, capsys=capsys)
+
+
+@pytest.mark.parametrize("code", [20, None, False, MISSING, 1, "0"])
+def test_quality_gate_explicit_resume_rejects_unchecked_or_invalid_round(tmp_path, capsys, code):
+    review_dir = explicit_setup(tmp_path)
+    write_round(review_dir, 1, "sess-S", code)
+    latest = write_round(review_dir, 2, "sess-other", 0, {"findings": []})
+    (review_dir / "latest.meta.json").write_text(json.dumps(latest), encoding="utf-8")
+    exit_code, summary, prompts = run_explicit(tmp_path, capsys)
+    assert exit_code == 64, summary
+    assert summary["error"] == "quality-gate resume session has no valid prior result"
+    assert prompts == [] and validate_calls(tmp_path / "contracts") == []
+
+
+def test_quality_gate_explicit_resume_rejects_unknown_session_with_provider(tmp_path, capsys):
+    review_dir = explicit_setup(tmp_path)
+    latest = write_round(review_dir, 1, "sess-other", 0)
+    (review_dir / "latest.meta.json").write_text(json.dumps(latest), encoding="utf-8")
+    exit_code, summary, prompts = run_explicit(tmp_path, capsys)
+    assert exit_code == 64, summary
+    assert summary["error"] == "quality-gate resume session not found in review dir; cannot bind its prior result"
+    assert prompts == [] and validate_calls(tmp_path / "contracts") == []
+
+
+@pytest.mark.parametrize("code", [0, 10])
+@pytest.mark.parametrize("with_latest", [True, False])
+def test_quality_gate_explicit_resume_binds_the_matching_valid_round(tmp_path, capsys, code, with_latest):
+    review_dir = explicit_setup(tmp_path)
+    write_round(review_dir, 1, "sess-S", code)
+    if with_latest:
+        latest = write_round(review_dir, 2, "sess-other", 0, {"findings": []})
+        (review_dir / "latest.meta.json").write_text(json.dumps(latest), encoding="utf-8")
+    exit_code, summary, prompts = run_explicit(tmp_path, capsys)
+    assert exit_code == 0, summary
+    assert summary["resumed"] is True
+    assert_same_section(prompts)
+    expected = sha_of(review_dir / "round-1.json")
+    fetched, = validate_calls(tmp_path / "contracts", "prior-obligations")
+    checked, = validate_calls(tmp_path / "contracts", "quality-gate")
+    assert fetched["prior_sha256"] == checked["prior_sha256"] == expected
+    record = json.loads(Path(summary["meta_path"]).read_text())["prior_obligations"]
+    assert record["source_path"] == str(review_dir / "round-1.json")
+
+
+def test_quality_gate_explicit_resume_uses_latest_when_it_matches(tmp_path, capsys):
+    review_dir = explicit_setup(tmp_path)
+    accepted = write_round(review_dir, 1, "sess-S", 10)
+    (review_dir / "latest.meta.json").write_text(json.dumps(accepted), encoding="utf-8")
+    write_round(review_dir, 2, "sess-S", 20, {"findings": []})
+    exit_code, summary, _ = run_explicit(tmp_path, capsys)
+    assert exit_code == 0, summary
+    fetched, = validate_calls(tmp_path / "contracts", "prior-obligations")
+    assert fetched["prior_sha256"] == sha_of(review_dir / "round-1.json")
+
+
+def test_quality_gate_explicit_resume_does_not_search_past_the_first_match(tmp_path, capsys):
+    review_dir = explicit_setup(tmp_path)
+    write_round(review_dir, 1, "sess-S", 10)
+    write_round(review_dir, 2, "sess-S", 20, {"findings": []})
+    latest = write_round(review_dir, 3, "sess-other", 0, {"findings": []})
+    (review_dir / "latest.meta.json").write_text(json.dumps(latest), encoding="utf-8")
+    exit_code, summary, prompts = run_explicit(tmp_path, capsys)
+    assert exit_code == 64, summary
+    assert summary["error"] == "quality-gate resume session has no valid prior result"
+    assert prompts == []

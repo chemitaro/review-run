@@ -979,6 +979,14 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
         session_meta = find_session_meta(
             cfg.review_dir, cfg.resume_target, (strict_latest or {}) if quality_gate else None,
         )
+        if quality_gate:
+            # Only the first matching meta counts; an invalid or unchecked round never binds a prior result.
+            if not session_meta:
+                return 64, {"ok": False,
+                            "error": "quality-gate resume session not found in review dir; cannot bind its prior result"}
+            code = session_meta.get("validation_exit_code")
+            if not (type(code) is int and code in (0, 10)):
+                return 64, {"ok": False, "error": "quality-gate resume session has no valid prior result"}
         if session_meta:
             provider, tier = session_meta.get("provider"), session_meta.get("billing_tier")
             if (
