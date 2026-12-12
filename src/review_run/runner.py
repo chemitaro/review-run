@@ -242,6 +242,19 @@ def load_meta(path: Path) -> dict[str, Any]:
     return meta if isinstance(meta, dict) else {}
 
 
+def load_meta_strict(path: Path) -> dict[str, Any] | None:
+    """Read quality-gate's latest.meta.json: None only when absent; present but unreadable stops the run."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PriorObligationsError(20, [f"latest.meta.json is unreadable: {path}"]) from exc
+    if not isinstance(meta, dict):
+        raise PriorObligationsError(20, [f"latest.meta.json is unreadable: {path}"])
+    return meta
+
+
 def extract_prior_summary(prev_result_path: Path | None) -> str:
     if prev_result_path is None:
         return ""
@@ -795,13 +808,15 @@ def _invoke_pi(
     return InvokeResult(payload=payload, session_id=run.session_id, usage=run.usage, home_dir=str(home), cli_exit_code=0)
 
 
-def find_session_meta(review_dir: Path, session_id: str) -> dict[str, Any]:
+def find_session_meta(review_dir: Path, session_id: str, latest: dict[str, Any] | None = None) -> dict[str, Any]:
     def round_number(path: Path) -> int:
         match = re.fullmatch(r"round-(\d+)\.meta\.json", path.name)
         return int(match.group(1)) if match else -1
 
     rounds = sorted(review_dir.glob("round-*.meta.json"), key=round_number, reverse=True)
-    for path in [review_dir / "latest.meta.json", *rounds]:
+    if latest is not None and latest.get("session_id") == session_id:
+        return latest
+    for path in [*(() if latest is not None else (review_dir / "latest.meta.json",)), *rounds]:
         meta = load_meta(path)
         if meta.get("session_id") == session_id:
             return meta
@@ -948,12 +963,22 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
                 return 64, {"ok": False, "error": f"output companion path already exists: {existing}"}
         output_path = output_dir / output_path.name
     quality_gate = cfg.kind == "quality-gate"
-    latest_meta = load_latest_meta(cfg.review_dir)
-    prior_expected = quality_gate and os.path.lexists(latest_path)
+    prior_expected = False
+    if quality_gate:
+        try:
+            strict_latest = load_meta_strict(latest_path)
+        except PriorObligationsError as exc:
+            return prior_failure(exc)
+        prior_expected = strict_latest is not None
+        latest_meta = strict_latest or {}
+    else:
+        latest_meta = load_latest_meta(cfg.review_dir)
     prev_meta = latest_meta
     explicit_owner = None
     if cfg.resume_target and cfg.resume_target != "latest":
-        session_meta = find_session_meta(cfg.review_dir, cfg.resume_target)
+        session_meta = find_session_meta(
+            cfg.review_dir, cfg.resume_target, (strict_latest or {}) if quality_gate else None,
+        )
         if session_meta:
             provider, tier = session_meta.get("provider"), session_meta.get("billing_tier")
             if (

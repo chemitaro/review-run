@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -559,3 +561,96 @@ def test_prior_snapshot_directory_is_removed_after_a_failed_run(tmp_path, capsys
     assert code == 20 and summary["failed_run_path"]
     fetched, = validate_calls(tmp_path / "contracts", "prior-obligations")
     assert not Path(fetched["prior"]).parent.exists()
+
+
+# ---- S6: stop before any reviewer when the prior obligations cannot be listed --------------------------------
+
+
+def break_latest(review_dir: Path, how: str) -> None:
+    latest = review_dir / "latest.meta.json"
+    if how == "truncated":
+        latest.write_text(latest.read_text()[:20], encoding="utf-8")
+    elif how == "array":
+        latest.write_text("[]", encoding="utf-8")
+    elif how == "broken-symlink":
+        latest.unlink()
+        latest.symlink_to(review_dir / "missing.meta.json")
+    elif how == "empty-object":
+        latest.write_text("{}", encoding="utf-8")
+    else:
+        meta = json.loads(latest.read_text())
+        if how == "no-output-path":
+            del meta["output_path"]
+        elif how == "numeric-output-path":
+            meta["output_path"] = 3
+        elif how == "deleted-prior":
+            Path(meta["output_path"]).unlink()
+        latest.write_text(json.dumps(meta), encoding="utf-8")
+
+
+UNAVAILABLE = [
+    ("truncated", 20, "latest.meta.json is unreadable"),
+    ("array", 20, "latest.meta.json is unreadable"),
+    ("broken-symlink", 20, "latest.meta.json is unreadable"),
+    ("empty-object", 20, "prior result is missing or unreadable"),
+    ("no-output-path", 20, "prior result is missing or unreadable"),
+    ("numeric-output-path", 20, "prior result is missing or unreadable"),
+    ("deleted-prior", 20, "prior result is missing or unreadable"),
+    ("contract-20", 20, "prior campaign is invalid"),
+    ("contract-64", 64, "does not support --kind prior-obligations"),
+    ("contract-broken-errors", 64, "does not match the contract"),
+    ("contract-not-json", 64, "not one JSON line"),
+    ("no-script", 64, "validate-review.py not found"),
+    ("snapshot-failure", 20, "could not snapshot prior inputs"),
+]
+
+
+@pytest.mark.parametrize("validate", [True, False])
+@pytest.mark.parametrize(("case", "exit_code", "error"), UNAVAILABLE)
+def test_prior_obligations_unavailable_stops_before_reviewer(tmp_path, capsys, monkeypatch, case, exit_code, error,
+                                                             validate):
+    prepare_prior(tmp_path)
+    review_dir = review_dir_of(tmp_path)
+    contract_dir = tmp_path / "contracts"
+    if case == "contract-20":
+        set_contract_output(contract_dir, 20, contract_summary(valid=False, errors=["prior campaign is invalid"]))
+    elif case == "contract-64":
+        set_contract_output(contract_dir, 64, contract_summary(valid=False, errors=["invalid choice"]))
+    elif case == "contract-broken-errors":
+        set_contract_output(contract_dir, 0, contract_summary(errors="broken", prior_obligations=[{"kind": 1}]))
+    elif case == "contract-not-json":
+        set_contract_output(contract_dir, 0, "usage: validate-review.py\n")
+    elif case == "no-script":
+        (contract_dir / "validate-review.py").unlink()
+    elif case == "snapshot-failure":
+        real = tempfile.TemporaryDirectory
+
+        def refuse_prior_snapshot(*args, **kwargs):
+            if kwargs.get("prefix") == "review-run-prior-":
+                raise OSError("mock snapshot failure")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr("review_run.runner.tempfile.TemporaryDirectory", refuse_prior_snapshot)
+    else:
+        break_latest(review_dir, case)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    latest = review_dir / "latest.meta.json"
+    latest_before = latest.read_bytes() if latest.exists() else os.readlink(latest)
+    code, summary, prompts = run_qg(
+        tmp_path, "--provider", "anthropic", *SUB_ONLY, "--resume", *(() if validate else ("--no-validate",)),
+        capsys=capsys,
+    )
+    assert (code, summary["ok"]) == (exit_code, False), summary
+    assert error in summary["error"]
+    assert isinstance(summary["errors"], list) and "attempts" not in summary
+    assert prompts == [] and not (tmp_path / "calls.jsonl").exists()
+    assert (latest.read_bytes() if latest.exists() else os.readlink(latest)) == latest_before
+    expected_rounds = ["round-1.json", "round-1.meta.json"]
+    if case == "deleted-prior":
+        expected_rounds.remove("round-1.json")
+    assert sorted(p.name for p in review_dir.glob("round-*")) == expected_rounds
+    assert not (review_dir / "failed-runs").exists()
+    assert list(scratch.iterdir()) == []
+    assert validate_calls(contract_dir, "quality-gate") == []
