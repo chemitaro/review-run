@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,7 +21,10 @@ from uuid import uuid4
 
 from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import DEFAULT_API_BACKEND, resolve_secret_value
-from .contracts import get_worktree_digest, method_path_for, run_validate_review, schema_path_for
+from .contracts import (
+    PriorObligationsError, fetch_prior_obligations, get_worktree_digest, method_path_for, run_validate_review,
+    schema_path_for,
+)
 from .spec_loader import (
     BindingError, BoundDoc, InputError, LoadedInput, SpecInputError, bind_documents, binding_record, campaign_documents,
     git_commit_oid, packet_documents, prepare_delivery, read_spec_input, read_strict_json, render_spec_section, worktree_head,
@@ -290,6 +294,84 @@ def render_prior_obligations(obligations: list[dict[str, str]], details: dict[st
     ])
 
 
+@dataclass(frozen=True)
+class PriorContext:
+    """The prior quality-gate result bound once per run: its obligations, its snapshot, and the campaign snapshot."""
+
+    obligations: list[dict[str, str]]
+    source_path: str | None
+    sha256: str | None
+    prior_snapshot: Path | None
+    campaign_snapshot: Path
+    details: dict[str, dict[str, Any]]
+
+    def meta_record(self) -> dict[str, Any] | None:
+        if self.source_path is None:
+            return None
+        return {
+            "source_path": self.source_path,
+            "sha256": self.sha256,
+            "obligation_ids": [item["obligation_id"] for item in self.obligations],
+        }
+
+
+DETAIL_SOURCES = {"finding": "findings", "incomplete_perspective": "perspectives"}
+
+
+def prior_details(prior_raw: bytes, obligations: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
+    """Map each finding and incomplete-perspective obligation to the prior result's item it names."""
+    try:
+        prior = json.loads(prior_raw.decode("utf-8"))
+    except ValueError:
+        prior = None
+    details: dict[str, dict[str, Any]] = {}
+    for item in obligations:
+        key = DETAIL_SOURCES.get(item["kind"])
+        if key is None:
+            continue
+        entries = prior.get(key) if isinstance(prior, dict) else None
+        match = next(
+            (entry for entry in entries if isinstance(entry, dict) and entry.get("id") == item["value"]), None,
+        ) if isinstance(entries, list) else None
+        if match is None:
+            raise PriorObligationsError(
+                64, [f"prior result does not match the contract's obligations: {item['obligation_id']}"],
+            )
+        details[item["obligation_id"]] = match
+    return details
+
+
+def prepare_prior_context(
+    cfg: RunConfig, prev_meta: dict[str, Any], prior_expected: bool, campaign: LoadedInput, expected_sha: str,
+    snapshot_dir: Path,
+) -> PriorContext:
+    """Snapshot the campaign and the prior result once, then list the prior obligations from the snapshot."""
+    campaign_snapshot = snapshot_dir / "campaign.json"
+    try:
+        campaign_snapshot.write_bytes(campaign.raw)
+    except OSError as exc:
+        raise PriorObligationsError(20, [f"could not snapshot prior inputs: {exc}"]) from exc
+    if not prior_expected:
+        return PriorContext([], None, None, None, campaign_snapshot, {})
+    output_path = prev_meta.get("output_path")
+    try:
+        if not isinstance(output_path, str) or not output_path:
+            raise OSError("output_path is not set")
+        prior_raw = Path(output_path).read_bytes()
+    except OSError as exc:
+        raise PriorObligationsError(20, [f"prior result is missing or unreadable: {output_path}"]) from exc
+    prior_snapshot = snapshot_dir / "prior.json"
+    try:
+        prior_snapshot.write_bytes(prior_raw)
+    except OSError as exc:
+        raise PriorObligationsError(20, [f"could not snapshot prior inputs: {exc}"]) from exc
+    obligations = fetch_prior_obligations(cfg.contract_dir, campaign_snapshot, prior_snapshot, expected_sha)
+    return PriorContext(
+        obligations, output_path, sha256(prior_raw).hexdigest(), prior_snapshot, campaign_snapshot,
+        prior_details(prior_raw, obligations),
+    )
+
+
 def load_active_perspectives(contract_dir: Path, campaign: LoadedInput) -> str:
     persp_ids = campaign.obj.get("active_perspectives")
     if not isinstance(persp_ids, list):
@@ -315,6 +397,7 @@ def build_prompt(
     packet: LoadedInput | None = None,
     campaign: LoadedInput | None = None,
     explicit_response_text: str = "",
+    prior_context: PriorContext | None = None,
 ) -> tuple[str, dict[str, str] | None]:
     method_file = method_path_for(cfg.contract_dir, cfg.kind)
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
@@ -348,6 +431,9 @@ def build_prompt(
                 "sha256": sha256(raw_text.encode("utf-8")).hexdigest(),
             }
     prev_sha = str(prev_meta.get("reviewed_sha") or "unknown")
+    prior_section = (
+        render_prior_obligations(prior_context.obligations, prior_context.details) if prior_context else ""
+    )
 
     if is_resuming:
         resume_tpl = load_prompt_file("re-review-resume.md").format(
@@ -364,6 +450,8 @@ def build_prompt(
         if packet_text:
             sections.append(f"## 更新パケット\n{packet_text}")
         sections.extend(campaign_sections)
+        if prior_section:
+            sections.append(prior_section)
         return "\n\n".join(sections), response_note_info
 
     # Fresh prompt: assembled entirely from Markdown files in src/review_run/prompts/ + review-contracts
@@ -385,6 +473,8 @@ def build_prompt(
     if packet_text:
         sections.append(f"## レビューパケット\n{packet_text}")
     sections.append(render_spec_section(spec_docs, prev_meta, is_resuming=False))
+    if prior_section:
+        sections.append(prior_section)
 
     if include_prior_handoff and prev_meta:
         handoff_tpl = load_prompt_file("re-review-handoff.md").format(
@@ -816,6 +906,16 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
 
 
 def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
+    # The stack owns the prior snapshot directory, so every return path removes it.
+    with ExitStack() as stack:
+        return _execute_review(cfg, stack)
+
+
+def prior_failure(exc: PriorObligationsError) -> tuple[int, dict[str, Any]]:
+    return exc.exit_code, {"ok": False, "error": str(exc), "errors": exc.errors}
+
+
+def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, Any]]:
     t0 = time.monotonic()
     expected_sha = worktree_head(cfg.repo_root)
     if not expected_sha:
@@ -845,7 +945,9 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
             if os.path.lexists(existing):
                 return 64, {"ok": False, "error": f"output companion path already exists: {existing}"}
         output_path = output_dir / output_path.name
+    quality_gate = cfg.kind == "quality-gate"
     latest_meta = load_latest_meta(cfg.review_dir)
+    prior_expected = quality_gate and os.path.lexists(latest_path)
     prev_meta = latest_meta
     explicit_owner = None
     if cfg.resume_target and cfg.resume_target != "latest":
@@ -863,6 +965,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                 return 64, {"ok": False, "error": "resume session owner is incompatible with --provider or --billing"}
             explicit_owner = (provider, tier)
             prev_meta = session_meta
+            prior_expected = quality_gate
         elif cfg.provider == "auto":
             return 64, {"ok": False, "error": "unknown resume session ID; specify a provider"}
     if cfg.output_path is not None:
@@ -896,6 +999,20 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     except BindingError as exc:
         return 20, {"ok": False, "error": str(exc)}
     bindings = binding_record(source, spec_docs)
+
+    prior_context: PriorContext | None = None
+    if quality_gate:
+        assert campaign is not None
+        try:
+            try:
+                snapshot_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="review-run-prior-")))
+            except OSError as exc:
+                raise PriorObligationsError(20, [f"could not snapshot prior inputs: {exc}"]) from exc
+            prior_context = prepare_prior_context(
+                cfg, prev_meta, prior_expected, campaign, expected_sha, snapshot_dir,
+            )
+        except PriorObligationsError as exc:
+            return prior_failure(exc)
 
     if cfg.output_path is not None:
         try:
@@ -954,7 +1071,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
                     cfg, expected_sha, prev_meta, is_resuming=can_resume,
                     include_prior_handoff=include_prior, spec_docs=spec_docs,
                     packet=packet, campaign=campaign,
-                    explicit_response_text=explicit_response_text,
+                    explicit_response_text=explicit_response_text, prior_context=prior_context,
                 )
             except SpecInputError as exc:
                 return 64, {"ok": False, "error": str(exc)}
@@ -1041,6 +1158,7 @@ def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
         "duration_sec": duration_sec,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "validation_exit_code": None,
+        "prior_obligations": prior_context.meta_record() if prior_context else None,
     }
     meta_path = output_path.with_suffix(".meta.json")
     try:

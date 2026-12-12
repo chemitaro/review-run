@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -10,7 +11,8 @@ from unittest.mock import patch
 
 import pytest
 
-from test_review_run import make_fake_contracts, validate_calls
+from test_pi_backend import prepare_pi
+from test_review_run import commit_fixture, make_fake_contracts, make_mock_codex, run_mock_review, validate_calls
 
 from review_run.contracts import PriorObligationsError, fetch_prior_obligations, run_validate_review
 from review_run.runner import PROMPTS_DIR, extract_prior_summary, render_prior_obligations
@@ -218,3 +220,291 @@ def test_render_prior_obligations_round_trips_list_and_details(obligations, deta
     for rule in ("同じ順序", "still_open", "prior_obligation_dispositions: []", "evidence"):
         assert rule in text
     assert "next_obligations" not in text
+
+
+# ---- S4: every route carries the same section -------------------------------------------------------------
+
+PRIOR_FINDING = {"id": "QG-1", "severity": "P1", "title": "前回の\nブロッカー", "evidence": ["src/a.py:1"]}
+PRIOR_PERSPECTIVE = {"id": "security", "status": "incomplete", "reason": "途中で止まった"}
+PRIOR_RESULT = {
+    "verdict": "fail",
+    "findings": [PRIOR_FINDING, {"id": "QG-2", "severity": "P2", "title": "non-blocking"}],
+    "perspectives": [PRIOR_PERSPECTIVE, {"id": "correctness", "status": "complete"}],
+    "unreviewed_areas": [FOUR_KINDS[2]["value"]],
+    "unresolved_items": [FOUR_KINDS[3]["value"]],
+}
+PRIOR_DETAILS = {"finding:QG-1": PRIOR_FINDING, "perspective:security": PRIOR_PERSPECTIVE}
+REVIEWER_LOGS = ("calls.jsonl", "codex.jsonl", "pi-calls.jsonl")
+
+
+@pytest.fixture(autouse=True)
+def isolated_credentials(tmp_path, monkeypatch):
+    for name in ("REVIEW_RUN_ANTHROPIC_API_KEY", "REVIEW_RUN_OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+
+
+def review_dir_of(tmp: Path) -> Path:
+    return tmp.parent / (tmp.name + "-review")
+
+
+def prepare_prior(tmp: Path, obligations=FOUR_KINDS, prior_result=PRIOR_RESULT, **meta_fields) -> dict:
+    """A quality-gate review dir whose latest.meta.json points at round-1.json."""
+    if not (tmp / ".git").exists():
+        commit_fixture(tmp)
+    if not (tmp / "contracts").exists():
+        make_fake_contracts(tmp)
+    make_mock_codex(tmp)
+    (tmp / "contracts" / "prior-obligations.json").write_text(json.dumps(obligations), encoding="utf-8")
+    review_dir = review_dir_of(tmp)
+    review_dir.mkdir(exist_ok=True)
+    prior = review_dir / "round-1.json"
+    prior.write_text(json.dumps(prior_result, ensure_ascii=False), encoding="utf-8")
+    meta = {
+        "round": 1, "kind": "quality-gate", "provider": "anthropic", "billing_tier": "subscription",
+        "session_id": "sess-prev", "reviewed_sha": "prev-sha", "output_path": str(prior), "validation_exit_code": 10,
+        **meta_fields,
+    }
+    (review_dir / "round-1.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (review_dir / "latest.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+def reviewer_prompts(tmp: Path) -> list[str]:
+    prompts = []
+    for name in REVIEWER_LOGS:
+        log = tmp / name
+        if log.exists():
+            prompts.extend(json.loads(line)["prompt_full"] for line in log.read_text(encoding="utf-8").splitlines())
+    return prompts
+
+
+def section_text(prompt: str) -> str:
+    start = prompt.index(SECTION_HEADING)
+    details = prompt.index(DETAILS_HEADING, start)
+    return prompt[start:prompt.index("\n```", prompt.index("```json\n", details)) + 4]
+
+
+def log_lengths(tmp: Path) -> dict[str, int]:
+    return {name: len((tmp / name).read_text().splitlines()) if (tmp / name).exists() else 0 for name in REVIEWER_LOGS}
+
+
+def prompts_since(tmp: Path, before: dict[str, int]) -> list[str]:
+    prompts = []
+    for name in REVIEWER_LOGS:
+        if (tmp / name).exists():
+            lines = (tmp / name).read_text(encoding="utf-8").splitlines()[before[name]:]
+            prompts.extend(json.loads(line)["prompt_full"] for line in lines)
+    return prompts
+
+
+def run_qg(tmp: Path, *args, capsys) -> tuple[int, dict, list[str]]:
+    """Run a quality-gate review; return the exit code, the summary, and the prompts of this run's attempts."""
+    before = log_lengths(tmp)
+    code = run_mock_review(tmp, "--kind", "quality-gate", "--model", "test", *args)
+    summary = json.loads(capsys.readouterr().out)
+    return code, summary, prompts_since(tmp, before)
+
+
+def assert_same_section(prompts: list[str], obligations=FOUR_KINDS, details=PRIOR_DETAILS) -> None:
+    assert prompts
+    for prompt in prompts:
+        assert prior_section(prompt) == (obligations, details)
+    assert len({section_text(prompt) for prompt in prompts}) == 1
+
+
+SUB_ONLY = ("--billing", "sub-only")
+
+
+@pytest.mark.parametrize(("provider", "flags", "resumed", "handoff"), [
+    ("anthropic", ("--resume",), True, False),
+    ("openai", ("--resume",), True, False),
+    ("anthropic", ("--with-prior",), False, True),
+    ("openai", ("--with-prior",), False, True),
+    ("anthropic", (), False, False),
+    ("openai", (), False, False),
+])
+def test_prior_obligations_route_official_cli(tmp_path, capsys, provider, flags, resumed, handoff):
+    prepare_prior(tmp_path, provider=provider)
+    code, summary, prompts = run_qg(tmp_path, "--provider", provider, *SUB_ONLY, *flags, capsys=capsys)
+    assert code == 0, summary
+    assert summary["resumed"] is resumed
+    assert_same_section(prompts)
+    assert ("Prior P0/P1 findings:" in prompts[0]) is handoff
+
+
+def test_prior_obligations_route_contract_called_once_before_reviewer(tmp_path, capsys):
+    prepare_prior(tmp_path)
+    (tmp_path / "mode.txt").write_text("resume-stale", encoding="utf-8")
+    code, summary, prompts = run_qg(tmp_path, "--provider", "anthropic", *SUB_ONLY, "--resume", capsys=capsys)
+    assert code == 0, summary
+    assert [a["mode"] for a in summary["attempts"]] == ["resume", "fresh"]
+    assert len(prompts) == 2
+    assert_same_section(prompts)
+    call, = validate_calls(tmp_path / "contracts", "prior-obligations")
+    assert call["reviewer_calls_before"] == 0
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True).stdout.strip()
+    assert call["expected_sha"] == head
+    for option in ("campaign", "prior"):
+        snapshot = Path(call[option])
+        assert snapshot.parent.name.startswith("review-run-prior-")
+        assert not snapshot.exists()
+    meta = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+    prior = review_dir_of(tmp_path) / "round-1.json"
+    assert meta["prior_obligations"] == {
+        "source_path": str(prior),
+        "sha256": hashlib.sha256(prior.read_bytes()).hexdigest(),
+        "obligation_ids": [item["obligation_id"] for item in FOUR_KINDS],
+    }
+    assert json.loads((review_dir_of(tmp_path) / "latest.meta.json").read_text())["prior_obligations"] == (
+        meta["prior_obligations"]
+    )
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_prior_obligations_route_resume_failure_retries_fresh_with_same_section(tmp_path, capsys, provider):
+    prepare_prior(tmp_path, provider=provider)
+    (tmp_path / ("mode.txt" if provider == "anthropic" else "codex-mode.txt")).write_text(
+        "resume-stale", encoding="utf-8",
+    )
+    if provider == "openai":
+        # The Codex mock fails its fresh retry after a stale resume; the section must still match on both tries.
+        code, summary, prompts = run_qg(tmp_path, "--provider", provider, *SUB_ONLY, "--resume", capsys=capsys)
+        assert code == 20
+    else:
+        code, summary, prompts = run_qg(tmp_path, "--provider", provider, *SUB_ONLY, "--resume", capsys=capsys)
+        assert code == 0, summary
+    assert [a["mode"] for a in summary["attempts"] if a["mode"]] == ["resume", "fresh"]
+    assert len(prompts) == 2
+    assert_same_section(prompts)
+    assert len(validate_calls(tmp_path / "contracts", "prior-obligations")) == 1
+
+
+def test_prior_obligations_route_provider_fallback(tmp_path, capsys):
+    prepare_prior(tmp_path)
+    (tmp_path / "mode.txt").write_text("secret-failure", encoding="utf-8")
+    code, summary, prompts = run_qg(tmp_path, "--provider", "auto", *SUB_ONLY, capsys=capsys)
+    assert code == 0, summary
+    assert summary["provider"] == "openai"
+    assert len(prompts) == 2
+    assert_same_section(prompts)
+
+
+@pytest.mark.parametrize(("provider", "key_env", "mode_file", "mode"), [
+    ("anthropic", "REVIEW_RUN_ANTHROPIC_API_KEY", "mode.txt", "quota_fail_api"),
+    ("openai", "REVIEW_RUN_OPENAI_API_KEY", "codex-mode.txt", "credit_balance_exhausted"),
+])
+def test_prior_obligations_route_billing_switch(tmp_path, capsys, monkeypatch, provider, key_env, mode_file, mode):
+    prepare_prior(tmp_path, provider=provider, billing_tier="api_credit")
+    monkeypatch.setenv(key_env, "mock-key")
+    (tmp_path / mode_file).write_text(mode, encoding="utf-8")
+    code, summary, prompts = run_qg(tmp_path, "--provider", provider, "--resume", capsys=capsys)
+    assert code == 0, summary
+    assert [a["billing_tier"] for a in summary["attempts"]] == ["api_credit", "subscription"]
+    assert len(prompts) == 2
+    assert_same_section(prompts)
+
+
+def test_prior_obligations_route_circuit_open(tmp_path, capsys, monkeypatch):
+    latest = prepare_prior(tmp_path)
+    monkeypatch.setenv("REVIEW_RUN_ANTHROPIC_API_KEY", "mock-key")
+    (tmp_path / "mode.txt").write_text("quota_fail_api", encoding="utf-8")
+    assert run_qg(tmp_path, "--provider", "anthropic", capsys=capsys)[0] == 0
+    (review_dir_of(tmp_path) / "latest.meta.json").write_text(json.dumps(latest), encoding="utf-8")
+    code, summary, prompts = run_qg(tmp_path, "--provider", "anthropic", capsys=capsys)
+    assert code == 0, summary
+    assert summary["fallback_reason"] == "circuit_open"
+    assert len(prompts) == 1
+    assert_same_section(prompts)
+
+
+def test_prior_obligations_route_explicit_session(tmp_path, capsys):
+    prepare_prior(tmp_path, session_id="sess-explicit")
+    latest = review_dir_of(tmp_path) / "latest.meta.json"
+    other = review_dir_of(tmp_path) / "round-0.json"
+    other.write_text(json.dumps({"findings": []}), encoding="utf-8")
+    latest.write_text(json.dumps({"provider": "anthropic", "billing_tier": "subscription", "session_id": "sess-other",
+                                  "output_path": str(other), "validation_exit_code": 0}), encoding="utf-8")
+    code, summary, prompts = run_qg(
+        tmp_path, "--provider", "anthropic", *SUB_ONLY, "--resume", "sess-explicit", capsys=capsys,
+    )
+    assert code == 0, summary
+    assert summary["resumed"] is True
+    assert_same_section(prompts)
+    call, = validate_calls(tmp_path / "contracts", "prior-obligations")
+    prior = review_dir_of(tmp_path) / "round-1.json"
+    assert call["prior_sha256"] == hashlib.sha256(prior.read_bytes()).hexdigest()
+
+
+def test_prior_obligations_route_first_run_has_empty_section(tmp_path, capsys):
+    commit_fixture(tmp_path)
+    make_fake_contracts(tmp_path)
+    code, summary, prompts = run_qg(tmp_path, "--provider", "anthropic", *SUB_ONLY, capsys=capsys)
+    assert code == 0, summary
+    assert_same_section(prompts, [], {})
+    assert "prior_obligation_dispositions: []" in prompts[0]
+    assert validate_calls(tmp_path / "contracts", "prior-obligations") == []
+    check, = validate_calls(tmp_path / "contracts", "quality-gate")
+    assert "--prior" not in check["args"]
+    assert json.loads(Path(summary["meta_path"]).read_text())["prior_obligations"] is None
+
+
+def test_prior_obligations_route_prior_without_obligations(tmp_path, capsys):
+    prepare_prior(tmp_path, obligations=[], prior_result={"verdict": "pass", "findings": []})
+    code, summary, prompts = run_qg(tmp_path, "--provider", "anthropic", *SUB_ONLY, capsys=capsys)
+    assert code == 0, summary
+    assert_same_section(prompts, [], {})
+    assert len(validate_calls(tmp_path / "contracts", "prior-obligations")) == 1
+    check, = validate_calls(tmp_path / "contracts", "quality-gate")
+    assert "--prior" in check["args"]
+    record = json.loads(Path(summary["meta_path"]).read_text())["prior_obligations"]
+    assert record["obligation_ids"] == [] and record["sha256"]
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
+@pytest.mark.parametrize("flags", [("--resume",), ("--with-prior",)])
+def test_prior_obligations_route_spec_and_code_have_no_section(tmp_path, capsys, kind, flags):
+    prepare_prior(tmp_path, kind=kind)
+    code = run_mock_review(tmp_path, "--kind", kind, "--model", "test", "--provider", "anthropic", *SUB_ONLY, *flags)
+    summary = json.loads(capsys.readouterr().out)
+    assert code == 0, summary
+    prompt, = reviewer_prompts(tmp_path)
+    assert "## 前回の義務" not in prompt and "prior_obligation_dispositions" not in prompt
+    assert validate_calls(tmp_path / "contracts", "prior-obligations") == []
+    assert json.loads(Path(summary["meta_path"]).read_text())["prior_obligations"] is None
+
+
+def prepare_pi_prior(tmp: Path, monkeypatch, capsys) -> tuple[Path, dict]:
+    """A first pi quality-gate round that saved a session, then rewritten to carry the four prior obligations."""
+    pi = prepare_pi(tmp, monkeypatch)
+    (tmp / "pi-mode.txt").write_text("save-session", encoding="utf-8")
+    code, summary, _ = run_qg(tmp, "--pi-cmd", str(pi), capsys=capsys)
+    assert code == 0, summary
+    Path(summary["output_path"]).write_text(json.dumps(PRIOR_RESULT, ensure_ascii=False), encoding="utf-8")
+    (tmp / "contracts" / "prior-obligations.json").write_text(json.dumps(FOUR_KINDS), encoding="utf-8")
+    (tmp / "pi-mode.txt").write_text("ok", encoding="utf-8")
+    return pi, json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(("mode", "flags", "modes", "backends"), [
+    ("ok", ("--resume",), ["resume"], ["pi"]),
+    ("ok", ("--with-prior",), ["fresh"], ["pi"]),
+    ("ok", (), ["fresh"], ["pi"]),
+    ("reject-resume", ("--resume",), ["resume", "fresh"], ["pi", "pi"]),
+    ("missing-session", ("--resume",), ["fresh"], ["pi"]),
+    ("quota-assistant", (), ["fresh", "fresh"], ["pi", "codex"]),
+])
+def test_prior_obligations_route_pi(tmp_path, capsys, monkeypatch, mode, flags, modes, backends):
+    pi, meta = prepare_pi_prior(tmp_path, monkeypatch, capsys)
+    if mode == "missing-session":
+        (Path(meta["home_dir"]) / "sessions" / "nested" / "review.jsonl").unlink()
+    else:
+        (tmp_path / "pi-mode.txt").write_text(mode, encoding="utf-8")
+    code, summary, prompts = run_qg(tmp_path, "--pi-cmd", str(pi), *flags, capsys=capsys)
+    assert code == 0, summary
+    executed = [a for a in summary["attempts"] if a["mode"]]
+    assert [a["mode"] for a in executed] == modes
+    assert [a["backend"] for a in executed] == backends
+    assert len(prompts) == len(modes)
+    assert_same_section(prompts)
+    assert len(validate_calls(tmp_path / "contracts", "prior-obligations")) == 1
