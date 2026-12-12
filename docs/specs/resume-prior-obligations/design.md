@@ -14,8 +14,8 @@ ID: "resume-prior-obligations"
 - `build_prompt()` の中で、2つの責務を分ける。
   - `include_prior_handoff`（今のまま）: 白紙のセッションに前回の指摘の本文と著者回答を渡すか。セッションの種類で変わる。
   - `prior_context`（新規）: 今回の検査が要求する前回の義務。quality-gate では経路によらず必ず欄にする。spec・code では `None` で、欄を作らない（R8）。
-- 義務の欄の文は quality-gate 専用のテンプレート `prompts/prior-obligations.md` に置き、一覧は review-run が値を加工せずに JSON の配列として後ろに付ける。共有の `re-review-resume.md`・`re-review-handoff.md` には quality-gate の規則を書かない（R4・R7・R8）。
-- 取れないときは `[]` で続けず、レビュアーを起動する前に返す（R5・R6）。止める理由は終了コードで2つに分ける（要件 D8）: 前回の結果が読めない・契約が前回を不正とした → 20、契約が対応していない・壊れた出力・`validate-review.py` がない・明示のセッションと前回の対応が確かめられない → 64。
+- 義務の欄の文は quality-gate 専用のテンプレート `prompts/prior-obligations.md` に置き、一覧は review-run が値を加工せずに JSON の配列として後ろに付ける。続けて、指摘と `incomplete` の観点の義務について、固定した前回の結果の該当オブジェクトを `obligation_id` をキーにした参照の JSON として付ける。参照は一覧の各IDの説明で、一覧を作り直さない（導出は契約だけが持つ）。指摘の本文の引き継ぎがない経路でも、レビュアーが各IDの指す問題を特定できる。共有の `re-review-resume.md`・`re-review-handoff.md` には quality-gate の規則を書かない（R4・R7・R8）。
+- 取れないときは `[]` で続けず、レビュアーを起動する前に返す（R5・R6）。「前回があるはず」は quality-gate では `latest.meta.json` の有無（と明示のセッションの meta）で決め、存在するのに読めないときは初回にしない（要件 D10）。止める理由は終了コードで2つに分ける（要件 D8）: `latest.meta.json` が壊れている・前回の結果が読めない・契約が前回を不正とした → 20、契約が対応していない・壊れた出力・`validate-review.py` がない・明示のセッションと前回の対応が確かめられない → 64。
 
 ### 採らなかった案
 - `include_prior` の条件から `not can_resume` を外すだけ: 再開でも P0・P1 の本文は入るが、`extract_prior_summary()` は義務のIDを作れず（`next_obligations` は出力にない）、ハッシュのIDは渡らない。どちらもない新しいセッションの不整合も残る。
@@ -60,13 +60,15 @@ ID: "resume-prior-obligations"
   - `sha256: str | None`（写した前回の結果のバイト列の SHA-256）
   - `prior_snapshot: Path | None`（写した前回の結果のパス。検査の `--prior` に渡す）
   - `campaign_snapshot: Path`（写したキャンペーンのパス。取得と検査の `--campaign` に渡す）
+  - `details: dict[str, dict]`（参照。キーは `finding`・`incomplete_perspective` の義務の `obligation_id`、値は前回の結果の該当オブジェクト。0件なら `{}`）
   - `meta_record() -> dict | None`: 前回があれば `{"source_path", "sha256", "obligation_ids": [各 obligation_id]}`、なければ `None`。
 - `prepare_prior_context(cfg, prev_meta, campaign: LoadedInput, expected_sha: str, snapshot_dir: Path) -> PriorContext`
   - `snapshot_dir / "campaign.json"` に `campaign.raw` を書く。
   - `prev_meta` が空: `PriorContext(obligations=[], source_path=None, sha256=None, prior_snapshot=None, campaign_snapshot=...)`。単位1のモードを呼ばない。
-  - `prev_meta` が空でない: `output_path` がない、または `Path(output_path).read_bytes()` が `OSError` なら `PriorObligationsError(20, ["prior result is missing or unreadable: <path>"])`。読めたら `snapshot_dir / "prior.json"` に書き、`fetch_prior_obligations(cfg.contract_dir, campaign_snapshot, prior_snapshot, expected_sha)` を呼ぶ。
-- `build_prompt(..., prior_context: PriorContext | None = None)`: `prior_context` があれば、`render_prior_obligations(prior_context.obligations)` を、再開の分岐では `campaign_sections` の後ろ、新しいセッションの分岐では `campaign_sections` と更新パケット・仕様の後、引き継ぎ（handoff）の前に入れる。どちらの分岐でも同じ文字列。
-- `render_prior_obligations(obligations: list[dict[str, str]]) -> str`: `load_prompt_file("prior-obligations.md")` の後に、空行を挟んで ```` ```json ```` のフェンスで `json.dumps(obligations, ensure_ascii=False, indent=2)` を1つだけ置く。テンプレートに `.format()` を使わない（JSON の波括弧を壊さない）。
+  - `prev_meta` が空でない: `output_path` がない、または `Path(output_path).read_bytes()` が `OSError` なら `PriorObligationsError(20, ["prior result is missing or unreadable: <path>"])`。読めたら `snapshot_dir / "prior.json"` に書き、`fetch_prior_obligations(cfg.contract_dir, campaign_snapshot, prior_snapshot, expected_sha)` を呼ぶ。続けて写したバイト列を `json.loads` し、一覧の `finding` の義務は `findings` の中で `id == value` の最初の要素、`incomplete_perspective` の義務は `perspectives` の中で `id == value` の最初の要素を `details[obligation_id]` に入れる。読めない・該当がない（契約が通した前回と食い違う）ときは `PriorObligationsError(64, ["prior result does not match the contract's obligations: <obligation_id>"])`。
+- `load_meta_strict(path: Path) -> dict | None`: ファイルがなければ `None`。あるのに読めない・JSON でない・オブジェクトでないときは `PriorObligationsError(20, ["latest.meta.json is unreadable: <path>"])`。quality-gate の `latest.meta.json` の読み込みだけに使い、spec・code は今の `load_latest_meta()` のまま。
+- `build_prompt(..., prior_context: PriorContext | None = None)`: `prior_context` があれば、`render_prior_obligations(prior_context.obligations, prior_context.details)` を、再開の分岐では `campaign_sections` の後ろ、新しいセッションの分岐では `campaign_sections` と更新パケット・仕様の後、引き継ぎ（handoff）の前に入れる。どちらの分岐でも同じ文字列。
+- `render_prior_obligations(obligations: list[dict[str, str]], details: dict[str, dict]) -> str`: `load_prompt_file("prior-obligations.md")` の後に、空行を挟んで ```` ```json ```` のフェンスで `json.dumps(obligations, ensure_ascii=False, indent=2)`（一覧。見出しの後の最初のフェンス）、続けて固定の小見出し `### 前回の結果の該当項目（参照）` と2つ目のフェンスで `json.dumps(details, ensure_ascii=False, indent=2)` を置く。テンプレートに `.format()` を使わない（JSON の波括弧を壊さない）。
 - `extract_prior_summary(prev_result_path)`: `next_obligations` の読み取りと `"Prior obligations:"` の部分を消す。P0・P1 の抽出は今のまま。
 
 ### プロンプトの欄（`prompts/prior-obligations.md`）
@@ -76,6 +78,7 @@ ID: "resume-prior-obligations"
 - `status` は `still_open`・`closed`・`disproved`・`superseded` のどれか。`still_open` なら、その項目（同じIDの指摘、`incomplete` の観点、同じ文字列の `unreviewed_areas`・`unresolved_items`）を今回の結果にも残す。それ以外なら今回の結果に残さない。
 - `evidence` には今回の SHA での具体的な根拠を書く。著者の「直した」という主張だけで `closed` にしない。
 - 一覧が空（`[]`）なら `prior_obligation_dispositions: []` を返す。
+- 後ろの「前回の結果の該当項目（参照）」は、指摘と `incomplete` の観点の義務のIDが指す前回の項目の中身。処置の対象と順序は一覧だけで決める。
 
 ### meta（`round-<n>.meta.json`・`latest.meta.json`）
 - 新しいキー `prior_obligations`: quality-gate では `PriorContext.meta_record()`（前回がなければ `null`）、spec・code では `null`。ほかのキーは変えない。
@@ -87,6 +90,7 @@ ID: "resume-prior-obligations"
 `execute_review()` の流れ（変わるところに ★）:
 1. `HEAD`・`--expected-sha`・スキーマ・`--output` の検査（今のまま）。
 2. `latest_meta` を読み、`--resume <セッションID>` なら `find_session_meta()`（今のまま）。
+   - ★ `cfg.kind == "quality-gate"` では `latest_meta` を `load_meta_strict()` で読む。`PriorObligationsError`（存在するのに壊れている）なら exit 20 で返す（レビュアーを起動しない）。`None` は今の `{}` と同じ（初回）。
    - ★ `cfg.kind == "quality-gate"` で `--resume <セッションID>`（`latest` でない）のとき: `session_meta` が空なら exit 64（`"quality-gate resume session not found in review dir; cannot bind its prior result"`）。`session_meta["validation_exit_code"]` が 0・10 でなければ exit 64（`"quality-gate resume session has no valid prior result"`）。今の `provider == "auto"` の 64 より先に判定する。spec・code は今のまま。
 3. 応答メモ、packet・campaign の読み込み、文書の束縛（今のまま）。
 4. ★ quality-gate なら、`tempfile.TemporaryDirectory(prefix="review-run-prior-")` を作り（`execute_review()` のどの `return` でも消えるよう `ExitStack` か `try/finally` で囲む）、`prepare_prior_context()` を呼ぶ。`PriorObligationsError` なら、その `exit_code` と要約を返す（レビュアーを起動しない）。`--no-validate` でも行う。
@@ -101,18 +105,18 @@ ID: "resume-prior-obligations"
 ## 検証の方法
 
 テストは mock の claude・codex・pi（既存の `make_mock_claude`・`make_mock_codex`・`make_mock_pi`。プロンプト全体を記録のファイルに書く）と、2種類の契約で確かめる。
-- fake の契約（`make_fake_contracts()` を広げる）: `--kind prior-obligations` のとき、引数（`--campaign`・`--prior`・`--expected-sha`）と `--prior` のファイルの SHA-256 を記録のファイルに追記し、テストが置いたファイル（なければ `[]`）の一覧を契約の形で返す。テストが置いた終了コード・壊れた出力に切り替えられる。`--kind quality-gate` のときも引数と `--prior` の内容の SHA-256 を記録する。
+- fake の契約（`make_fake_contracts()` を広げる）: `--kind prior-obligations` のとき、引数（`--campaign`・`--prior`・`--expected-sha`）と `--campaign`・`--prior` のファイルの SHA-256 を記録のファイルに追記し、テストが置いたファイル（なければ `[]`）の一覧を契約の形で返す。テストが置いた終了コード・壊れた出力に切り替えられる。`--kind quality-gate` のときも引数と `--campaign`・`--prior` の内容の SHA-256 を記録する。
 - 本物の契約（単位1を入れた `validate-review.py`）: 契約のディレクトリは `resolve_contract_dir()`（`REVIEW_CONTRACT_DIR`）で決める。`validate-review.py --help` に `prior-obligations` がなければ skip。ただし環境変数 `REVIEW_RUN_REQUIRE_PRIOR_OBLIGATIONS_CONTRACT=1` のときは skip せず失敗にする（契約がないのに合格に見せない）。テスト名に `real_contract` を含める。
 
 | 受け入れ条件 | seam | 観測 |
 |---|---|---|
 | AC1 | fake の契約の記録、mock のレビュアーの記録 | `prior-obligations` の呼び出しが1回、レビュアーの最初の呼び出しより前（記録の順序）、`--campaign`・`--prior` が写しのパス、`--expected-sha` が `HEAD` |
-| AC2 | 本物の契約。4種類と P2・P3・`complete` の観点、日本語・空白・改行の値を持つ前回の結果。プロンプトの見出し `## 前回の義務（prior_obligations）` の後の最初の JSON のフェンスを読む | 取り出した配列が、同じ写しを本物の `--kind prior-obligations` に通した `prior_obligations` と等しい。P2・P3・`complete` の観点のIDがない |
+| AC2 | 本物の契約。4種類と P2・P3・`complete` の観点、日本語・空白・改行の値を持つ前回の結果。プロンプトの見出し `## 前回の義務（prior_obligations）` の後の最初の JSON のフェンス（一覧）と、小見出し `### 前回の結果の該当項目（参照）` の後のフェンス（参照）を読む | 一覧が、同じ写しを本物の `--kind prior-obligations` に通した `prior_obligations` と等しい。P2・P3・`complete` の観点のIDがない。参照のキーが指摘・観点の義務のIDの集合で、値が前回の結果の該当オブジェクト。どちらもない新しいセッションでも同じ |
 | AC3 | fake の契約（一覧は4種類の固定値）、mock の claude・codex・pi、既存の resume・fallback・circuit のテストの組み立て | 各経路の各試行の記録のプロンプトから取り出した配列が固定値と等しく、1回の実行の試行どうしで欄の文字列が同じ。経路の一覧は plan.md の S4 の表 |
-| AC4 | fake の契約が `[]`、初回（`latest.meta.json` なし） | 欄があり配列が `[]`、規則の「`[]` を返す」の文がある。初回は `prior-obligations` の呼び出しがない |
-| AC5 | fake の契約の終了コード・出力の切り替え、`output_path` のない meta、消した前回のファイル、`validate-review.py` を消した契約 | 終了コード（(a)(b) 20、(c)(d) 64）、標準出力の `error`、mock のレビュアーの記録がない、`latest.meta.json` のバイト列が変わらない、`round-*` がない |
+| AC4 | fake の契約が `[]`、初回（`latest.meta.json` なし） | 欄があり配列が `[]`、参照が `{}`、規則の「`[]` を返す」の文がある。初回は `prior-obligations` の呼び出しがない |
+| AC5 | fake の契約の終了コード・出力の切り替え、`output_path` のない meta、消した前回のファイル、`validate-review.py` を消した契約、途中で切れた JSON・配列の `latest.meta.json` | 終了コード（(a)(b)(e) 20、(c)(d) 64）、標準出力の `error`、mock のレビュアーの記録がない、`latest.meta.json` のバイト列が変わらない、`round-*` がない |
 | AC6 | `--provider anthropic --resume <ID>` で meta なし、`validation_exit_code` 20・`null` の round の meta、0 の round の meta | 前の3つで exit 64 と記録なし。最後は fake の記録の `--prior` の SHA-256 がその回の結果と等しい |
-| AC7 | mock のレビュアーが、実行中に元の前回の結果を書き換える（mock の claude の中で、テストが渡したパスへ書く） | fake の記録の `--kind quality-gate` の `--prior` の SHA-256 と meta の `prior_obligations.sha256` が、書き換え前の内容の SHA-256 |
+| AC7 | mock のレビュアーが、実行中に元の前回の結果とキャンペーンを書き換える（mock の claude の中で、テストが渡したパスへ書く） | fake の記録の `--kind quality-gate` の `--prior`・`--campaign` の内容の SHA-256 が、`--kind prior-obligations` に渡ったものと等しく、書き換え前の内容のもの。meta の `prior_obligations.sha256` も書き換え前 |
 | AC8 | 本物の契約。mock のレビュアーが、プロンプトの欄だけから処置を作るモード（全件 `closed` と項目を外した結果、全件 `still_open` と項目を残した結果、空・1件欠け・順序の入れ替え、0件で `[]`） | `review-run` の終了コード 0・10・20・20・20・0、20 のとき `latest.meta.json` が変わらない |
 | AC9 | `extract_prior_summary()` の単体テスト（`next_obligations` を持つ JSON を渡す）、テンプレートのファイル | 返り値に `next_obligations` の中身がない。`re-review-*.md` に `next_obligations` がない |
 | AC10 | spec・code の `--resume`・`--with-prior` の実行、fake の契約の記録 | プロンプトに見出し `## 前回の義務` がなく、`prior-obligations` の呼び出しがない。既存の `test_fresh_handoff_includes_only_prior_p0_p1_across_review_kinds` が通る |
@@ -128,7 +132,7 @@ ID: "resume-prior-obligations"
 | R2 | AC1・AC7 | 方針、`PriorContext`、状態と処理の4・8 |
 | R3 | AC2・AC3 | 方針、`build_prompt`、状態と処理の6 |
 | R4 | AC2・AC4 | プロンプトの欄、`render_prior_obligations` |
-| R5 | AC5 | 方針、`fetch_prior_obligations`・`prepare_prior_context`、失敗の要約 |
+| R5 | AC5 | 方針、`fetch_prior_obligations`・`prepare_prior_context`・`load_meta_strict`、状態と処理の2・4、失敗の要約 |
 | R6 | AC6 | 状態と処理の2 |
 | R7 | AC9 | 構成と責務、`extract_prior_summary` |
 | R8 | AC10 | 方針、`build_prompt`（`prior_context` は quality-gate だけ） |
