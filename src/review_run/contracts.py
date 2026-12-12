@@ -138,6 +138,9 @@ def run_validate_review(
     script = contract_dir / "validate-review.py"
     if not script.is_file():
         return 20, {"ok": False, "error": f"validate-review.py not found at {script}"}, ""
+    if kind == "quality-gate" and prior_path is not None and not prior_path.is_file():
+        # A prior result was bound to this run; dropping --prior would silently skip its obligations.
+        return 20, {"ok": False, "error": f"prior result not found at {prior_path}"}, ""
 
     cmd = [
         sys.executable,
@@ -151,7 +154,7 @@ def run_validate_review(
     ]
     if kind == "quality-gate" and campaign_path:
         cmd.extend(["--campaign", str(campaign_path)])
-    if kind == "quality-gate" and prior_path and prior_path.is_file():
+    if kind == "quality-gate" and prior_path is not None:
         cmd.extend(["--prior", str(prior_path)])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

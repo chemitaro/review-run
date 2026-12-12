@@ -29,8 +29,9 @@ ID: "resume-prior-obligations"
 
 | ステップ | コミット | 実行したコマンド | 結果 |
 |---|---|---|---|
-| S0 | （記録のみ。S1 と同じコミット） | `uvx pytest -q tests`、`ruff check src tests`、`node --test tests/pi_extensions/`、`python3 <unit1-contracts>/validate-review.py --help`、`git -C <unit1> log -1` | 173 passed、ruff 合格、node 9 pass。基準と一致。`--kind` に `prior-obligations` あり |
-| S1 | 本コミット（`fetch_prior_obligations`） | Red: `uvx pytest -q tests -k fetch_prior_obligations`（`PriorObligationsError` の ImportError）。Green: 同（24 passed）、`uvx pytest -q tests`（197 passed）、`ruff check src tests`（合格） | fake の契約（`FAKE_VALIDATE_REVIEW`）を `--kind prior-obligations` に答え、呼び出しを `validate-calls.jsonl` に記録する形に広げた。0・20・64・2・複数行・`valid` 偽・キーの過不足・`kind` の外・UTF-8 でないバイト・スクリプトなし・`OSError` を design の分類どおりに確認 |
+| S0 | `78e0194`（記録のみ。S1 と同じコミット） | `uvx pytest -q tests`、`ruff check src tests`、`node --test tests/pi_extensions/`、`python3 <unit1-contracts>/validate-review.py --help`、`git -C <unit1> log -1` | 173 passed、ruff 合格、node 9 pass。基準と一致。`--kind` に `prior-obligations` あり |
+| S1 | `78e0194` | Red: `uvx pytest -q tests -k fetch_prior_obligations`（`PriorObligationsError` の ImportError）。Green: 同（24 passed）、`uvx pytest -q tests`（197 passed）、`ruff check src tests`（合格） | fake の契約（`FAKE_VALIDATE_REVIEW`）を `--kind prior-obligations` に答え、呼び出しを `validate-calls.jsonl` に記録する形に広げた。0・20・64・2・複数行・`valid` 偽・キーの過不足・`kind` の外・UTF-8 でないバイト・スクリプトなし・`OSError` を design の分類どおりに確認 |
+| S2 | 本コミット | Red: `uvx pytest -q tests -k validate_review_prior`（前回のファイルがないとき 0 が返り 1 failed）。Green: 同（4 passed）、`uvx pytest -q tests`（201 passed）、`ruff check src tests`（合格） | quality-gate で前回のパスが渡されファイルでないとき、契約を呼ばず 20。あれば `--prior` が付く。spec・code は前回のパスを無視（今のまま）。呼び出し元は `runner.py` の1箇所だけ |
 
 ## コードレビュー
 

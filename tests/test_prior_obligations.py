@@ -12,7 +12,7 @@ import pytest
 
 from test_review_run import make_fake_contracts, validate_calls
 
-from review_run.contracts import PriorObligationsError, fetch_prior_obligations
+from review_run.contracts import PriorObligationsError, fetch_prior_obligations, run_validate_review
 
 FOUR_KINDS = [
     {"obligation_id": "finding:QG-1", "kind": "finding", "value": "QG-1"},
@@ -133,3 +133,36 @@ def test_fetch_prior_obligations_uses_the_current_interpreter(fetch_inputs):
     command = run.call_args.args[0]
     assert command[1] == str(fetch_inputs[0] / "validate-review.py")
     assert run.call_args.kwargs.get("text") is not True
+
+
+def test_validate_review_prior_missing_file_is_20_without_calling_contract(fetch_inputs):
+    contract_dir, campaign, prior = fetch_inputs
+    result = prior.with_name("result.json")
+    result.write_text("{}", encoding="utf-8")
+    missing = prior.with_name("missing-prior.json")
+    code, record, _ = run_validate_review(contract_dir, "quality-gate", result, "a" * 40, campaign, missing)
+    assert code == 20
+    assert record == {"ok": False, "error": f"prior result not found at {missing}"}
+    assert validate_calls(contract_dir) == []
+
+
+def test_validate_review_prior_passes_existing_file(fetch_inputs):
+    contract_dir, campaign, prior = fetch_inputs
+    result = prior.with_name("result.json")
+    result.write_text("{}", encoding="utf-8")
+    assert run_validate_review(contract_dir, "quality-gate", result, "a" * 40, campaign, prior)[0] == 0
+    assert run_validate_review(contract_dir, "quality-gate", result, "a" * 40, campaign, None)[0] == 0
+    with_prior, without_prior = validate_calls(contract_dir, "quality-gate")
+    assert with_prior["prior"] == str(prior)
+    assert without_prior["prior"] is None
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_validate_review_prior_is_ignored_for_spec_and_code(fetch_inputs, kind):
+    contract_dir, _, prior = fetch_inputs
+    result = prior.with_name("result.json")
+    result.write_text("{}", encoding="utf-8")
+    code, record, _ = run_validate_review(
+        contract_dir, kind, result, "a" * 40, None, prior.with_name("missing-prior.json"),
+    )
+    assert (code, record) == (0, {"ok": True, "exit_code": 0})
