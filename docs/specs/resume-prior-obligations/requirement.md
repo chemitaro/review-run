@@ -34,12 +34,12 @@ ID: "resume-prior-obligations"
 
 ## 観測可能な要件
 - **R1（義務の一覧の取得）**: `--kind quality-gate` の実行で前回の結果があるとき、review-run はレビュアーを起動する前に、単位1のモード（`validate-review.py --kind prior-obligations`）を1回だけ呼び、前回の義務の一覧を取る。review-run は義務の導出の写しを持たず、`validate-review.py` を import しない。
-- **R2（前回の結果の固定）**: 義務の一覧の取得と最後の検査（`--kind quality-gate --prior`）には、実行の始めに一度だけ読んだ同じ内容の前回の結果とキャンペーンを渡す。実行の途中で元のファイルが変わっても、両方は同じ内容を見る。
+- **R2（前回の結果の固定）**: 義務の一覧の取得、プロンプトに入れる前回の内容（義務の欄の参照と、引き継ぎ（handoff）の前回の P0・P1 の本文）、最後の検査（`--kind quality-gate --prior`）には、実行の始めに一度だけ読んだ同じ内容の前回の結果とキャンペーンを使う。実行の途中で元のファイルが変わっても、すべてが同じ内容を見る。
 - **R3（全経路での提示）**: `--kind quality-gate` では、次のすべての経路で、レビュアーのプロンプトに同じ形の「前回の義務」の欄を入れる: 再開（`--resume`、`--resume <セッションID>`）、`--with-prior` の新しいセッション、どちらもない新しいセッション、再開に失敗して新しいセッションに落ちたとき、課金枠の切り替え（API の枠 → サブスクリプションの枠）、Claude・Codex・pi のどのバックエンドでも。1回の実行の中で、どの候補・どの試行にも同じ一覧を渡す。
 - **R4（欄の中身）**: 欄は、取得した一覧を、そのままの順序と値（`obligation_id`・`kind`・`value`）で1つの JSON 配列として持ち、次の規則を書く: 「`prior_obligation_dispositions` に、一覧と同じ順序で1件ずつ、`obligation_id` と `kind` を変えずに書く」「`status` が `still_open` なら、その項目を今回の結果にも残す。`closed`・`disproved`・`superseded` なら残さない」「`evidence` は今回の SHA での根拠を書く」「0件なら `prior_obligation_dispositions: []`」。前回の結果がない（初回の）quality-gate でも、0件として同じ欄を入れる。
   - 欄は、一覧とは別に「前回の結果の該当項目」の参照を1つの JSON オブジェクトとして添える。キーは `kind` が `finding`・`incomplete_perspective` の義務の `obligation_id`、値は固定した前回の結果の中で `id` が `value` と等しい指摘（`findings` の要素）・観点（`perspectives` の要素）のオブジェクト全体。`unreviewed_area`・`unresolved_item` は `value` が項目の文字列そのものなので参照に入れない。0件なら `{}`。これで、指摘の本文の引き継ぎ（handoff）がない経路（どちらもない新しいセッション）でも、レビュアーは各IDが指す問題を特定できる。参照は義務の一覧を作り直すものではなく、一覧（R1）の各IDの説明だけを持つ。
-- **R5（取れないときに止める）**: quality-gate で前回の結果があるはずなのに読めない、または義務の一覧を取れないとき、`[]` として続けず、レビュアーを起動せずに失敗として返す。「あるはず」は、`review_dir` に `latest.meta.json` が存在する（ファイルの有無で決め、読めたかどうかでは決めない）こと、または `--resume <セッションID>` でその meta を見つけたこと。対応する失敗: (e) `latest.meta.json` が存在するのに読めない・JSON のオブジェクトでない（今の `load_meta()` は `{}` を返して初回と区別できないので、quality-gate では区別する）、(a) `prev_meta` に `output_path` がない、またはそのファイルが読めない、(b) 単位1のモードが 20、(c) 単位1のモードが 64・それ以外の終了コード・1行の JSON でない・0 なのに `prior_obligations` が契約の形でない（未対応の古い契約を含む）、(d) `validate-review.py` がない。spec・code の `latest.meta.json` の読み方は変えない。
-- **R6（明示のセッションIDと前回の結果の対応）**: `--kind quality-gate` で `--resume <セッションID>` を指定したとき、そのセッションの meta が `review_dir` に見つからない、または見つかった meta の `validation_exit_code` が 0・10 でない（無効や未検査の回）なら、レビュアーを起動せずに exit 64 で返す。再開するセッションと検査の前回の結果が別のレビューに由来することを防ぐ。
+- **R5（取れないときに止める）**: quality-gate で前回の結果があるはずなのに読めない、または義務の一覧を取れないとき、`[]` として続けず、レビュアーを起動せずに失敗として返す。「あるはず」は、`review_dir` に `latest.meta.json` が存在する（`os.path.lexists` で決め、中身や読めたかどうかでは決めない。壊れたシンボリックリンクも「存在する」）こと、または `--resume <セッションID>` でその meta を見つけたこと。「あるはず」なら、meta の中身が `{}` でも初回にしない。対応する失敗: (e) `latest.meta.json` が存在するのに読めない・JSON のオブジェクトでない（今の `load_meta()` は `{}` を返して初回と区別できないので、quality-gate では区別する）、(a) `prev_meta` に `output_path` がない・空でない文字列でない（中身が `{}` の meta を含む）、またはそのファイルが読めない、(b) 単位1のモードが 20、(c) 単位1のモードが 64・それ以外の終了コード・1行の JSON でない・0 なのに `prior_obligations` が契約の形でない（未対応の古い契約を含む）、(d) `validate-review.py` がない・起動できない、(f) 写し（一時ディレクトリ、写しのファイル）を作れない。spec・code の `latest.meta.json` の読み方は変えない。
+- **R6（明示のセッションIDと前回の結果の対応）**: `--kind quality-gate` で `--resume <セッションID>` を指定したとき、そのセッションの meta が `review_dir` に見つからない、または見つかった meta の `validation_exit_code` が整数の 0・10 でない（無効・未検査の回、真偽値を含む）なら、レビュアーを起動せずに exit 64 で返す。`find_session_meta()` は今のまま（`latest.meta.json`、次に round の番号の大きい順で最初に一致した meta）を使い、同じセッションの後の回が無効なら、前の有効な回があっても止める（安全側。有効な回から再開したいときは、その回を `latest.meta.json` にした状態で `--resume` を使うか、新しいセッションにする）。再開するセッションと検査の前回の結果が別のレビューに由来することを防ぐ。
 - **R7（`next_obligations` の除去）**: `extract_prior_summary()` は `next_obligations` を読まない。引き継ぎの文脈として、前回の P0・P1 の指摘の本文だけを持つ。`re-review-resume.md` と `re-review-handoff.md` から `next_obligations` の言葉を除き、存在する欄だけを書く。
 - **R8（仕様レビュー・コードレビューへの不混入）**: `--kind spec`・`--kind code` のプロンプトには「前回の義務」の欄と処置の規則を入れず、義務の取得も呼ばない。今の振る舞い（`--resume`・`--with-prior` での P0・P1 の引き継ぎ、検査、終了コード）を変えない。
 - **R9（検査の `--prior` の扱い）**: quality-gate の検査は、R2 で固定した前回の結果があれば必ず `--prior` を付ける。`--prior` に渡すはずのファイルがないときに黙って `--prior` を外さない（`contracts.py` の今の挙動をやめ、exit 20 にする）。前回の結果がない初回は今と同じく `--prior` を付けない。
@@ -61,7 +61,7 @@ ID: "resume-prior-obligations"
 - 前回の結果が P2・P3 だけ・`pass`・網羅完了: 義務は0件。欄は空の配列と「`[]` を返す」の規則を持ち、続ける。
 - 初回（`latest.meta.json` が存在せず、明示のセッションIDもない）: 単位1のモードを呼ばない。欄は0件で入れ、検査に `--prior` を付けない。
 - `latest.meta.json` が存在するのに壊れている（書き込みの中断で JSON が欠けたなど）: R5(e)。exit 20、レビュアーを起動しない。初回として扱わない。
-- `prev_meta` に `output_path` がない・ファイルが読めない: R5(a)。exit 20、レビュアーを起動しない。
+- `latest.meta.json` の中身が `{}`、`output_path` がない・文字列でない・ファイルが読めない: R5(a)。exit 20、レビュアーを起動しない。
 - 単位1のモードが 20（前回の結果やキャンペーンが不正）: R5(b)。exit 20、`errors` を添える。
 - 単位1を入れる前の古い `validate-review.py`（`--kind prior-obligations` を argparse が 64 で拒む）・壊れた出力: R5(c)。exit 64 で「契約が対応していない、または壊れた出力」と返す。
 - 再開に失敗して同じ候補の新しいセッションに落ちる・次の候補へ進む・課金枠が替わる: 同じ一覧の欄を入れ直す（取り直さない）。
@@ -77,9 +77,9 @@ ID: "resume-prior-obligations"
 - AC2: 4種類の義務（P0・P1 の指摘、`incomplete` の観点、`unreviewed_areas`、`unresolved_items`）を持つ前回について、プロンプトの「前回の義務」の欄から取り出した JSON 配列が、単位1のモードが返した `prior_obligations` と完全に一致する（R3・R4）。P2・P3 の指摘と `complete` の観点は入らない（本物の契約の結合テストで確かめる）。参照の JSON のキーが `finding`・`incomplete_perspective` の義務の `obligation_id` の集合と等しく、各値が前回の結果の該当の指摘・観点のオブジェクトと等しい。どちらもない新しいセッションでも同じ参照が入る。
 - AC3: AC2 が、再開（Claude・Codex・pi）、`--with-prior`、どちらもない新しいセッション、再開の失敗からの新しいセッション、課金枠の切り替え（Claude・Codex の API の枠 → サブスクリプション、pi の API の枠 → 公式 CLI）、`--resume <セッションID>` のすべてで成り立ち、1回の実行の中の試行どうしで欄が同じ（R3）。
 - AC4: 前回が義務0件のとき、および初回のとき、欄は空の配列・空の参照 `{}`・「`[]` を返す」の規則を持つ（R4）。
-- AC5: R5 の (a)〜(e) のそれぞれで、レビュアーが起動されず（mock の呼び出しの記録がない）、決めた終了コード（(a)(b)(e) は 20、(c)(d) は 64）と理由が返り、`latest.meta.json` が変わらない。
-- AC6: quality-gate の `--resume <セッションID>` で、meta が見つからない（`--provider` 明示）・無効の回・未検査の回のとき、レビュアーを起動せず exit 64（R6）。有効な回なら、その回の結果から義務を取り、その結果を `--prior` に渡す。
-- AC7: 取得と検査が同じ内容を使う: 取得の後、検査の前に元の前回の結果とキャンペーンを書き換えても、検査に渡る `--prior`・`--campaign` の内容と meta の `prior_obligations.sha256` は取得のときのもの（R2・R10）。
+- AC5: R5 の (a)〜(f) のそれぞれ（(a) は中身が `{}` の `latest.meta.json` と、`output_path` が文字列でない meta を含む。(e) は途中で切れた JSON・配列・壊れたシンボリックリンク）で、レビュアーが起動されず（mock の呼び出しの記録がない）、決めた終了コード（(a)(b)(e)(f) は 20、(c)(d) は 64）と理由が返り、`latest.meta.json` が変わらない。
+- AC6: quality-gate の `--resume <セッションID>` で、meta が見つからない（`--provider` 明示）・無効の回・未検査の回・`validation_exit_code` が真偽値の回のとき、レビュアーを起動せず exit 64（R6）。有効な回なら、その回の結果から義務を取り、その結果を `--prior` に渡す。
+- AC7: 取得と検査が同じ内容を使う: 取得の後、検査の前に元の前回の結果とキャンペーンを書き換えても、検査に渡る `--prior`・`--campaign` の内容、meta の `prior_obligations.sha256`、再開の失敗の後の新しいセッションのプロンプトの引き継ぎ（前回の P0・P1 の本文）は取得のときのもの（R2・R10）。
 - AC8: 本物の契約（単位1を入れた `validate-review.py`）との結合: プロンプトの欄だけから処置を作る mock のレビュアーで、全件 `closed`（項目を今回の結果から外す）なら exit 0、`still_open`（項目を残す）なら exit 10。処置が空・1件欠ける・順序が違うなら exit 20 で `latest.meta.json` が変わらない。前回が0件で `[]` なら exit 0（R1〜R4・R11）。
 - AC9: `extract_prior_summary()` が `next_obligations` を読まず、`re-review-resume.md`・`re-review-handoff.md` に `next_obligations` の語がない（R7）。
 - AC10: spec・code の `--resume`・`--with-prior` で、プロンプトに「前回の義務」の欄と処置の規則がなく、単位1のモードが呼ばれず、既存の P0・P1 の引き継ぎのテストがそのまま通る（R8）。
@@ -91,7 +91,7 @@ ID: "resume-prior-obligations"
 - 単位1（`validate-review.py --kind prior-obligations`）の契約は、単位1の設計書「## 単位2（review-run）が呼ぶ契約」（`/Volumes/990p2t/workspace/worktrees/orca/.agents/prior-obligations-mode/docs/specs/prior-obligations-mode/design.md`、spec-review 合格 `de12a77`）に従う。出力は1行の JSON、終了コード 0（取れた）・20（不正）・64（引数の誤り。古い契約の未対応を含む）。
 - 単位1は実装中で、マージは単位1が先。単位2の実装と結合テストは、単位1の worktree の `libexec/review-contracts` を `--contract-dir`（テストでは `REVIEW_CONTRACT_DIR`）に渡して確かめる。
 - review-run は Python 3.11 以上、依存なし（`dependencies = []`）を保つ。
-- 実の API キー・実のレビュアーはテストで使わない。mock の claude・codex・pi で確かめる。本物の契約で再開の再レビューを流す実地の確認は、マージの後に1回だけ行う（plan.md）。
+- 実の API キー・実のレビュアーはテストで使わない。mock の claude・codex・pi で確かめる。本物の契約で再開の再レビューを流す実地の確認は、マージの後に plan.md の「マージの後の手順」に従って行う（成立の条件は同じセッションの再開。白紙のセッションに切り替わった実行は成立に数えず、再開の実行は最大2回）。
 - `config.toml` の課金の経路に任せ、`--billing` を付けない（テストの中で経路を作るときを除く）。
 
 ## 決定事項
@@ -105,6 +105,7 @@ ID: "resume-prior-obligations"
 - D7: 処置の欄の規則は quality-gate 専用のテンプレートに置き、`re-review-resume.md`・`re-review-handoff.md`（全種類で共有）には quality-gate の規則を書かない（R8）。外部の相談 ChatGPT 5.5節。
 - D8: 終了コードの割り当て: 前回の結果が読めない・単位1のモードが 20 → exit 20（既存の「不正な入力・束縛」の 20 と同じ扱い）。契約が未対応・壊れた出力・`validate-review.py` がない・`--resume <セッションID>` の対応が確かめられない → exit 64（既存の「使い方・入力の誤り」、`resume session owner is incompatible` と同じ扱い）。仕様作成のセッションの判断。
 - D10: quality-gate では `latest.meta.json` の有無で「前回があるはず」を決め、存在するのに読めないときは止める（R5(e)）。仕様レビュー1回目の P1。仕様作成のセッションの判断。
+- D11: 収束しないときの外部の分析（ChatGPT Strict `96736ad` と Gemini Task）の一致した指摘を採った: 引き継ぎの本文も写しから読む（R2）、`{}`・文字列でない `output_path`・壊れたシンボリックリンク・写しの作成失敗を止める（R5）、`validation_exit_code` は整数だけを有効とする（R6、`spec_loader.py` の `_previous_bindings()` と同じ判定）。仕様作成のセッションの判断。記録は `.workbench/spec-review/resume-prior-obligations/escalation/external-analysis.md`。
 - D9: 版を 0.3.1 に上げる（振る舞いの修正。CLI の引数は増えない）。仕様作成のセッションの判断。
 
 ## 未決事項
