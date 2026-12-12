@@ -1574,9 +1574,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.3.0"
+    assert capsys.readouterr().out.strip() == "review-run 0.3.1"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.3.0"
+    assert metadata["project"]["version"] == "0.3.1"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
@@ -1590,6 +1590,22 @@ def test_release_help_explains_spec_inputs_and_outputs(capsys):
     for text in ("packet_version 2", "authority_paths", "review-run pin",
                  "exit 64", "--no-response-note", "round-<n>.check.json", "original contract"):
         assert text in help_text
+
+
+def test_release_with_prior_help_names_only_what_it_passes(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", "--help"])
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "obligations" not in help_text.replace("prior obligations", "")
+    for text in ("--with-prior", "prior P0/P1 findings", "prior obligations", "every route"):
+        assert text in help_text
+    readme = (SRC_DIR.parent / "README.md").read_text(encoding="utf-8")
+    for text in ("## quality-gate の前回の義務", "`--kind prior-obligations`", "`prior_obligation_dispositions`",
+                 "`prior_obligations`", "`--resume <session_id>`", "`validation_exit_code`",
+                 "src/review_run/prompts/prior-obligations.md"):
+        assert text in readme
+    assert "next_obligations" not in readme
 
 
 def test_release_help_explains_pi_api_backend(capsys):

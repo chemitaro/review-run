@@ -79,7 +79,8 @@ Examples:
   # Re-review from a specific session ID
   review-run run --kind spec --repo . --slug iss-123 --packet packet.json --resume <session_id>
 
-  # Fresh reviewer session that still carries prior P0/P1 findings/obligations
+  # Fresh reviewer session that still carries the prior P0/P1 findings and the author's response note.
+  # quality-gate always passes the prior obligations, on every route, with or without --with-prior.
   review-run run --kind spec --repo . --slug iss-123 --packet packet.json --with-prior
 
   # Check API key availability, config paths, circuit-breaker state, and latest review round
@@ -130,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SESSION_ID",
         help="Continue a previous reviewer session: bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. Omit for a fresh session (default).",
     )
-    sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject prior P0/P1 findings/obligations from latest.meta.json")
+    sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject the prior P0/P1 findings from latest.meta.json and the author's response note. quality-gate passes the prior obligations on every route regardless of this flag.")
     for flag, action in REMOVED_RUN_OPTIONS.items():
         sp_run.add_argument(flag, action=action, default=None, help=argparse.SUPPRESS)
     sp_run.add_argument("--inline-limit-kb", type=int, default=None, help="Inline spec size ceiling in KB before switching to .workbench snapshot (default: 120)")
