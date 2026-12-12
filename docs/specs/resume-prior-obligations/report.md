@@ -55,6 +55,19 @@ ID: "resume-prior-obligations"
 ## コードレビュー
 
 ## 最終品質ゲート
+- 結果: 合格（2026-12-12、試行1）。合格のコミット `9b74ca410577e46dc8bef029dc99b61d605053ca`（base_sha `1859a63ab5f7f4d6f3b175850742c9dc09e28af6`）。この記録はその後の記録だけのコミット（`record_paths` の中だけ）。
+- closure: `/Volumes/990p2t/workspace/worktrees/orca/review-run/resume-prior-obligations/.workbench/final-quality-gate/resume-prior-obligations/closure.md`
+- レビュー: `review-run 0.3.0`（入れてある直す前の版）`--kind quality-gate`、anthropic Opus 5.5（`claude-opus-5-5`）/ medium、billing_tier subscription（api_credit が circuit_open のため review-run がフォールバック）。観点 functional-correctness・requirements-closure・test-adequacy・compatibility-regression。`attempts/01/review.check.json`: status pass、P0 0・P1 0・P2 0・P3 0、coverage_complete true。2人目の意見なし（`second_opinion: none`）、Gemini は送っていない（`gemini_share: none`）。試行1で合格したため、外部の相談・収束しないときの分析は使っていない。
+- P2・P3: なし。
+- 使った `<contracts>`: 単位1（chemitaro/agents PR #21）は開始時点で OPEN のため、単位1の worktree の契約 `/Volumes/990p2t/workspace/worktrees/orca/.agents/prior-obligations-mode/libexec/review-contracts`（HEAD `d2da0ff`。合格のコミット `33a8d4d` との差分は記録だけ）。
+
+| # | コマンド | 終了コード |
+|---|---|---|
+| 1 | `uvx pytest -q tests` | 0（276 passed、10 skipped。skip は 2 で流す本物の契約のテスト） |
+| 2 | `REVIEW_CONTRACT_DIR=<unit1-contracts> REVIEW_RUN_REQUIRE_PRIOR_OBLIGATIONS_CONTRACT=1 uvx pytest -q tests -k real_contract` | 0（10 passed、skip 0） |
+| 3 | `ruff check src tests` | 0 |
+| 4 | `node --test tests/pi_extensions/` | 0（9 pass） |
+| 5 | `uv build --wheel --out-dir .workbench/build` と `zipfile` で `review_run/prompts/prior-obligations.md` の確認 | 0 |
 
 ## 逸脱と判断
 - テストのファイル: design の構成の表は `tests/test_review_run.py`・`tests/test_pi_backend.py` を挙げるが、plan の「テストのファイル名・関数名は実装担当が決め」に従い、新しいテストは `tests/test_prior_obligations.py`（S1〜S7）と `tests/test_prior_obligations_real_contract.py`（S8）に置いた。共有の fake の契約と mock の claude は `tests/test_review_run.py` で広げ、pi の経路は `tests/test_pi_backend.py` の `prepare_pi()` を使う。
