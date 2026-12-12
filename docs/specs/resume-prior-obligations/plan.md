@@ -81,7 +81,7 @@ ID: "resume-prior-obligations"
 - 仕様化（記録）: Opus 5.5（`claude-opus-5-5`）/ 推論レベルは起動した側が起動のときに指定した値（このセッションからは見えない。方針§2 の `standard` の仕様作成は medium）。起動した側: 統括役（依頼書 task_938610b57275、Phase A）
 - 実装担当: impl claude Opus 5.5（`claude-opus-5-5`）/ medium（理由: 依頼書が「実装担当を1つのセッションにまとめ、値は policy.md §3 から選ぶ」と指定した。§3「仕様が決まった通常の実装・修正」の行。Python の小さな修正と mock のテストで、ロジック・数学の中心のステップはない）
 - ステップの担当: S0〜S9 → impl（1つのセッション。仕様化のセッションは実装しない）
-- spec-reviewer: openai GPT-6.3 Astra / high（方針§2 の `standard` の `spec-reviewer` の行。`standard` なので2人目なし。Gemini のレーンは `gemini_share: none` のため送らない）、code-reviewer: なし（区切りなし）、quality-gate-reviewer: anthropic Opus 5.5 / medium（方針§2 の `standard` の行。2人目: なし）
+- spec-reviewer: openai GPT-6.2 Astra（`gpt-6.2-astra`）/ high（方針§2 の `standard` の `spec-reviewer` の行は GPT-6.3 Astra / high。2026-12-12 に `gpt-6.3-astra` が Codex の ChatGPT アカウントで「not supported」と拒まれ、API の枠も使用上限で失敗したため、方針§1 の規則5で同じ役割の1つ前の世代の値に置き換えた。`standard` なので2人目なし。Gemini のレーンは `gemini_share: none` のため送らない）、code-reviewer: なし（区切りなし）、quality-gate-reviewer: anthropic Opus 5.5 / medium（方針§2 の `standard` の行。2人目: なし）
 
 ## 検証
 - 開始時の基準: S0 で関門の 1・3・4 を流し、仕様作成のときの実測（`365fba4` で pytest 173件合格、ruff 合格、node 9件合格）と比べて report.md に書く。
