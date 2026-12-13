@@ -1,4 +1,6 @@
 """Google review series, distinct from the retrying provider loop."""
+import re
+from .contracts import run_validate_review
 import fcntl
 import uuid
 import shutil
@@ -217,3 +219,64 @@ def prepare(cfg, lane):
     state["pending"] = n
     lane.save()
     return row
+
+
+def validate(cfg, row, answer):
+    try:
+        match = re.fullmatch(r"```json\r?\n(.*?)\r?\n```", answer.strip(), re.S)
+        require(match, "invalid_answer", 20)
+        obj = strict(match[1].encode())
+        require(obj.keys() == {"result", "reads", "read_errors", "dispositions"}, "invalid_answer", 20)
+        expected = []
+        for item in row["manifest"]["files"]:
+            lines = verified(Path(item["path"]), item["sha256"]).decode().split("\n")
+            expected.append(dict(id=item["id"], first=lines[0], last=lines[-1]))
+        require(obj["read_errors"] == [] and isinstance(obj["reads"], list)
+                and len(expected) == len(obj["reads"]) and all(type(r["id"]) is int and r == e
+                    for r, e in zip(obj["reads"], expected)), "read_incomplete", 20)
+        result = obj["result"]
+        check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
+        directory = Path(row["manifest"]["prompt"]).parent
+        snapshots = {}
+        for name, h in row["snapshots"].items():
+            verified(directory / name, h)
+            snapshots[name] = directory / name
+        with tempfile.TemporaryDirectory(dir=cfg.review_dir) as tmp:
+            path = Path(tmp) / "result.json"
+            write(path, encode(result))
+            code, _, raw = run_validate_review(cfg.contract_dir, cfg.kind, path, row["head"],
+                snapshots.get("campaign.json"), snapshots.get("prior.json"), stdout_only=True)
+        check = strict(raw.encode(), True)
+        require(code in (0, 10) and check["valid"] is True and check["kind"] == cfg.kind
+                and check["reviewed_sha"] == result["reviewed_sha"] == row["head"]
+                and check["status"] == ("pass" if code == 0 else "fail"), "validation_failed", 20)
+        return code, obj, check
+    except (ValueError, TypeError, KeyError, OSError):
+        raise Stop("invalid_answer") from None
+
+
+def check_dispositions(kind, obligations, obj):
+    ds = obj["dispositions"]
+    if kind == "quality-gate":
+        require(ds == [], "invalid_dispositions", 20)
+        return
+    findings = obj["result"]["findings"]
+    used = set()
+    unchanged = []
+    require(isinstance(ds, list) and len(ds) == len(obligations), "invalid_dispositions", 20)
+    for item, prior_item in zip(ds, obligations):
+        require(isinstance(item, dict) and item.keys() == {"obligation_id", "kind", "status", "evidence", "current_index"}
+                and item["obligation_id"] == prior_item["obligation_id"] and item["kind"] == "finding"
+                and isinstance(item["evidence"], str) and item["evidence"].strip(), "invalid_dispositions", 20)
+        i = item["current_index"]
+        if item["status"] == "still_open":
+            require(type(i) is int and 0 <= i < len(findings) and i not in used and findings[i]["priority"] in (0, 1),
+                    "invalid_dispositions", 20)
+            used.add(i)
+            if findings[i] == prior_item["value"]:
+                unchanged.append(findings[i])
+        else:
+            require(i is None and item["status"] in ("closed", "disproved", "superseded"), "invalid_dispositions", 20)
+    old = [o["value"] for o in obligations]
+    for f in old:
+        require(unchanged.count(f) == min(old.count(f), findings.count(f)), "unchanged_blocker", 20)

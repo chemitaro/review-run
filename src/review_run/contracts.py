@@ -134,6 +134,7 @@ def run_validate_review(
     expected_sha: str,
     campaign_path: Path | None = None,
     prior_path: Path | None = None,
+    *, stdout_only: bool = False,
 ) -> tuple[int, dict[str, Any], str]:
     script = contract_dir / "validate-review.py"
     if not script.is_file():
@@ -165,4 +166,4 @@ def run_validate_review(
             parsed = json.loads(raw.splitlines()[-1])
         except Exception:
             parsed = {"raw": raw}
-    return proc.returncode, parsed, raw
+    return proc.returncode, parsed, proc.stdout if stdout_only else raw

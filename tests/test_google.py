@@ -281,3 +281,87 @@ def test_google_transport_failure(reservation, tmp_path, code, error, sent):
     for op in ("run", "status"):
         obs = invoke(reservation, op)
         assert obs["code"] == code and obs["sent"] == sent and obs["answer"] is None
+
+
+def payload(cfg, m, fail=False):
+    from test_prior_obligations_real_contract import prior_result
+    kind = cfg.kind
+    gate = kind == "quality-gate"
+    current = m["fixed"]["tree"]["head"]
+    result = dict(reviewed_sha=current, findings=[], review_status="fail" if fail else "pass",
+                  review_status_reason="tested", overall_confidence_score=1)
+    issue = dict(title="[P1] issue", body="broken", confidence_score=1, priority=1)
+    if kind == "spec":
+        result["review_scope_summary"] = "scope"
+        issue["artifact_location"] = dict(repository_relative_path="doc.md", section_or_line="1")
+    elif kind == "code":
+        result.update(overall_correctness="patch is incorrect" if fail else "patch is correct",
+                      overall_explanation="review")
+        issue["code_location"] = dict(repository_relative_path="doc.md", line_range=dict(start=1, end=1))
+    else:
+        result = prior_result(cfg.repo_root, fail)
+        result["reviewed_sha"] = current
+    if not gate and fail:
+        result["findings"].append(issue)
+    reads = []
+    for f in m["files"]:
+        lines = Path(f["path"]).read_text().splitlines()
+        reads.append(dict(id=f["id"], first=lines[0], last=lines[-1]))
+    dispositions = []
+    for o in m["candidate"]["prior"]["obligations"]:
+        d = dict(obligation_id=o["obligation_id"], kind=o["kind"], status="closed", evidence="fixed "+current)
+        if gate:
+            result["prior_obligation_dispositions"].append(d)
+        else:
+            dispositions.append(dict(d, current_index=None))
+    return dict(result=result, reads=reads, read_errors=[], dispositions=dispositions)
+
+
+def fence(obj):
+    return "```json\n" + json.dumps(obj) + "\n```"
+
+
+def reserve(cfg, fake):
+    from review_run.google import locked, prepare
+    cfg.gemini_cmd = str(fake)
+    cfg.preview = True
+    with locked(cfg.review_dir) as lane:
+        cfg.approve_input = prepare(cfg, lane)["sha256"]
+        cfg.preview = False
+        return prepare(cfg, lane)
+
+
+def test_google_answer(repo, fake):
+    from review_run.google import validate, Stop
+    row = reserve(repo, fake)
+    for fail in [False, True]:
+        obj = payload(repo, row["manifest"], fail)
+        raw = fence(obj)
+        assert validate(repo, row, raw)[0] == (10 if fail else 0)
+    for bad in ["", raw+raw, raw[:-1], raw+"extra", fence(dict(obj, read_errors=["short"])),
+                fence(dict(obj, reads=[])), fence(dict(obj, reads=obj["reads"]*2)),
+                fence(dict(obj, result=dict(obj["result"], reviewed_sha="1"*40))),
+                fence(dict(obj, reads=[dict(obj["reads"][0], first="old")]))]:
+        with pytest.raises(Stop):
+            validate(repo, row, bad)
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_google_answer_dispositions(repo, fake, kind):
+    from review_run.google import validate, Stop
+    repo.kind = kind
+    row = reserve(repo, fake)
+    obj = payload(repo, row["manifest"], True)
+    finding = obj["result"]["findings"][0]
+    row["prior"]["obligations"] = [dict(obligation_id=f"r1-f{i}", kind="finding", value=finding) for i in (1, 2)]
+    row["manifest"]["candidate"]["prior"] = row["prior"]
+    a, b = payload(repo, row["manifest"])["dispositions"]
+    opened = dict(a, status="still_open", current_index=0)
+    for ds in [[], [a, b], [opened], [opened, opened], [b, opened], [opened, dict(b, evidence=" ")],
+               [opened, dict(b, status="bad")], [opened, dict(b, current_index=0)],
+               [opened, dict(b, status="still_open", current_index=0)],
+               [dict(opened, current_index=True), b], [dict(opened, current_index=-1), b]]:
+        with pytest.raises(Stop):
+            validate(repo, row, fence(dict(obj, dispositions=ds)))
+    for status in ("closed", "disproved", "superseded"):
+        assert validate(repo, row, fence(dict(obj, dispositions=[opened, dict(b, status=status)])))[0] == 10
