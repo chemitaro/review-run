@@ -14,6 +14,11 @@
 - Gemini は両回未取得。仕様3文書の外部送信について内部情報の共有に対する明示承認がないため自動承認審査が拒否し、再試行しなかった。
 - 既存検証は実契約必須の pytest 286件、Node 9件、ruff、wheel ビルドと prior-obligations.md 同梱、git diff --check が成功。U1 への変更要望なし。実装・実機確認・U3 切替は未実施。
 
+### 仕様改訂の再レビュー（2026-12-13）
+
+- 対象 commit は e23435b425d2bee27736eccf7a530e58b0e8c642。前回と同じ review-dir で --resume を1回実行し、.workbench/spec-review/gemini-web-adapter/round-3.json が合格（exit 0、P0/P1/P2/P3 は 0/0/2/0）。validate-review.py で対象 SHA と結果を再確認した。P2 は前回と同じ2件。統括の指定により Gemini レビューは実施していない。
+- `uvx pytest -q tests` は409件成功。`ruff check src tests` と `git diff --check` も成功。
+
 ## 逸脱と判断
 
 統括の指定により specify の Opus 限定記述よりも 2026-12-12 の本人判断を反映した policy.md を優先し、仕様化は Codex GPT-6.3 Astra / high、主レビューは Opus 5.5 / high とした。
