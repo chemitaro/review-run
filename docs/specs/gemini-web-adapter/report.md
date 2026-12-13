@@ -28,3 +28,4 @@
 - S3 ca6030f。S4 reserve。排他予約未実装から6件成功。別プロセスの flock 競合、未完中の別出力、台帳欠落、明示会話と位置上限を確認。
 - S4 cf340b2。S5 transport。未実装と schema=true の誤受理を確認後、41件成功。Node の固定ベクトル、独立 fake の run/status/recover、終了0・2〜13、証拠の改変を照合。
 - S5 caa1519。S6 answer。未実装と処分欠落の受理を再現後、3件成功。実 validator の0/10、欠落・重複・同一 blocker・添字と読取証拠を確認。gate 全義務の通し検証は S8。
+- S6 588b31a。S7 publish。公開未実装、変更後の誤採用、放棄未実装を再現後、11件成功。回答・公開3点・latest・放棄の中断と再表示、衝突、digest 不明、改変を検証。

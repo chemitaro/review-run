@@ -365,3 +365,97 @@ def test_google_answer_dispositions(repo, fake, kind):
             validate(repo, row, fence(dict(obj, dispositions=ds)))
     for status in ("closed", "disproved", "superseded"):
         assert validate(repo, row, fence(dict(obj, dispositions=[opened, dict(b, status=status)])))[0] == 10
+
+
+@pytest.mark.parametrize("point", ["answered", "result", "meta", "check", "latest"])
+def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
+    from review_run import google
+    monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
+    row = reserve(repo, fake)
+    (tmp_path / "body").write_text(fence(payload(repo, row["manifest"])))
+    paths = [Path(p) for p in row["outputs"]]
+    latest = repo.review_dir / "latest.meta.json"
+
+    def stop_after(name):
+        if name == point:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        link, replace = os.link, os.replace
+        def publish(src, dst):
+            link(src, dst)
+            if dst in paths:
+                stop_after(["result", "meta", "check"][paths.index(dst)])
+        def swap(src, dst):
+            replace(src, dst)
+            if dst == latest:
+                stop_after("latest")
+            if dst.name == "state.json" and json.loads(dst.read_text())["rounds"][-1]["phase"] == "answered":
+                stop_after("answered")
+        mp.setattr(os, "link", publish)
+        mp.setattr(os, "replace", swap)
+        with google.locked(repo.review_dir) as lane, pytest.raises(KeyboardInterrupt):
+            google.advance(repo, lane, start=True)
+    for _ in range(2):
+        with google.locked(repo.review_dir) as lane:
+            assert google.advance(repo, lane)[0] == 0
+            assert lane.state["count"] == 1
+    assert latest.read_bytes() == paths[1].read_bytes()
+    assert len((tmp_path / "calls").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("mode", ["dirty", "invalid", "missing", "changed", "collision"])
+def test_google_publish_guard(repo, fake, tmp_path, monkeypatch, mode):
+    from review_run import google
+    monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
+    row = reserve(repo, fake)
+    (tmp_path / "body").write_text(fence(payload(repo, row["manifest"])))
+    original = google.web.invoke
+    def alter(*args):
+        obs = original(*args)
+        if mode == "dirty":
+            (repo.repo_root / "doc.md").write_text("changed")
+        elif mode == "collision":
+            Path(row["outputs"][1]).write_text("keep")
+        elif mode == "changed":
+            Path(row["manifest"]["prompt"]).write_text("other")
+        else:
+            def broken(*a, **kw):
+                return subprocess.CompletedProcess([], 1 if mode=="missing" else 0, b"" if mode=="missing" else b"x")
+            original_run = subprocess.run
+            monkeypatch.setattr(subprocess, "run", lambda argv, **kw:
+                broken() if "worktree-digest.py" in str(argv) else original_run(argv, **kw))
+        return obs
+    monkeypatch.setattr(google.web, "invoke", alter)
+    with google.locked(repo.review_dir) as lane:
+        rc, info = google.advance(repo, lane, start=True)
+        assert rc == 20 and not (repo.review_dir / "latest.meta.json").exists()
+        if mode == "collision":
+            assert Path(row["outputs"][1]).read_text() == "keep"
+        else:
+            assert info["error"] == ("worktree_digest_unavailable" if mode in ("invalid", "missing") else "worktree_changed")
+            assert not lane.state["count"]
+
+
+def test_google_publish_abandon(repo, fake, tmp_path, monkeypatch):
+    from review_run import google
+    monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
+    row = reserve(repo, fake)
+    (tmp_path / "control").write_text(json.dumps(failure(8, "RATE_LIMITED", "sent")))
+    with google.locked(repo.review_dir) as lane:
+        assert google.advance(repo, lane, start=True)[0] == 20
+        assert google.advance(repo, lane)[0] == 20
+        assert lane.state["pending"] == 1
+    replace = os.replace
+    def interrupt(src, dst):
+        replace(src, dst)
+        if dst.name == "state.json" and json.loads(dst.read_text())["pending"] is None:
+            raise KeyboardInterrupt
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", interrupt)
+        with google.locked(repo.review_dir) as lane, pytest.raises(KeyboardInterrupt):
+            google.advance(repo, lane, abandon=row["req"], reason="stopped")
+    with google.locked(repo.review_dir) as lane:
+        assert not lane.state["pending"] and lane.state["rounds"][0]["phase"] == "abandoned"
+        assert google.advance(repo, lane)[0] == 20
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
