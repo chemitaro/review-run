@@ -2,7 +2,7 @@
 
 ## レビュー記録
 
-2026-12-13、standard。branch は chemitaro/gemini-web-adapter、phase_a_base は 3e5d690。主レーンは review-run run --kind spec、anthropic claude-opus-5-5 / high。課金は設定に委ねた。
+2026-12-13、standard。branch は chemitaro/gemini-web-adapter、phase_a_base は 3e5d690。主レビューは review-run run --kind spec、anthropic claude-opus-5-5 / high。課金は設定に委ねた。
 
 |回|対象 commit|結果|exit|P0/P1/P2/P3|
 |---|---|---|---|---|
@@ -17,6 +17,8 @@
 ## 逸脱と判断
 
 統括の指定により specify の Opus 限定記述よりも 2026-12-12 の本人判断を反映した policy.md を優先し、仕様化は Codex GPT-6.3 Astra / high、主レビューは Opus 5.5 / high とした。
+
+今回の仕様改訂も統括の指示で同じ選定方針を適用し、Codex で実施した。セッション設定と step の割当は変更なし。
 
 ## Phase B 実装記録
 
@@ -33,7 +35,7 @@
 
 ### S8 完了時の検証
 
-計画の test_commands を実行した。用語変更前の全405件・実契約31件も成功。最終結果は次のとおり。
+計画の test_commands を実行した。途中の全405件・実契約31件も成功。最終結果は次のとおり。
 
 |番号|検査|結果|
 |---|---|---|
@@ -48,6 +50,6 @@ run --help、recover --help、config.example.toml の load_user_config を直接
 
 ### 判断と引継ぎ
 
-- 統括からの追加指示により、実装・テスト・利用説明は review-dir と series に統一した。旧称の残る仕様本文は変更していない。統括による改訂対象は requirement.md 9行、design.md 24・25・29・31・32・47・63・84行、plan.md 68・72・74行。申請時の引数を照合するため preview と承認値を除いた引数の指紋を記録する。
+- 申請時の引数を照合するため preview と承認値を除いた引数の指紋を記録する。
 - S9 は別依頼。U1 正本 78b8cab（iss-00043）の Task v2・会話継続・必須チップ・回収に対応し、本人環境の実機確認を終えた版を使う。Node 24 以上、専用 Chrome Beta、日本語 UI、ログイン、Desktop Commander、browser status、doctor --kind task、同一 GEMINI_WEB_CLI_HOME と実行版を確認する。Google の明示指定、neon、購読枠、effort なしで無害な検証用 repo を使い、計画の初回・継続・中断回収を確認する。実機での長さや連携成立は未確認。旧入口での再送は禁止。最終品質ゲート・push・PR・移行は未実施。
 - S8 の実装 commit は 298fbf28fa4a1324f09c1eac94c9cfc4523784bb。S1〜S8 の各実装 commit 直後に作業ツリーが clean であることを確認した。

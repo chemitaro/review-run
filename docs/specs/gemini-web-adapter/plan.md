@@ -65,10 +65,10 @@ S1〜S8 の変更は TDD で失敗を先に観測し、最小実装後に同じ�
 
 - 仕様化は統括が起動した codex gpt-6.3-astra / high（Orca の launch.effective で確認）。実装は担当しない。
 - Phase B の impl は codex gpt-6.3-astra / medium。S1〜S9 を全て担当する。CLI の状態遷移をテストで確認でき、利用説明も同じ契約の一部であるため。
-- spec-reviewer は anthropic claude-opus-5-5 / high。code-reviewer は区切りなし。quality-gate-reviewer は openai gpt-6.3-astra / medium。追加の第二レビュアーなし。現行の Gemini レーンは google neon（Task に effort なし）、取得できなければ理由を記録する。
+- spec-reviewer は anthropic claude-opus-5-5 / high。code-reviewer は区切りなし。quality-gate-reviewer は openai gpt-6.3-astra / medium。追加の第二レビュアーなし。Gemini によるレビューは google neon（Task に effort なし）、取得できなければ理由を記録する。
 
 ## rollback と引継ぎ
 
-不具合時は新規 Google 依頼を止め、系列と U1 記録を保存して未完分は同一版で照会・回収する。旧入口で同じ依頼を再送しない。他 provider は別 lane で運用できる。
+不具合時は新規 Google 依頼を止め、系列と U1 記録を保存して未完分は同一版で照会・回収する。旧入口で同じ依頼を再送しない。他 provider は別の review-dir で運用できる。
 
-U2 完了時は明示した CLI から3種を使える。U3 は U1 と U2 の対応版配備、実機確認、旧安全策の移植と全関門を確認後、毎回の送信確認、固定 lane、回収、最後の検証済み義務の継承、20 の理由別対応と通常2回・回復判断をスキルと方針に反映する。外部 authority 等を渡せない回は未取得として別レーンに委ねる。旧形式の未回収依頼は旧手順で整理し、旧スキル廃止は切替後に行う。
+U2 完了時は明示した CLI から3種を使える。U3 は U1 と U2 の対応版配備、実機確認、旧安全策の移植と全関門を確認後、毎回の送信確認、系列ごとに固定した review-dir、回収、最後の検証済み義務の継承、20 の理由別対応と通常2回・回復判断をスキルと方針に反映する。外部 authority 等を渡せない回は未取得として別の review-dir で他の provider に委ねる。旧形式の未回収依頼は旧手順で整理し、旧スキル廃止は切替後に行う。
