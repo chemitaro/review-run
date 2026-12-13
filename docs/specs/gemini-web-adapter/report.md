@@ -50,3 +50,4 @@ run --help、recover --help、config.example.toml の load_user_config を直接
 
 - 統括からの追加指示により、実装・テスト・利用説明は review-dir と series に統一した。旧称の残る仕様本文は変更していない。統括による改訂対象は requirement.md 9行、design.md 24・25・29・31・32・47・63・84行、plan.md 68・72・74行。申請時の引数を照合するため preview と承認値を除いた引数の指紋を記録する。
 - S9 は別依頼。U1 正本 78b8cab（iss-00043）の Task v2・会話継続・必須チップ・回収に対応し、本人環境の実機確認を終えた版を使う。Node 24 以上、専用 Chrome Beta、日本語 UI、ログイン、Desktop Commander、browser status、doctor --kind task、同一 GEMINI_WEB_CLI_HOME と実行版を確認する。Google の明示指定、neon、購読枠、effort なしで無害な検証用 repo を使い、計画の初回・継続・中断回収を確認する。実機での長さや連携成立は未確認。旧入口での再送は禁止。最終品質ゲート・push・PR・移行は未実施。
+- S8 の実装 commit は 298fbf28fa4a1324f09c1eac94c9cfc4523784bb。S1〜S8 の各実装 commit 直後に作業ツリーが clean であることを確認した。
