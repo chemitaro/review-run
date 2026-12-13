@@ -119,8 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
     response_note = sp_run.add_mutually_exclusive_group()
     response_note.add_argument("--response-note", default=None, help="Author response note (default: auto-detect review-response.md in review-dir)")
     response_note.add_argument("--no-response-note", action="store_true", help="Disable automatic inclusion of review-response.md")
-    sp_run.add_argument("--provider", default=None, choices=("auto", "anthropic", "openai"), help="Reviewer provider (default: from config.toml or auto)")
+    sp_run.add_argument("--provider", default=None, choices=("auto", "anthropic", "openai", "google"), help="Reviewer provider (default: from config.toml or auto)")
     sp_run.add_argument("--billing", default=None, choices=("auto", "api-only", "sub-only"), help="Billing tier policy (default: from config.toml or auto)")
+    sp_run.add_argument("--backend")
+    sp_run.add_argument("--gemini-cmd")
+    sp_run.add_argument("--preview", action="store_true")
+    sp_run.add_argument("--approve-input")
     sp_run.add_argument("--model", default=None, help="Override the model for every selected provider (passed as supplied)")
     sp_run.add_argument("--effort", default=None, help="Override the reasoning effort for every selected provider (passed as supplied)")
     sp_run.add_argument(
@@ -270,6 +274,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         campaign_path=campaign_path,
         output_path=Path(args.output).expanduser().absolute() if args.output else None,
         provider=args.provider or ucfg.provider,
+        backend=args.backend, preview=args.preview, approve_input=args.approve_input,
+        gemini_cmd=args.gemini_cmd,
         billing=args.billing or ucfg.billing,
         model=args.model,
         effort=args.effort,

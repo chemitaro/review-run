@@ -17,3 +17,9 @@
 ## 逸脱と判断
 
 統括の指定により specify の Opus 限定記述よりも 2026-12-12 の本人判断を反映した policy.md を優先し、仕様化は Codex GPT-6.3 Astra / high、主レビューは Opus 5.5 / high とした。
+
+## Phase B 実装記録
+
+開始 4a21323。合格後の仕様差分なし。U1 78b8cab の D-01/02/07 を参照。開始時の関門1〜6は pytest 286件、実契約10件、ruff、Node 9件、wheel、差分検査が成功。uvx の一時領域への書込み制約は権限付き実行で解消。詳細は .workbench/implement/gemini-web-adapter/start.md。各行の検証は uvx pytest -q tests -k google_<名称>、ruff check src tests、git diff --check。各 SHA は次の記録で追記する。
+
+- S1 route。候補生成の KeyError と不正指定の受理を確認後、19件成功。auto の順序を維持し Google の実行は S8 まで閉じる。
