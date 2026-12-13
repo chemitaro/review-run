@@ -130,3 +130,44 @@ def test_google_input_note(repo):
     note.write_text("second")
     with pytest.raises(Stop):
         approve(repo, collect(repo), {}, token)
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_google_prior(repo, kind, tmp_path):
+    from test_prior_obligations_real_contract import prior_result
+    from review_run.google import prior
+    from review_run.backends.gemini_web import collect, Stop, digest
+    repo.kind = kind
+    gate = kind == "quality-gate"
+    if gate:
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+    data = collect(repo)
+    state = dict(latest=None, rounds=[])
+    assert prior(repo, state, data)["obligations"] == []
+    result = prior_result(repo.repo_root, True) if gate else dict(findings=[dict(priority=i) for i in (2, 1, 0)])
+    result["reviewed_sha"] = head = data.fixed["tree"]["head"]
+    out = repo.review_dir / "custom.json"
+    meta = dict(kind=kind, round=1, reviewed_sha=head, output_path=str(out), validation_exit_code=10,
+                request_id="req", provider="google", backend="gemini-web")
+    check = dict(valid=True, reviewed_sha=head, kind=kind, status="fail")
+    paths = [out, out.with_suffix(".meta.json"), out.with_suffix(".check.json")]
+    hashes = []
+    for path, value in zip(paths, (result, meta, check)):
+        path.write_text(json.dumps(value))
+        hashes.append(digest(path.read_bytes()))
+    latest = repo.review_dir / "latest.meta.json"
+    latest.write_bytes(paths[1].read_bytes())
+    state.update(latest=1, rounds=[dict(req="req", head=head, outputs=list(map(str, paths)),
+        hashes=hashes, phase="committed", exit=10), dict(phase="invalid")])
+    obligations = prior(repo, state, data)["obligations"]
+    if gate:
+        assert {o["kind"] for o in obligations} == {"finding", "unresolved_item", "incomplete_perspective", "unreviewed_area"}
+    else:
+        assert [o["obligation_id"] for o in obligations] == ["r1-f1", "r1-f2"]
+    for p in [latest, *paths]:
+        raw = p.read_bytes()
+        p.unlink()
+        with pytest.raises(Stop):
+            prior(repo, state, data)
+        p.write_bytes(raw)
