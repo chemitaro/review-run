@@ -1,6 +1,7 @@
 """Local, explicitly approved Gemini Task inputs. Never fall back to another route."""
 from __future__ import annotations
 
+from pathlib import Path
 from fnmatch import fnmatchcase
 import json
 import os
@@ -277,3 +278,100 @@ TOOL = "@Desktop Commander"
 
 def request_hash(prompt, conv, turn):
     return digest(encode(["gemini-web-cli/request/v2", "task", "neon", None, prompt, conv, turn, TOOL]))
+
+
+def invoke(row, op):
+    args = [*row["cmd"], op]
+    if op == "run":
+        args.append("task")
+    args += ["--request-id", row["req"]]
+    if op == "run":
+        args += ["--turn", str(row["turn"]), "--model", "neon", "--prompt-file", row["manifest"]["prompt"],
+                 "--require-tool-mention", TOOL]
+        if row["conv"]:
+            args += ["--conversation", row["conv"]]
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG") or k.startswith("LC_")}
+    env["GEMINI_WEB_CLI_HOME"] = row["home"]
+    try:
+        proc = subprocess.run(args, env=env, capture_output=True, timeout=3660)
+        obj = strict(proc.stdout, True)
+        return inspect_result(row, op, proc.returncode, obj)
+    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
+        raise Stop("invalid_transport") from None
+
+
+ERRORS = {
+    2: "INVALID_ARGUMENT REQUEST_NOT_FOUND",
+    3: "BROWSER_UNAVAILABLE LOGIN_REQUIRED HUMAN_VERIFICATION_REQUIRED FOREIGN_BROWSER",
+    4: "UI_CONTRACT_MISMATCH CONVERSATION_UNAVAILABLE",
+    5: "MODEL_UNAVAILABLE THINKING_UNAVAILABLE SOURCES_UNEXPECTED",
+    6: "SUBMISSION_UNCONFIRMED RESEARCH_START_UNCONFIRMED RECOVER_AMBIGUOUS",
+    7: "DEADLINE_EXCEEDED", 8: "PROVIDER_ERROR RATE_LIMITED USER_ACTION_REQUIRED",
+    9: "REQUEST_CONFLICT REQUEST_IN_PROGRESS REQUEST_SENT_BEFORE",
+    10: "ANSWER_EXTRACTION_FAILED", 11: "MODEL_MISMATCH",
+    12: "JOURNAL_WRITE_FAILED TAB_CLOSE_FAILED INTERNAL_ERROR", 13: "ABORTED",
+}
+SENT = {0: {"sent"}, 2: {"not_sent"}, 5: {"not_sent"}, 6: {"unknown", "sent"},
+        7: {"not_sent", "sent"}, 8: {"sent", "unknown"}, 10: {"sent"}, 11: {"sent"}}
+
+
+def evidence(ok):
+    require(ok, "invalid_transport", 20)
+
+
+def inspect_result(row, op, rc, obj):
+    code, sent, conv = obj["code"], obj["sent"], obj["conv"]
+    evidence(type(obj["schema"]) is int and obj["schema"] == 1 and obj["ev"] == "result"
+             and type(code) is int and obj["ok"] is (code == 0) and type(obj["replayed"]) is bool
+             and obj["status"] == ("completed" if code == 0 else "aborted" if code == 13 else "failed"))
+    error = obj["error"]
+    reason = None if error is None else error["code"]
+    evidence((not code and error is None) or (code in ERRORS and reason in ERRORS[code].split()
+             and isinstance(error["message"], str) and (error["phase"] is None or isinstance(error["phase"], str))))
+    evidence(sent in SENT.get(code, {"not_sent", "sent", "unknown"}) or
+             (reason == "USER_ACTION_REQUIRED" and sent == "not_sent"))
+    if op == "status" and reason == "REQUEST_NOT_FOUND" and rc == 2 and "turn" not in obj:
+        evidence(obj["req"] == row["req"] and conv is None and obj["answer"] is None)
+        return dict(code=2, reason=reason, sent="unknown", answer=None)
+    evidence(rc == (0 if op == "status" else code))
+    evidence(obj["req"] == row["req"] and obj["record"] == row["record"] and obj["kind"] == "task")
+    turn = obj["turn"]
+    evidence(type(turn["version"]) is int and turn["version"] == 2 and turn["target_conv"] == row["conv"]
+             and type(turn["index"]) is int and turn["index"] == row["turn"]
+             and turn["required_tool"] == TOOL and turn["request_hash"] == row["request_hash"])
+    base, chips = turn["baseline"], turn["mentions"]
+    if sent != "not_sent":
+        evidence(base and chips)
+    if base is not None:
+        evidence(all(type(base[k]) is int and base[k] == row["turn"] - 1 for k in ("user_queries", "model_responses"))
+                 and re.fullmatch("[a-f0-9]{64}", base["prefix_sha256"])
+                 and (row["turn"] > 1 or base["prefix_sha256"] == digest(b"[]")))
+    if chips is not None:
+        evidence(isinstance(chips, list) and all(c["tool"] is True and isinstance(c["text"], str) for c in chips)
+                 and any(c["text"] == TOOL for c in chips))
+    evidence(encode(obj.get("mentions", chips)) == encode(chips))
+    if sent == "sent":
+        evidence(re.fullmatch("[A-Za-z0-9_-]+", conv) and row["conv"] in (None, conv))
+    else:
+        evidence(conv is None)
+    model = obj["model"]
+    if model is not None:
+        evidence(model["requested"] == "neon" and model["selected"] in (None, "neon")
+                 and model["usage"] in (None, "unavailable") and model["observed"] is None)
+    run = obj["run"]
+    evidence(isinstance(run, str) and re.fullmatch("[a-zA-Z0-9_.-]+", run) and run not in (".", ".."))
+    observed = dict(baseline=base, mentions=chips, confirmed=conv)
+    for key, value in observed.items():
+        if row.get(key) is not None:
+            evidence(encode(row[key]) == encode(value))
+    ref = obj["answer"]
+    body = None
+    if not code:
+        evidence(model and model["selected"] == "neon" and model["usage"] == "unavailable"
+                 and ref and ref["via"] == "copy-button" and ref["out"] is None)
+        path = Path(row["record"]) / "runs" / run / "answer.md"
+        evidence(ref["path"] == str(path) and not any(p.is_symlink() for p in path.parents))
+        body = verified(path, ref["sha256"]).decode()
+        evidence(body.strip() and type(ref["chars"]) is int and ref["chars"] == len(body))
+    return dict(code=code, reason=reason, sent=sent, run=run, replayed=obj["replayed"], model=model,
+                answer=body, answer_ref=ref, **observed)

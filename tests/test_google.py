@@ -215,3 +215,69 @@ def test_google_reserve_position(target, turn, expected):
     else:
         with pytest.raises(Stop):
             position(state, target)
+
+
+@pytest.fixture
+def fake(tmp_path):
+    path = tmp_path / "fake"
+    path.write_bytes(Path(__file__).with_name("fake_gemini.py").read_bytes())
+    path.chmod(0o700)
+    (tmp_path / "body").write_text("日😀")
+    (tmp_path / "control").write_text("{}")
+    return path
+
+
+@pytest.fixture
+def reservation(fake, tmp_path):
+    from hashlib import sha256
+    from review_run.backends.gemini_web import request_hash
+    path = tmp_path / "prompt"
+    path.write_text("@Desktop Commander")
+    return dict(cmd=[str(fake)], home=str(tmp_path), req="test", conv=None, turn=1,
+                request_hash=request_hash(path.read_text(), None, 1), manifest=dict(prompt=str(path)),
+                record=str(tmp_path / "requests" / sha256(b"test").hexdigest()[:16]))
+
+
+def test_google_transport(reservation):
+    from review_run.backends.gemini_web import invoke, request_hash
+    assert request_hash('日"本\n語', None, 1) == "a88698f8d67302cdca92566a8c044f9999aed81aa9a8078ae130a562d2893dc9"
+    for op in ("run", "status", "recover"):
+        obs = invoke(reservation, op)
+        assert obs["answer"] == "日😀" and obs["replayed"] == (op != "run")
+
+
+@pytest.mark.parametrize("key,value", [
+    ("schema", True), ("req", "other"), ("kind", "chat"), ("turn.version", 1),
+    ("turn.target_conv", "x"), ("turn.index", True), ("turn.request_hash", "0"*64),
+    ("turn.required_tool", None), ("turn.mentions", [dict(tool=False, text="@Desktop Commander")]),
+    ("turn.baseline.user_queries", False), ("turn.baseline.model_responses", 1),
+    ("turn.baseline.prefix_sha256", "0"*64), ("conv", "a/b"), ("model.requested", "other"),
+    ("model.selected", None), ("model.usage", "matched"), ("model.observed", "neon"),
+    ("record", "/other"), ("run", ".."), ("answer.path", "/dev/null"), ("answer.chars", 3),
+    ("answer.sha256", "0"*64), ("answer.out", "/tmp"), ("status", "dry_run_completed"),
+    ("ok", 1), ("replayed", 1), ("mentions", []), ("code", False)])
+def test_google_transport_invalid(reservation, key, value, tmp_path):
+    from review_run.backends.gemini_web import invoke, Stop
+    (tmp_path / "control").write_text(json.dumps({key: value}))
+    with pytest.raises(Stop):
+        invoke(reservation, "run")
+
+
+def failure(code, error, sent):
+    return dict(code=code, error=dict(code=error, message="hidden", phase=None), sent=sent, ok=False,
+                status="aborted" if code == 13 else "failed", answer=None, conv="ABC_1" if sent=="sent" else None)
+
+
+@pytest.mark.parametrize("code,error,sent", [
+    (2, "INVALID_ARGUMENT", "not_sent"), (3, "LOGIN_REQUIRED", "not_sent"),
+    (4, "UI_CONTRACT_MISMATCH", "not_sent"), (5, "MODEL_UNAVAILABLE", "not_sent"),
+    (6, "SUBMISSION_UNCONFIRMED", "unknown"), (7, "DEADLINE_EXCEEDED", "sent"),
+    (8, "RATE_LIMITED", "sent"), (9, "REQUEST_IN_PROGRESS", "unknown"),
+    (10, "ANSWER_EXTRACTION_FAILED", "sent"), (11, "MODEL_MISMATCH", "sent"),
+    (12, "INTERNAL_ERROR", "unknown"), (13, "ABORTED", "unknown")])
+def test_google_transport_failure(reservation, tmp_path, code, error, sent):
+    from review_run.backends.gemini_web import invoke
+    (tmp_path / "control").write_text(json.dumps(failure(code, error, sent)))
+    for op in ("run", "status"):
+        obs = invoke(reservation, op)
+        assert obs["code"] == code and obs["sent"] == sent and obs["answer"] is None
