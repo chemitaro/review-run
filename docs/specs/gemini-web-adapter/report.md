@@ -23,3 +23,4 @@
 開始 4a21323。合格後の仕様差分なし。U1 78b8cab の D-01/02/07 を参照。開始時の関門1〜6は pytest 286件、実契約10件、ruff、Node 9件、wheel、差分検査が成功。uvx の一時領域への書込み制約は権限付き実行で解消。詳細は .workbench/implement/gemini-web-adapter/start.md。各行の検証は uvx pytest -q tests -k google_<名称>、ruff check src tests、git diff --check。各 SHA は次の記録で追記する。
 
 - S1 route。候補生成の KeyError と不正指定の受理を確認後、19件成功。auto の順序を維持し Google の実行は S8 まで閉じる。
+- S1 72cc750。S2 input。adapter 未実装と改名前の秘密名の見逃しを再現。3 kind、旧名・非テキスト・パス拒否、メモと写しの改変を含む13件成功。digest 故障注入は S7 でも実施。

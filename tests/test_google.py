@@ -1,3 +1,6 @@
+import json
+import subprocess
+import os
 import sys
 from pathlib import Path
 
@@ -50,3 +53,80 @@ def test_google_route_bad_config(tmp_path, text):
     path.write_text(text)
     with pytest.raises(RuntimeError):
         load_user_config(path)
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                    *args], cwd=root).decode().strip()
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    from test_prior_obligations_real_contract import setup_review
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    layout = setup_review(tmp_path)
+    root = tmp_path / "repo"
+    (root / ".gitignore").write_text(".workbench/\n")
+    git(root, "add", ".gitignore")
+    git(root, "commit", "-qm", "ignore")
+    cfg = config(root, contract_dir=Path(os.getenv("REVIEW_CONTRACT_DIR", config(root).contract_dir)))
+    cfg.review_dir.mkdir(parents=True)
+    (root / ".workbench/campaign.json").write_bytes(layout["campaign"].read_bytes())
+    cfg.packet_path.write_text(json.dumps(dict(packet_version=2, objective="review", private="omit-me",
+        documents=[dict(role="spec", path="doc.md")], range=git(root, "rev-parse", "HEAD~") +
+        ".." + git(root, "rev-parse", "HEAD"))))
+    return cfg
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_google_input(repo, kind):
+    from review_run.backends.gemini_web import collect, preview, approve, Stop
+    repo.kind = kind
+    if kind == "quality-gate":
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+    data = collect(repo)
+    assert ("diff.patch" in data.files) == (kind != "spec")
+    result = preview(repo, data, {"n": 1})
+    m = approve(repo, collect(repo), {"n": 1}, result["sha256"])
+    assert "omit-me" not in Path(m["prompt"]).read_text()
+    Path(m["files"][-1]["path"]).write_text("changed")
+    with pytest.raises(Stop):
+        approve(repo, collect(repo), {"n": 1}, result["sha256"])
+
+
+@pytest.mark.parametrize("name,body", [("id_RSA2", b"text"), ("a", b"a\0b"), ("b", b"\xff"),
+                                       ("a.SECRET", b"text"), ("test.PEM", b"x")])
+def test_google_input_removed(repo, name, body):
+    from review_run.backends.gemini_web import collect, Stop
+    root = repo.repo_root
+    p = root / name
+    p.write_bytes(body)
+    git(root, "add", name)
+    git(root, "commit", "-qm", "add")
+    old = git(root, "rev-parse", "HEAD")
+    p.rename(root / "safe")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "rename")
+    with pytest.raises(Stop) as error:
+        collect(repo, [old])
+    assert error.value.code == 20
+
+
+@pytest.mark.parametrize("path", ["../repo/doc.md", "doc.link", "/etc/hosts", "missing.key"])
+def test_google_input_paths(repo, path):
+    from review_run.backends.gemini_web import collect, Stop
+    (repo.repo_root / ".workbench/doc.link").symlink_to(repo.repo_root / "doc.md")
+    repo.response_note = repo.repo_root / ".workbench" / path
+    with pytest.raises(Stop):
+        collect(repo)
+
+
+def test_google_input_note(repo):
+    from review_run.backends.gemini_web import collect, preview, approve, Stop
+    note = repo.review_dir / "review-response.md"
+    note.write_text("first")
+    token = preview(repo, collect(repo), {})["sha256"]
+    note.write_text("second")
+    with pytest.raises(Stop):
+        approve(repo, collect(repo), {}, token)
