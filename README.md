@@ -2,7 +2,47 @@
 
 固定した仕様書を使う、ベンダー非依存の統合レビュー CLI（`spec` / `code` / `quality-gate`）。
 
-## 特徴
+## Gemini Web の専用経路
+
+`--provider google` を明示したときだけ、Gemini Web の Task を購読枠で使います。auto、API 課金、自動再送、他候補への切替はありません。全体または Google の billing が api-only なら終了3です。モデルは `--model neon` または設定例の指定が必要です。既定の backend は gemini-web です。defaults.provider に google、Google の api_backend・effort、別モデル、別 backend、明示の --effort、--no-validate は終了64です。
+
+### 準備と送信
+
+本人の PC で gemini-web-cli の iss-00043 対応版（turn v2、チップ・回答ハッシュ・回収対応）を使います。専用 Chrome Beta、日本語 UI、同じアカウントで browser status、doctor --kind task、ログインと Desktop Commander 連携を確認します。認証や承認は本人が行い、処理中は他の操作をしません。既定は PATH の Node 24 以上と `/Volumes/990p2t/workspace/tools/gemini-web-cli/src/main.ts` です。GEMINI_WEB_CLI_NODE、GEMINI_WEB_CLI_REPO または単一実行ファイルの --gemini-cmd で指定できます。GEMINI_WEB_CLI_HOME（既定 ~/.gemini-web-cli）と対応版は回収完了まで維持します。既定の操作間隔1秒、Task の期限60分を使います。
+
+清浄な Git repo の直下で、Git が無視する .workbench を用意します。packet・campaign・回答メモは repo 内、文書と authority は HEAD の通常ファイルに限ります。spec と code は packet_version 2、documents、objective が必要です。code の range は祖先と今回の HEAD をともに40桁で記した `base..head`、quality-gate は campaign の base_sha と authority_paths を使います。外部資料、親参照、リンク、秘密名、binary、非 UTF-8 を含むと依頼できません。改名元や削除も対象です。
+
+```sh
+review_dir=.workbench/spec-review/demo/gemini
+review-run run --repo . --kind spec --review-dir "$review_dir" --packet .workbench/packet.json \
+  --provider google --backend gemini-web --model neon --preview
+```
+
+code は --kind code と専用の packet、quality-gate は --kind quality-gate と --packet の代わりに --campaign .workbench/campaign.json を使います。目的・checkpoint ごとに独立した末尾 gemini の空のディレクトリを指定します。--slug の場合は通常のディレクトリの下に gemini/ が付きます。--output には同じ review-dir 直下の未使用の .json を指定できます。
+
+1. preview の終了0は準備完了（validated=false）です。表示された manifest、prompt、写しを全件読みます。差分、削除、過去の義務、設定、fixture、メモも含め、秘密、顧客情報、許可のない個人情報、他のレビューの情報がないことを確認します。判断できなければ停止します。
+2. 同じコマンドの --preview だけを `--approve-input <表示されたsha256>` に置き換えます。入力や引数が変われば再準備します。結果は0が合格、10が検証済み不合格、20が未取得です。最新の検証済み結果は latest.meta.json に対応します。途中の単独ファイルは使いません。
+3. 再評価は変更を commit し、再 pin 後、準備と承認の両方に --resume を付けます。任意の明示 ID は使えず、直近の回答の会話だけを最大3問まで継続できます。review-response.md を review-dir に置くか --response-note で指定します。自動検出は --no-response-note で止まります。新しい会話に移る場合は --resume を外します。読取不備で20でも回答済みの位置は進み、最後の0/10の義務は新会話にも引き継ぎます。通常2回と回復判断の管理は呼出し側が担います。
+
+### 中断と復帰
+
+```sh
+review-run recover --repo . --review-dir "$review_dir"
+```
+
+中断・出力不明なら同じ review-dir でこのコマンドだけを実行します。未完なら保存した ID で status を照会し、可能な場合に recover を1回行います。処理中は終了を待って再照会します。確定後は再表示のみです。20 の理由は出力と failed-runs/ を確認します。worktree_changed なら git status と git diff を確認して統括へ報告します。比較不能や変更で拒否された回答は採用できません。確認済み not_sent の終端は原因解消後、新しい回として準備できます。
+
+通常回収で回答を取得できず、本人が元の review-run、gemini-web-cli、回収処理の全終了を確認し、回答を断念するときだけ次を実行します。
+
+```sh
+review-run recover --repo . --review-dir "$review_dir" --abandon "$request_id" --reason "終了確認済み。回答を回収できないため"
+```
+
+放棄は終了20です。遅着回答は採用せず、同じ対象、メモや SHA だけの変更、旧会話への再送はできません。別の変更を新会話で依頼するか、独立した別 provider を使います。review-dir・U1 記録を消去、複製しないでください。問題時は新規依頼を停止し、同一版で回収を続けます。旧入口での二重送信は禁止です。
+
+両端の読取証拠は精読を保証しません。モデルは選択までの確認です。Desktop Commander の権限隔離、比較の間に戻った変更、固定外の無視ファイル、repo 外の操作は保証範囲外です。実機の長さ・チップ・継続・回収は S9 で確認します。旧経路の切替は U1/U2 対応版の配備、実機確認、旧安全策の移植、全関門を U3 が確認してからです。旧形式の未回収分は旧手順で整理します。
+
+## 従来経路の特徴（Anthropic / OpenAI）
 
 1. **APIクレジット優先 → 枯渇時はサブスクリプション枠へ自動フォールバック**
    - 設定ファイルと `.env` で API クレジット枠のキーを設定できます。API の枠は `api_backend` で公式 CLI または Pi を選び、サブスクリプション枠では公式 CLI を使います。

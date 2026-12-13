@@ -1,6 +1,6 @@
 import json
-import subprocess
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -8,18 +8,36 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from review_run.config import BILLING_CHOICES, load_user_config  # noqa: E402
-from review_run.runner import RunConfig, Candidate, plan_attempts  # noqa: E402
+from review_run.runner import Candidate, RunConfig, plan_attempts  # noqa: E402
 
 
 def config(root, **kwargs):
-    defaults = dict(kind="spec", repo_root=root, review_dir=root / ".workbench/gemini",
-                    contract_dir=Path.home() / ".agents/libexec/review-contracts",
-                    packet_path=root / ".workbench/packet.json", campaign_path=None,
-                    output_path=None, provider="google", billing="auto", model="neon",
-                    effort=None, default_effort="medium", provider_models={}, provider_efforts={},
-                    fresh=True, resume_target=None, with_prior=False, response_note=None,
-                    expected_sha=None, validate=True, claude_cmd="", codex_cmd="",
-                    anthropic_key_env="", openai_key_env="")
+    defaults = dict(
+        kind="spec",
+        repo_root=root,
+        review_dir=root / ".workbench/gemini",
+        contract_dir=Path.home() / ".agents/libexec/review-contracts",
+        packet_path=root / ".workbench/packet.json",
+        campaign_path=None,
+        output_path=None,
+        provider="google",
+        billing="auto",
+        model="neon",
+        effort=None,
+        default_effort="medium",
+        provider_models={},
+        provider_efforts={},
+        fresh=True,
+        resume_target=None,
+        with_prior=False,
+        response_note=None,
+        expected_sha=None,
+        validate=True,
+        claude_cmd="",
+        codex_cmd="",
+        anthropic_key_env="",
+        openai_key_env="",
+    )
     return RunConfig(**(defaults | kwargs))
 
 
@@ -29,25 +47,41 @@ def test_google_route(tmp_path, global_policy, policy):
     path = tmp_path / "config.toml"
     path.write_text(f'[providers.google]\nmodel="neon"\nbilling="{policy}"')
     user = load_user_config(path)
-    cfg = config(tmp_path, billing=global_policy, model=None, provider_models=user.provider_models,
-                 provider_billing=user.provider_billing)
-    expected = [] if "api-only" in (global_policy, policy) else [
-        Candidate("google", "subscription", "neon", None, "gemini-web")]
+    cfg = config(
+        tmp_path,
+        billing=global_policy,
+        model=None,
+        provider_models=user.provider_models,
+        provider_billing=user.provider_billing,
+    )
+    expected = (
+        []
+        if "api-only" in (global_policy, policy)
+        else [Candidate("google", "subscription", "neon", None, "gemini-web")]
+    )
     assert plan_attempts(cfg, {}, {}) == expected
     cfg.provider = "auto"
-    assert [c.provider for c in plan_attempts(cfg, {}, {})] == [
-        "anthropic", "openai"] * (2 if global_policy == "auto" else 1)
+    assert [c.provider for c in plan_attempts(cfg, {}, {})] == ["anthropic", "openai"] * (
+        2 if global_policy == "auto" else 1
+    )
 
 
-@pytest.mark.parametrize("options", [dict(model=None), dict(model="other"), dict(effort="low"),
-                                     dict(validate=False), dict(backend="pi")])
+@pytest.mark.parametrize(
+    "options",
+    [dict(model=None), dict(model="other"), dict(effort="low"), dict(validate=False), dict(backend="pi")],
+)
 def test_google_route_reject(tmp_path, options):
     with pytest.raises(ValueError):
         plan_attempts(config(tmp_path, **options), {}, {})
 
 
-@pytest.mark.parametrize("text", ['[defaults]\nprovider="google"', *[
-    f'[providers.google]\n{key}="other"' for key in ("backend", "model", "effort", "api_backend")]])
+@pytest.mark.parametrize(
+    "text",
+    [
+        '[defaults]\nprovider="google"',
+        *[f'[providers.google]\n{key}="other"' for key in ("backend", "model", "effort", "api_backend")],
+    ],
+)
 def test_google_route_bad_config(tmp_path, text):
     path = tmp_path / "config.toml"
     path.write_text(text)
@@ -56,13 +90,19 @@ def test_google_route_bad_config(tmp_path, text):
 
 
 def git(root, *args):
-    return subprocess.check_output(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                                    *args], cwd=root).decode().strip()
+    return (
+        subprocess.check_output(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=root
+        )
+        .decode()
+        .strip()
+    )
 
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     from test_prior_obligations_real_contract import setup_review
+
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     layout = setup_review(tmp_path)
     root = tmp_path / "repo"
@@ -72,15 +112,24 @@ def repo(tmp_path, monkeypatch):
     cfg = config(root, contract_dir=Path(os.getenv("REVIEW_CONTRACT_DIR", config(root).contract_dir)))
     cfg.review_dir.mkdir(parents=True)
     (root / ".workbench/campaign.json").write_bytes(layout["campaign"].read_bytes())
-    cfg.packet_path.write_text(json.dumps(dict(packet_version=2, objective="review", private="omit-me",
-        documents=[dict(role="spec", path="doc.md")], range=git(root, "rev-parse", "HEAD~") +
-        ".." + git(root, "rev-parse", "HEAD"))))
+    cfg.packet_path.write_text(
+        json.dumps(
+            dict(
+                packet_version=2,
+                objective="review",
+                private="omit-me",
+                documents=[dict(role="spec", path="doc.md")],
+                range=git(root, "rev-parse", "HEAD~") + ".." + git(root, "rev-parse", "HEAD"),
+            )
+        )
+    )
     return cfg
 
 
 @pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
 def test_google_input(repo, kind):
-    from review_run.backends.gemini_web import collect, preview, approve, Stop
+    from review_run.backends.gemini_web import Stop, approve, collect, preview
+
     repo.kind = kind
     if kind == "quality-gate":
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
@@ -95,10 +144,12 @@ def test_google_input(repo, kind):
         approve(repo, collect(repo), {"n": 1}, result["sha256"])
 
 
-@pytest.mark.parametrize("name,body", [("id_RSA2", b"text"), ("a", b"a\0b"), ("b", b"\xff"),
-                                       ("a.SECRET", b"text"), ("test.PEM", b"x")])
+@pytest.mark.parametrize(
+    "name,body", [("id_RSA2", b"text"), ("a", b"a\0b"), ("b", b"\xff"), ("a.SECRET", b"text"), ("test.PEM", b"x")]
+)
 def test_google_input_removed(repo, name, body):
-    from review_run.backends.gemini_web import collect, Stop
+    from review_run.backends.gemini_web import Stop, collect
+
     root = repo.repo_root
     p = root / name
     p.write_bytes(body)
@@ -115,7 +166,8 @@ def test_google_input_removed(repo, name, body):
 
 @pytest.mark.parametrize("path", ["../repo/doc.md", "doc.link", "/etc/hosts", "missing.key"])
 def test_google_input_paths(repo, path):
-    from review_run.backends.gemini_web import collect, Stop
+    from review_run.backends.gemini_web import Stop, collect
+
     (repo.repo_root / ".workbench/doc.link").symlink_to(repo.repo_root / "doc.md")
     repo.response_note = repo.repo_root / ".workbench" / path
     with pytest.raises(Stop):
@@ -123,7 +175,8 @@ def test_google_input_paths(repo, path):
 
 
 def test_google_input_note(repo):
-    from review_run.backends.gemini_web import collect, preview, approve, Stop
+    from review_run.backends.gemini_web import Stop, approve, collect, preview
+
     note = repo.review_dir / "review-response.md"
     note.write_text("first")
     token = preview(repo, collect(repo), {})["sha256"]
@@ -135,8 +188,10 @@ def test_google_input_note(repo):
 @pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
 def test_google_prior(repo, kind, tmp_path):
     from test_prior_obligations_real_contract import prior_result
+
+    from review_run.backends.gemini_web import Stop, collect, digest
     from review_run.google import prior
-    from review_run.backends.gemini_web import collect, Stop, digest
+
     repo.kind = kind
     gate = kind == "quality-gate"
     if gate:
@@ -148,8 +203,16 @@ def test_google_prior(repo, kind, tmp_path):
     result = prior_result(repo.repo_root, True) if gate else dict(findings=[dict(priority=i) for i in (2, 1, 0)])
     result["reviewed_sha"] = head = data.fixed["tree"]["head"]
     out = repo.review_dir / "custom.json"
-    meta = dict(kind=kind, round=1, reviewed_sha=head, output_path=str(out), validation_exit_code=10,
-                request_id="req", provider="google", backend="gemini-web")
+    meta = dict(
+        kind=kind,
+        round=1,
+        reviewed_sha=head,
+        output_path=str(out),
+        validation_exit_code=10,
+        request_id="req",
+        provider="google",
+        backend="gemini-web",
+    )
     check = dict(valid=True, reviewed_sha=head, kind=kind, status="fail")
     paths = [out, out.with_suffix(".meta.json"), out.with_suffix(".check.json")]
     hashes = []
@@ -158,11 +221,21 @@ def test_google_prior(repo, kind, tmp_path):
         hashes.append(digest(path.read_bytes()))
     latest = repo.review_dir / "latest.meta.json"
     latest.write_bytes(paths[1].read_bytes())
-    state.update(latest=1, rounds=[dict(req="req", head=head, outputs=list(map(str, paths)),
-        hashes=hashes, phase="committed", exit=10), dict(phase="invalid")])
+    state.update(
+        latest=1,
+        rounds=[
+            dict(req="req", head=head, outputs=list(map(str, paths)), hashes=hashes, phase="committed", exit=10),
+            dict(phase="invalid"),
+        ],
+    )
     obligations = prior(repo, state, data)["obligations"]
     if gate:
-        assert {o["kind"] for o in obligations} == {"finding", "unresolved_item", "incomplete_perspective", "unreviewed_area"}
+        assert {o["kind"] for o in obligations} == {
+            "finding",
+            "unresolved_item",
+            "incomplete_perspective",
+            "unreviewed_area",
+        }
     else:
         assert [o["obligation_id"] for o in obligations] == ["r1-f1", "r1-f2"]
     for p in [latest, *paths]:
@@ -174,12 +247,13 @@ def test_google_prior(repo, kind, tmp_path):
 
 
 def test_google_reserve(repo, monkeypatch, tmp_path):
-    from review_run.google import locked, prepare, Stop
+    from review_run.google import Stop, locked, prepare
+
     repo.gemini_cmd = sys.executable
     monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
     repo.preview = True
-    with locked(repo.review_dir) as lane:
-        result = prepare(repo, lane)
+    with locked(repo.review_dir) as series:
+        result = prepare(repo, series)
         script = """import fcntl, sys
 with open(sys.argv[1], 'r') as f:
     try:
@@ -190,14 +264,14 @@ with open(sys.argv[1], 'r') as f:
         assert subprocess.run([sys.executable, "-c", script, repo.review_dir / "lock"]).returncode == 42
     repo.preview = False
     repo.approve_input = result["sha256"]
-    with locked(repo.review_dir) as lane:
-        row = prepare(repo, lane)
+    with locked(repo.review_dir) as series:
+        row = prepare(repo, series)
         assert row["turn"] == 1 and row["conv"] is None and row["req"].endswith("-spec-r1-google")
-    with locked(repo.review_dir) as lane:
-        assert lane.state["pending"] == 1
+    with locked(repo.review_dir) as series:
+        assert series.state["pending"] == 1
         for repo.output_path in (None, repo.review_dir / "custom.json"):
             with pytest.raises(Stop) as error:
-                prepare(repo, lane)
+                prepare(repo, series)
             assert error.value.code == 20
     (repo.review_dir / "state.json").unlink()
     with pytest.raises(Stop):
@@ -205,10 +279,13 @@ with open(sys.argv[1], 'r') as f:
             pass
 
 
-@pytest.mark.parametrize("target,turn,expected", [("latest", 1, 2), ("conv", 2, 3), ("wrong", 1, None),
-                                                   ("latest", 3, None), (None, 3, 1)])
+@pytest.mark.parametrize(
+    "target,turn,expected",
+    [("latest", 1, 2), ("conv", 2, 3), ("wrong", 1, None), ("latest", 3, None), (None, 3, 1)],
+)
 def test_google_reserve_position(target, turn, expected):
-    from review_run.google import position, Stop
+    from review_run.google import Stop, position
+
     state = dict(conversation=dict(id="conv", turn=turn))
     if expected:
         assert position(state, target) == ("conv" if target else None, expected)
@@ -230,53 +307,105 @@ def fake(tmp_path):
 @pytest.fixture
 def reservation(fake, tmp_path):
     from hashlib import sha256
+
     from review_run.backends.gemini_web import request_hash
+
     path = tmp_path / "prompt"
     path.write_text("@Desktop Commander")
-    return dict(cmd=[str(fake)], home=str(tmp_path), req="test", conv=None, turn=1,
-                request_hash=request_hash(path.read_text(), None, 1), manifest=dict(prompt=str(path)),
-                record=str(tmp_path / "requests" / sha256(b"test").hexdigest()[:16]))
+    return dict(
+        cmd=[str(fake)],
+        home=str(tmp_path),
+        req="test",
+        conv=None,
+        turn=1,
+        request_hash=request_hash(path.read_text(), None, 1),
+        manifest=dict(prompt=str(path)),
+        record=str(tmp_path / "requests" / sha256(b"test").hexdigest()[:16]),
+    )
 
 
 def test_google_transport(reservation):
     from review_run.backends.gemini_web import invoke, request_hash
+
     assert request_hash('日"本\n語', None, 1) == "a88698f8d67302cdca92566a8c044f9999aed81aa9a8078ae130a562d2893dc9"
     for op in ("run", "status", "recover"):
         obs = invoke(reservation, op)
         assert obs["answer"] == "日😀" and obs["replayed"] == (op != "run")
 
 
-@pytest.mark.parametrize("key,value", [
-    ("schema", True), ("req", "other"), ("kind", "chat"), ("turn.version", 1),
-    ("turn.target_conv", "x"), ("turn.index", True), ("turn.request_hash", "0"*64),
-    ("turn.required_tool", None), ("turn.mentions", [dict(tool=False, text="@Desktop Commander")]),
-    ("turn.baseline.user_queries", False), ("turn.baseline.model_responses", 1),
-    ("turn.baseline.prefix_sha256", "0"*64), ("conv", "a/b"), ("model.requested", "other"),
-    ("model.selected", None), ("model.usage", "matched"), ("model.observed", "neon"),
-    ("record", "/other"), ("run", ".."), ("answer.path", "/dev/null"), ("answer.chars", 3),
-    ("answer.sha256", "0"*64), ("answer.out", "/tmp"), ("status", "dry_run_completed"),
-    ("ok", 1), ("replayed", 1), ("mentions", []), ("code", False)])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("schema", True),
+        ("req", "other"),
+        ("kind", "chat"),
+        ("turn.version", 1),
+        ("turn.target_conv", "x"),
+        ("turn.index", True),
+        ("turn.request_hash", "0" * 64),
+        ("turn.required_tool", None),
+        ("turn.mentions", [dict(tool=False, text="@Desktop Commander")]),
+        ("turn.baseline.user_queries", False),
+        ("turn.baseline.model_responses", 1),
+        ("turn.baseline.prefix_sha256", "0" * 64),
+        ("conv", "a/b"),
+        ("model.requested", "other"),
+        ("model.selected", None),
+        ("model.usage", "matched"),
+        ("model.observed", "neon"),
+        ("record", "/other"),
+        ("run", ".."),
+        ("answer.path", "/dev/null"),
+        ("answer.chars", 3),
+        ("answer.sha256", "0" * 64),
+        ("answer.out", "/tmp"),
+        ("status", "dry_run_completed"),
+        ("ok", 1),
+        ("replayed", 1),
+        ("mentions", []),
+        ("code", False),
+    ],
+)
 def test_google_transport_invalid(reservation, key, value, tmp_path):
-    from review_run.backends.gemini_web import invoke, Stop
+    from review_run.backends.gemini_web import Stop, invoke
+
     (tmp_path / "control").write_text(json.dumps({key: value}))
     with pytest.raises(Stop):
         invoke(reservation, "run")
 
 
 def failure(code, error, sent):
-    return dict(code=code, error=dict(code=error, message="hidden", phase=None), sent=sent, ok=False,
-                status="aborted" if code == 13 else "failed", answer=None, conv="ABC_1" if sent=="sent" else None)
+    return dict(
+        code=code,
+        error=dict(code=error, message="hidden", phase=None),
+        sent=sent,
+        ok=False,
+        status="aborted" if code == 13 else "failed",
+        answer=None,
+        conv="ABC_1" if sent == "sent" else None,
+    )
 
 
-@pytest.mark.parametrize("code,error,sent", [
-    (2, "INVALID_ARGUMENT", "not_sent"), (3, "LOGIN_REQUIRED", "not_sent"),
-    (4, "UI_CONTRACT_MISMATCH", "not_sent"), (5, "MODEL_UNAVAILABLE", "not_sent"),
-    (6, "SUBMISSION_UNCONFIRMED", "unknown"), (7, "DEADLINE_EXCEEDED", "sent"),
-    (8, "RATE_LIMITED", "sent"), (9, "REQUEST_IN_PROGRESS", "unknown"),
-    (10, "ANSWER_EXTRACTION_FAILED", "sent"), (11, "MODEL_MISMATCH", "sent"),
-    (12, "INTERNAL_ERROR", "unknown"), (13, "ABORTED", "unknown")])
+@pytest.mark.parametrize(
+    "code,error,sent",
+    [
+        (2, "INVALID_ARGUMENT", "not_sent"),
+        (3, "LOGIN_REQUIRED", "not_sent"),
+        (4, "UI_CONTRACT_MISMATCH", "not_sent"),
+        (5, "MODEL_UNAVAILABLE", "not_sent"),
+        (6, "SUBMISSION_UNCONFIRMED", "unknown"),
+        (7, "DEADLINE_EXCEEDED", "sent"),
+        (8, "RATE_LIMITED", "sent"),
+        (9, "REQUEST_IN_PROGRESS", "unknown"),
+        (10, "ANSWER_EXTRACTION_FAILED", "sent"),
+        (11, "MODEL_MISMATCH", "sent"),
+        (12, "INTERNAL_ERROR", "unknown"),
+        (13, "ABORTED", "unknown"),
+    ],
+)
 def test_google_transport_failure(reservation, tmp_path, code, error, sent):
     from review_run.backends.gemini_web import invoke
+
     (tmp_path / "control").write_text(json.dumps(failure(code, error, sent)))
     for op in ("run", "status"):
         obs = invoke(reservation, op)
@@ -285,18 +414,25 @@ def test_google_transport_failure(reservation, tmp_path, code, error, sent):
 
 def payload(cfg, m, fail=False):
     from test_prior_obligations_real_contract import prior_result
+
     kind = cfg.kind
     gate = kind == "quality-gate"
     current = m["fixed"]["tree"]["head"]
-    result = dict(reviewed_sha=current, findings=[], review_status="fail" if fail else "pass",
-                  review_status_reason="tested", overall_confidence_score=1)
+    result = dict(
+        reviewed_sha=current,
+        findings=[],
+        review_status="fail" if fail else "pass",
+        review_status_reason="tested",
+        overall_confidence_score=1,
+    )
     issue = dict(title="[P1] issue", body="broken", confidence_score=1, priority=1)
     if kind == "spec":
         result["review_scope_summary"] = "scope"
         issue["artifact_location"] = dict(repository_relative_path="doc.md", section_or_line="1")
     elif kind == "code":
-        result.update(overall_correctness="patch is incorrect" if fail else "patch is correct",
-                      overall_explanation="review")
+        result.update(
+            overall_correctness="patch is incorrect" if fail else "patch is correct", overall_explanation="review"
+        )
         issue["code_location"] = dict(repository_relative_path="doc.md", line_range=dict(start=1, end=1))
     else:
         result = prior_result(cfg.repo_root, fail)
@@ -309,7 +445,7 @@ def payload(cfg, m, fail=False):
         reads.append(dict(id=f["id"], first=lines[0], last=lines[-1]))
     dispositions = []
     for o in m["candidate"]["prior"]["obligations"]:
-        d = dict(obligation_id=o["obligation_id"], kind=o["kind"], status="closed", evidence="fixed "+current)
+        d = dict(obligation_id=o["obligation_id"], kind=o["kind"], status="closed", evidence="fixed " + current)
         if gate:
             result["prior_obligation_dispositions"].append(d)
         else:
@@ -323,32 +459,42 @@ def fence(obj):
 
 def reserve(cfg, fake):
     from review_run.google import locked, prepare
+
     cfg.gemini_cmd = str(fake)
     cfg.preview = True
-    with locked(cfg.review_dir) as lane:
-        cfg.approve_input = prepare(cfg, lane)["sha256"]
+    with locked(cfg.review_dir) as series:
+        cfg.approve_input = prepare(cfg, series)["sha256"]
         cfg.preview = False
-        return prepare(cfg, lane)
+        return prepare(cfg, series)
 
 
 def test_google_answer(repo, fake):
-    from review_run.google import validate, Stop
+    from review_run.google import Stop, validate
+
     row = reserve(repo, fake)
     for fail in [False, True]:
         obj = payload(repo, row["manifest"], fail)
         raw = fence(obj)
         assert validate(repo, row, raw)[0] == (10 if fail else 0)
-    for bad in ["", raw+raw, raw[:-1], raw+"extra", fence(dict(obj, read_errors=["short"])),
-                fence(dict(obj, reads=[])), fence(dict(obj, reads=obj["reads"]*2)),
-                fence(dict(obj, result=dict(obj["result"], reviewed_sha="1"*40))),
-                fence(dict(obj, reads=[dict(obj["reads"][0], first="old")]))]:
+    for bad in [
+        "",
+        raw + raw,
+        raw[:-1],
+        raw + "extra",
+        fence(dict(obj, read_errors=["short"])),
+        fence(dict(obj, reads=[])),
+        fence(dict(obj, reads=obj["reads"] * 2)),
+        fence(dict(obj, result=dict(obj["result"], reviewed_sha="1" * 40))),
+        fence(dict(obj, reads=[dict(obj["reads"][0], first="old")])),
+    ]:
         with pytest.raises(Stop):
             validate(repo, row, bad)
 
 
 @pytest.mark.parametrize("kind", ["spec", "code"])
 def test_google_answer_dispositions(repo, fake, kind):
-    from review_run.google import validate, Stop
+    from review_run.google import Stop, validate
+
     repo.kind = kind
     row = reserve(repo, fake)
     obj = payload(repo, row["manifest"], True)
@@ -357,10 +503,19 @@ def test_google_answer_dispositions(repo, fake, kind):
     row["manifest"]["candidate"]["prior"] = row["prior"]
     a, b = payload(repo, row["manifest"])["dispositions"]
     opened = dict(a, status="still_open", current_index=0)
-    for ds in [[], [a, b], [opened], [opened, opened], [b, opened], [opened, dict(b, evidence=" ")],
-               [opened, dict(b, status="bad")], [opened, dict(b, current_index=0)],
-               [opened, dict(b, status="still_open", current_index=0)],
-               [dict(opened, current_index=True), b], [dict(opened, current_index=-1), b]]:
+    for ds in [
+        [],
+        [a, b],
+        [opened],
+        [opened, opened],
+        [b, opened],
+        [opened, dict(b, evidence=" ")],
+        [opened, dict(b, status="bad")],
+        [opened, dict(b, current_index=0)],
+        [opened, dict(b, status="still_open", current_index=0)],
+        [dict(opened, current_index=True), b],
+        [dict(opened, current_index=-1), b],
+    ]:
         with pytest.raises(Stop):
             validate(repo, row, fence(dict(obj, dispositions=ds)))
     for status in ("closed", "disproved", "superseded"):
@@ -370,6 +525,7 @@ def test_google_answer_dispositions(repo, fake, kind):
 @pytest.mark.parametrize("point", ["answered", "result", "meta", "check", "latest"])
 def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
     from review_run import google
+
     monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
     row = reserve(repo, fake)
     (tmp_path / "body").write_text(fence(payload(repo, row["manifest"])))
@@ -382,24 +538,27 @@ def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
 
     with monkeypatch.context() as mp:
         link, replace = os.link, os.replace
+
         def publish(src, dst):
             link(src, dst)
             if dst in paths:
                 stop_after(["result", "meta", "check"][paths.index(dst)])
+
         def swap(src, dst):
             replace(src, dst)
             if dst == latest:
                 stop_after("latest")
             if dst.name == "state.json" and json.loads(dst.read_text())["rounds"][-1]["phase"] == "answered":
                 stop_after("answered")
+
         mp.setattr(os, "link", publish)
         mp.setattr(os, "replace", swap)
-        with google.locked(repo.review_dir) as lane, pytest.raises(KeyboardInterrupt):
-            google.advance(repo, lane, start=True)
+        with google.locked(repo.review_dir) as series, pytest.raises(KeyboardInterrupt):
+            google.advance(repo, series, start=True)
     for _ in range(2):
-        with google.locked(repo.review_dir) as lane:
-            assert google.advance(repo, lane)[0] == 0
-            assert lane.state["count"] == 1
+        with google.locked(repo.review_dir) as series:
+            assert google.advance(repo, series)[0] == 0
+            assert series.state["count"] == 1
     assert latest.read_bytes() == paths[1].read_bytes()
     assert len((tmp_path / "calls").read_text().splitlines()) == 1
 
@@ -407,10 +566,12 @@ def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
 @pytest.mark.parametrize("mode", ["dirty", "invalid", "missing", "changed", "collision"])
 def test_google_publish_guard(repo, fake, tmp_path, monkeypatch, mode):
     from review_run import google
+
     monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
     row = reserve(repo, fake)
     (tmp_path / "body").write_text(fence(payload(repo, row["manifest"])))
     original = google.web.invoke
+
     def alter(*args):
         obs = original(*args)
         if mode == "dirty":
@@ -420,42 +581,426 @@ def test_google_publish_guard(repo, fake, tmp_path, monkeypatch, mode):
         elif mode == "changed":
             Path(row["manifest"]["prompt"]).write_text("other")
         else:
+
             def broken(*a, **kw):
-                return subprocess.CompletedProcess([], 1 if mode=="missing" else 0, b"" if mode=="missing" else b"x")
+                return subprocess.CompletedProcess(
+                    [], 1 if mode == "missing" else 0, b"" if mode == "missing" else b"x"
+                )
+
             original_run = subprocess.run
-            monkeypatch.setattr(subprocess, "run", lambda argv, **kw:
-                broken() if "worktree-digest.py" in str(argv) else original_run(argv, **kw))
+            monkeypatch.setattr(
+                subprocess,
+                "run",
+                lambda argv, **kw: broken() if "worktree-digest.py" in str(argv) else original_run(argv, **kw),
+            )
         return obs
+
     monkeypatch.setattr(google.web, "invoke", alter)
-    with google.locked(repo.review_dir) as lane:
-        rc, info = google.advance(repo, lane, start=True)
+    with google.locked(repo.review_dir) as series:
+        rc, info = google.advance(repo, series, start=True)
         assert rc == 20 and not (repo.review_dir / "latest.meta.json").exists()
         if mode == "collision":
             assert Path(row["outputs"][1]).read_text() == "keep"
         else:
-            assert info["error"] == ("worktree_digest_unavailable" if mode in ("invalid", "missing") else "worktree_changed")
-            assert not lane.state["count"]
+            assert info["error"] == (
+                "worktree_digest_unavailable" if mode in ("invalid", "missing") else "worktree_changed"
+            )
+            assert not series.state["count"]
 
 
 def test_google_publish_abandon(repo, fake, tmp_path, monkeypatch):
     from review_run import google
+
     monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
     row = reserve(repo, fake)
     (tmp_path / "control").write_text(json.dumps(failure(8, "RATE_LIMITED", "sent")))
-    with google.locked(repo.review_dir) as lane:
-        assert google.advance(repo, lane, start=True)[0] == 20
-        assert google.advance(repo, lane)[0] == 20
-        assert lane.state["pending"] == 1
+    with google.locked(repo.review_dir) as series:
+        assert google.advance(repo, series, start=True)[0] == 20
+        assert google.advance(repo, series)[0] == 20
+        assert series.state["pending"] == 1
     replace = os.replace
+
     def interrupt(src, dst):
         replace(src, dst)
         if dst.name == "state.json" and json.loads(dst.read_text())["pending"] is None:
             raise KeyboardInterrupt
+
     with monkeypatch.context() as mp:
         mp.setattr(os, "replace", interrupt)
-        with google.locked(repo.review_dir) as lane, pytest.raises(KeyboardInterrupt):
-            google.advance(repo, lane, abandon=row["req"], reason="stopped")
-    with google.locked(repo.review_dir) as lane:
-        assert not lane.state["pending"] and lane.state["rounds"][0]["phase"] == "abandoned"
-        assert google.advance(repo, lane)[0] == 20
+        with google.locked(repo.review_dir) as series, pytest.raises(KeyboardInterrupt):
+            google.advance(repo, series, abandon=row["req"], reason="stopped")
+    with google.locked(repo.review_dir) as series:
+        assert not series.state["pending"] and series.state["rounds"][0]["phase"] == "abandoned"
+        assert google.advance(repo, series)[0] == 20
     assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.fixture
+def cli(repo, fake, monkeypatch, tmp_path, capsys):
+    from review_run.cli import main
+
+    monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
+    monkeypatch.setenv("REVIEW_RUN_CONFIG", str(tmp_path / "unused"))
+    monkeypatch.setenv("USE_WORKBENCH_SCRIPT", str(tmp_path / "missing"))
+
+    def call(*args, rc=0):
+        cmd = ["--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir)]
+        if args and args[0] == "recover":
+            cmd = ["recover", *cmd, *args[1:]]
+        else:
+            source = (
+                ["--campaign", str(repo.campaign_path)]
+                if repo.campaign_path
+                else ["--packet", str(repo.packet_path)]
+            )
+            cmd = [
+                "run",
+                *cmd,
+                "--kind",
+                repo.kind,
+                "--provider",
+                "google",
+                "--model",
+                "neon",
+                "--gemini-cmd",
+                str(fake),
+                *source,
+                *args,
+            ]
+        result = main(cmd)
+        info = json.loads(capsys.readouterr().out)
+        assert result == rc, info
+        return info
+
+    return call
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_google_real_contract(repo, cli, tmp_path, kind, custom):
+    repo.kind = kind
+    if kind == "quality-gate":
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+    for i, rc in enumerate([10, 20, 0], 1):
+        args = ["--resume"] if i > 1 else []
+        if custom:
+            args += ["--output", str(repo.review_dir / f"custom-{i}.json")]
+        preview = cli("--preview", *args)
+        m = json.loads(Path(preview["manifest"]).read_text())
+        obj = payload(repo, m, i == 1)
+        if i == 2:
+            obj["read_errors"] = ["incomplete"]
+        if i > 1:
+            assert m["candidate"]["prior"]["round"] == 1
+            assert len(m["candidate"]["prior"]["obligations"]) == (4 if kind == "quality-gate" else 1)
+        (tmp_path / "body").write_text(fence(obj))
+        info = cli("--approve-input", preview["sha256"], *args, rc=rc)
+        if i == 2:
+            assert info["error"] == "read_incomplete" and Path(info["failed_run"]).exists()
+        else:
+            assert info["turn"] == i and info["validated_count"] == (1 if i == 1 else 2)
+        assert json.loads((repo.review_dir / "latest.meta.json").read_text())["round"] == (3 if i == 3 else 1)
+    assert cli("recover")["validated_count"] == 2
+    cli("--preview", "--resume", rc=64)
+    assert len((tmp_path / "sends").read_text().splitlines()) == 3
+
+
+def ready(repo, cli, tmp_path, *args, fail=False):
+    preview = cli("--preview", *args)
+    m = json.loads(Path(preview["manifest"]).read_text())
+    (tmp_path / "body").write_text(fence(payload(repo, m, fail)))
+    return ["--approve-input", preview["sha256"], *args], m
+
+
+@pytest.mark.parametrize("mode", ["sent", "missing", "not_sent"])
+def test_google_real_contract_interrupt(repo, cli, tmp_path, monkeypatch, mode):
+    from review_run import google
+
+    args, m = ready(repo, cli, tmp_path)
+    req = m["candidate"]["req"]
+    if mode == "not_sent":
+        (tmp_path / "control").write_text(json.dumps(failure(3, "LOGIN_REQUIRED", "not_sent")))
+    invoke = google.web.invoke
+
+    def interrupt(row, op):
+        if mode != "missing":
+            invoke(row, op)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(google.web, "invoke", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    cli("--preview", rc=20)
+    cli(*args, rc=20)
+    cli("recover", "--abandon", req, "--reason", "stopped", rc=20)
+    if mode == "sent":
+        assert cli("recover")["validated_count"] == 1
+        assert cli("recover")["validated_count"] == 1
+        assert [json.loads(s)[0] for s in (tmp_path / "calls").read_text().splitlines()] == [
+            "run",
+            "status",
+            "recover",
+        ]
+    else:
+        assert cli("recover", rc=20)["recoverable"]
+        info = cli("recover", "--abandon", req, "--reason", "stopped", rc=20)
+        assert info["phase"] == "abandoned" and info["sent"] == "unknown"
+        cli("--preview", rc=20)
+        assert not (tmp_path / "sends").exists()
+
+
+@pytest.mark.parametrize("code,error", [(8, "PROVIDER_ERROR"), (10, "ANSWER_EXTRACTION_FAILED")])
+def test_google_real_contract_abandon(repo, cli, tmp_path, code, error):
+    args, _ = ready(repo, cli, tmp_path, fail=True)
+    cli(*args, rc=10)
+    args, m = ready(repo, cli, tmp_path, "--resume")
+    req = m["candidate"]["req"]
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(code, error, "sent")))
+    cli(*args, rc=20)
+    control.write_text(json.dumps(failure(9, "REQUEST_IN_PROGRESS", "sent")))
+    assert cli("recover", rc=20)["error"] == "in_progress"
+    abandon = ["recover", "--abandon", req, "--reason", "stopped"]
+    cli(*abandon, rc=20)
+    control.write_text(json.dumps(failure(code, error, "sent")))
+    cli("recover", rc=20)
+    cli("recover", "--abandon", "wrong", "--reason", "stopped", rc=20)
+    assert cli(*abandon, rc=20)["phase"] == "abandoned"
+    cli(*abandon, rc=20)
+    control.write_text("{}")
+    assert cli("recover", rc=20)["phase"] == "abandoned"
+    cli("--preview", rc=20)
+    (repo.review_dir / "review-response.md").write_text("note")
+    cli("--preview", rc=20)
+    (repo.repo_root / "doc.md").write_text("new")
+    git(repo.repo_root, "commit", "-qam", "change")
+    cli("--preview", "--resume", rc=64)
+    args, m = ready(repo, cli, tmp_path)
+    assert m["candidate"]["prior"]["obligations"][0]["obligation_id"] == "r1-f0"
+    assert m["candidate"]["turn"] == 1 and not m["candidate"]["conv"]
+    assert cli(*args)["validated_count"] == 2
+    assert len((tmp_path / "sends").read_text().splitlines()) == 3
+
+
+def test_google_real_contract_guard(repo, cli, tmp_path):
+    cli("--preview", "--billing", "api-only", rc=3)
+    for args in (
+        [],
+        ["--preview", "--effort", "high"],
+        ["--preview", "--no-validate"],
+        ["--preview", "--backend", "pi"],
+        ["--approve-input", "wrong"],
+    ):
+        cli(*args, rc=64)
+    args, _ = ready(repo, cli, tmp_path)
+    cli(*args, "--expected-sha", git(repo.repo_root, "rev-parse", "HEAD"), rc=20)
+    assert not (tmp_path / "calls").exists()
+    cli(*args)
+    cli(*args, rc=20)
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("kind", ["quality-gate", "spec", "code"])
+def test_google_real_contract_prior(repo, cli, tmp_path, kind):
+    repo.kind = kind
+    if kind == "quality-gate":
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+    args, _ = ready(repo, cli, tmp_path, fail=True)
+    first = cli(*args, rc=10)
+    args, m = ready(repo, cli, tmp_path)
+    obj = payload(repo, m)
+    if kind == "quality-gate":
+        obj["result"]["prior_obligation_dispositions"].pop()
+    else:
+        obj["dispositions"].pop()
+    (tmp_path / "body").write_text(fence(obj))
+    assert cli(*args, rc=20)["validated_count"] == 1
+    latest = repo.review_dir / "latest.meta.json"
+    assert latest.read_bytes() == Path(first["meta_path"]).read_bytes()
+    assert m["candidate"]["turn"] == 1
+    assert Path(first["evidence_path"]).exists()
+
+
+def test_google_input_contract(repo, tmp_path):
+    from review_run.backends.gemini_web import Stop, collect
+
+    repo.contract_dir = tmp_path / "empty"
+    with pytest.raises(Stop, match="contract_missing") as exc:
+        collect(repo)
+    assert exc.value.code == 64
+
+
+def test_google_transport_replay(reservation, tmp_path):
+    from review_run.backends.gemini_web import Stop, invoke
+
+    invoke(reservation, "run")
+    saved = Path(reservation["record"]) / "saved.json"
+    original = json.loads(saved.read_text())
+    body = Path(original["answer"]["path"])
+    body.write_text("fake")
+    with pytest.raises(Stop):
+        invoke(reservation, "recover")
+    body.write_text("日😀")
+    for control in [
+        dict(code=0, error=None, answer=None),
+        {"turn.mentions": [dict(text="@Desktop Commander", tool=1)]},
+    ]:
+        (tmp_path / "control").write_text(json.dumps(control))
+        with pytest.raises(Stop):
+            invoke(reservation, "recover")
+    (tmp_path / "control").write_text(json.dumps({"answer.chars": 1}))
+    for data in [b"{}\n{}\n", b'{"code":0,"code":0}', b'{"x":1e999}']:
+        Path(reservation["cmd"][0]).write_text(
+            "#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(" + repr(data) + ")"
+        )
+        with pytest.raises(Stop):
+            invoke(reservation, "recover")
+
+
+def test_google_real_contract_node(repo, tmp_path, monkeypatch):
+    from review_run.runner import execute_review
+
+    node = tmp_path / "node"
+    node.write_text("#!/bin/sh\necho v23.0.0\n")
+    node.chmod(0o700)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/main.ts").touch()
+    monkeypatch.setenv("GEMINI_WEB_CLI_NODE", str(node))
+    monkeypatch.setenv("GEMINI_WEB_CLI_REPO", str(tmp_path))
+    repo.preview = True
+    assert execute_review(repo)[0] == 64
+
+
+def test_google_real_contract_snapshot(repo, cli, tmp_path):
+    args, m = ready(repo, cli, tmp_path)
+    info = cli(*args)
+    doc = info["spec_bindings"][0]
+    assert doc["delivery"] == "snapshot" and doc["snapshot_path"] == m["files"][0]["path"]
+    assert info["attempts"][0]["billing_tier"] == "subscription"
+    assert info["attempts"][0]["backend"] == "gemini-web"
+    assert info["attempts"][0]["effort"] is None
+    assert "answer" not in info["attempts"][0]
+    prompt = Path(m["prompt"]).read_text()
+    assert "doc.md" in prompt and '"role":"spec"' in prompt and info["output_path"] in prompt
+
+
+def test_google_real_contract_status(repo, cli, tmp_path):
+    args, _ = ready(repo, cli, tmp_path)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(6, "SUBMISSION_UNCONFIRMED", "unknown")))
+    cli(*args, rc=20)
+    control.write_text(json.dumps(failure(12, "INTERNAL_ERROR", "unknown")))
+    assert cli("recover", rc=20)["recoverable"]
+    control.write_text("{}")
+    assert cli("recover")["validated_count"] == 1
+    log = [json.loads(s)[0] for s in (tmp_path / "calls").read_text().splitlines()]
+    assert log == ["run", "status", "recover", "status", "recover"]
+
+
+def test_google_real_contract_unsafe(repo, cli, tmp_path):
+    for name in ["latest.meta.json", "state.json", "round-2.json", "../other.json", "previews/other.json"]:
+        cli("--preview", "--output", str(repo.review_dir / name), rc=64)
+    cli("--preview", "--response-note", str(tmp_path / "body"), rc=64)
+    assert not (tmp_path / "calls").exists()
+
+
+def test_google_real_contract_lock(repo, cli, tmp_path, monkeypatch):
+    from review_run import google
+
+    args, _ = ready(repo, cli, tmp_path)
+    replace = os.replace
+
+    def interrupt(src, dst):
+        if dst.name == "state.json" and json.loads(src.read_text())["pending"] == 1:
+            raise KeyboardInterrupt
+        return replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(google.os, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    assert not (tmp_path / "calls").exists()
+    assert cli(*args)["round"] == 1
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_google_real_contract_compete(repo, cli, tmp_path, fake):
+    args, _ = ready(repo, cli, tmp_path)
+    cmd = [
+        sys.executable,
+        "-m",
+        "review_run.cli",
+        "run",
+        "--kind",
+        "spec",
+        "--provider",
+        "google",
+        "--repo",
+        str(repo.repo_root),
+        "--review-dir",
+        str(repo.review_dir),
+        "--packet",
+        str(repo.packet_path),
+        "--model",
+        "neon",
+        "--gemini-cmd",
+        str(fake),
+        *args,
+    ]
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    workers = [subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env) for _ in range(2)]
+    results = [json.loads(p.communicate(timeout=60)[0]) for p in workers]
+    assert sorted(p.returncode for p in workers) == [0, 20], results
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_google_real_contract_new_attempt(repo, cli, tmp_path):
+    args, manifest = ready(repo, cli, tmp_path)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(8, "PROVIDER_ERROR", "sent")))
+    cli(*args, rc=20)
+    control.write_text(json.dumps(dict(failure(8, "PROVIDER_ERROR", "sent"), new_attempt=True)))
+    cli("recover", rc=20)
+    info = cli("recover", "--abandon", manifest["candidate"]["req"], "--reason", "stopped", rc=20)
+    assert info["phase"] == "abandoned"
+
+
+def test_google_input_pinned(repo):
+    from hashlib import sha256
+    from review_run.backends.gemini_web import collect, Stop
+
+    root = repo.repo_root
+    git(root, "update-index", "--assume-unchanged", "doc.md")
+    (root / "doc.md").write_bytes(b"uncommitted")
+    packet = json.loads(repo.packet_path.read_bytes())
+    packet["documents"][0]["sha256"] = sha256(b"uncommitted").hexdigest()
+    repo.packet_path.write_text(json.dumps(packet))
+    with pytest.raises(Stop, match="worktree_changed"):
+        collect(repo)
+
+
+def test_google_input_ignore(repo):
+    from review_run.backends.gemini_web import collect, Stop
+
+    (repo.repo_root / ".gitignore").write_text("state.json\n.workbench/*.json\n")
+    git(repo.repo_root, "commit", "-qam", "only ignore state")
+    with pytest.raises(Stop):
+        collect(repo)
+
+
+def test_google_input_collision(repo):
+    from review_run.backends.gemini_web import collect, Stop
+
+    repo.kind = "code"
+    repo.response_note = repo.repo_root / "diff.patch"
+    repo.response_note.write_text("note")
+    git(repo.repo_root, "add", "diff.patch")
+    git(repo.repo_root, "commit", "-qm", "note")
+    packet = json.loads(repo.packet_path.read_text())
+    packet["range"] = "..".join([git(repo.repo_root, "rev-parse", "HEAD")] * 2)
+    repo.packet_path.write_text(json.dumps(packet))
+    with pytest.raises(Stop):
+        collect(repo)

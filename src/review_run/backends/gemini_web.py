@@ -1,8 +1,7 @@
 """Local, explicitly approved Gemini Task inputs. Never fall back to another route."""
+
 from __future__ import annotations
 
-from pathlib import Path
-from fnmatch import fnmatchcase
 import json
 import os
 import re
@@ -10,12 +9,20 @@ import secrets
 import subprocess
 import sys
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from hashlib import sha256
+from pathlib import Path
 
 from ..contracts import method_path_for, schema_path_for
 from ..spec_loader import (
-    bind_documents, binding_record, campaign_documents, packet_documents, read_git_blob,
-    read_strict_json, worktree_head, LoadedInput,
+    LoadedInput,
+    bind_documents,
+    binding_record,
+    campaign_documents,
+    packet_documents,
+    read_git_blob,
+    read_strict_json,
+    worktree_head,
 )
 
 
@@ -43,6 +50,7 @@ def strict(raw, line=False):
         if len(dict(pairs)) != len(pairs):
             raise ValueError("duplicate key")
         return dict(pairs)
+
     text = raw.decode("utf-8")
     if line and ("\n" in text.removesuffix("\n") or "\r" in text):
         raise ValueError("multiple lines")
@@ -59,8 +67,19 @@ def git(root, *args):
     return p.stdout
 
 
-SECRET = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*",
-          "id_ed25519*", "id_ecdsa*", "credentials*", "*secret*")
+SECRET = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    "credentials*",
+    "*secret*",
+)
 
 
 def text_only(raw, code):
@@ -73,8 +92,7 @@ def text_only(raw, code):
 
 def local(root, name, code=64):
     path = root / name
-    require(path.is_relative_to(root) and ".." not in path.parts and str(path).isprintable(),
-            "unsafe_path", code)
+    require(path.is_relative_to(root) and ".." not in path.parts and str(path).isprintable(), "unsafe_path", code)
     current = root
     for part in path.relative_to(root).parts:
         require(not any(fnmatchcase(part.casefold(), pat) for pat in SECRET), "unsafe_path", code)
@@ -84,11 +102,11 @@ def local(root, name, code=64):
     return path
 
 
-def lane_path(root, lane):
-    path = local(root, lane)
+def checked_review_dir(root, review_dir):
+    path = local(root, review_dir)
     require(path.name == "gemini" and path.is_relative_to(root / ".workbench"))
     require(not git(root, "ls-files", "-z", "--", str(path)))
-    require(subprocess.run(["git", "check-ignore", "-q", "--", str(path / "state.json")], cwd=root).returncode == 0)
+    require(subprocess.run(["git", "check-ignore", "-q", "--", str(path) + "/"], cwd=root).returncode == 0)
     return path
 
 
@@ -96,18 +114,33 @@ def fingerprint(cfg):
     root = cfg.repo_root
     head = worktree_head(root)
     branch = git(root, "branch", "--show-current").decode().rstrip("\n")
-    p = subprocess.run([sys.executable, str(cfg.contract_dir / "worktree-digest.py"),
-                        "--repository", str(root)], capture_output=True)
+    p = subprocess.run(
+        [sys.executable, str(cfg.contract_dir / "worktree-digest.py"), "--repository", str(root)],
+        capture_output=True,
+    )
     try:
         obj = strict(p.stdout, True)
     except ValueError:
         obj = {}
-    require(p.returncode == 0 and re.fullmatch("[0-9a-f]{40}", head)
-            and isinstance(obj.get("digest"), str) and re.fullmatch("[0-9a-f]{64}", obj["digest"])
-            and type(obj.get("dirty")) is bool and isinstance(obj.get("branch"), str)
-            and isinstance(obj.get("head"), str), "worktree_digest_unavailable", 20)
-    require(not obj["dirty"] and obj["head"] == head and obj["branch"] == branch
-            and (cfg.expected_sha is None or cfg.expected_sha == head), "worktree_changed", 20)
+    require(
+        p.returncode == 0
+        and re.fullmatch("[0-9a-f]{40}", head)
+        and isinstance(obj.get("digest"), str)
+        and re.fullmatch("[0-9a-f]{64}", obj["digest"])
+        and type(obj.get("dirty")) is bool
+        and isinstance(obj.get("branch"), str)
+        and isinstance(obj.get("head"), str),
+        "worktree_digest_unavailable",
+        20,
+    )
+    require(
+        not obj["dirty"]
+        and obj["head"] == head
+        and obj["branch"] == branch
+        and (cfg.expected_sha is None or cfg.expected_sha == head),
+        "worktree_changed",
+        20,
+    )
     return obj
 
 
@@ -121,8 +154,18 @@ class Inputs:
 
 def collect(cfg, previous=()):
     from ..runner import load_active_perspectives, load_prompt_file
+
     root, contracts = cfg.repo_root, cfg.contract_dir
-    lane_path(root, cfg.review_dir)
+    checked_review_dir(root, cfg.review_dir)
+    schema = schema_path_for(contracts, cfg.kind)
+    method = method_path_for(contracts, cfg.kind)
+    required = [schema, method, contracts / "validate-review.py"]
+    require(all(p.is_file() for p in required), "contract_missing")
+    try:
+        strict(schema.read_bytes())
+    except (ValueError, OSError):
+        raise Stop("invalid_contract", 64) from None
+    required.append(contracts / "worktree-digest.py")
     tree = fingerprint(cfg)
     head = tree["head"]
     gate = cfg.kind == "quality-gate"
@@ -151,17 +194,31 @@ def collect(cfg, previous=()):
         local(root, ref.path)
     docs = bind_documents(refs, root, head)
     files = {str(d.real_path.relative_to(root)): d.data for d in docs}
-    for name, raw in files.items():
-        text_only(raw, 64)
-        require(read_git_blob(root, head, name) is not None, "untracked_input")
+    for doc in docs:
+        text_only(doc.data, 64)
+        if doc.git_blob is None:
+            # A content pin alone does not establish membership in this commit.
+            blob = read_git_blob(root, head, str(doc.real_path.relative_to(root)))
+            require(blob is not None, "untracked_input")
+            require(blob[1] == doc.data, "worktree_changed", 20)
+            doc.git_blob = blob[0]
     target = {k: digest(v) for k, v in files.items()}
     ranges = []
+    patches = set()
     for i, start in enumerate(dict.fromkeys(x for x in (base, *previous) if x)):
         git(root, "merge-base", "--is-ancestor", start, head)
-        flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+        flags = [
+            "diff",
+            "--ignore-submodules=none",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+        ]
         changes = git(root, *flags, "--name-status", "-z", start, head, "--").decode().split("\0")[:-1]
         names = changes[1::2]
         for status, name in zip(changes[::2], names, strict=True):
+            require(name not in patches, "ambiguous_patch", 20)
             path = local(root, name, 20)
             old = read_git_blob(root, start, name)
             blob = read_git_blob(root, head, name)
@@ -179,6 +236,7 @@ def collect(cfg, previous=()):
         files[label] = git(root, *flags, start, head, "--", *names) if names else b"Empty diff\n"
         text_only(files[label], 20)
         require(not re.search(rb"^Binary files .* differ$", files[label], re.M), "unsafe_change", 20)
+        patches.add(label)
         ranges.append([start, head, label])
     note = cfg.response_note
     auto = cfg.review_dir / "review-response.md"
@@ -187,31 +245,50 @@ def collect(cfg, previous=()):
     note_info = None
     if note is not None:
         path = local(root, note)
+        require(path.is_file() and str(path.relative_to(root)) not in patches, "invalid_response_note")
         raw = path.read_bytes()
         text_only(raw, 64)
         files[str(path.relative_to(root))] = raw
         note_info = dict(path=str(path), sha256=digest(raw), source="explicit" if cfg.response_note else "auto")
-    schema = schema_path_for(contracts, cfg.kind)
-    method = method_path_for(contracts, cfg.kind)
-    required = [schema, method, contracts / "validate-review.py", contracts / "worktree-digest.py"]
     if gate:
         for pid in obj["active_perspectives"]:
             require(isinstance(pid, str) and re.fullmatch("[a-z0-9-]+", pid))
             required.append(contracts / "perspectives" / f"{pid}.md")
     require(all(p.is_file() for p in required), "contract_missing")
-    strict(schema.read_bytes())
     instructions = method.read_text() + "\n" + schema.read_text()
     if gate:
-        check = subprocess.run([sys.executable, str(contracts / "validate-review.py"), "--kind", "campaign",
-                                "--campaign", str(source.path), "--expected-sha", head], capture_output=True)
+        check = subprocess.run(
+            [
+                sys.executable,
+                str(contracts / "validate-review.py"),
+                "--kind",
+                "campaign",
+                "--campaign",
+                str(source.path),
+                "--expected-sha",
+                head,
+            ],
+            capture_output=True,
+        )
         require(check.returncode == 0 and strict(check.stdout, True).get("valid") is True, "invalid_campaign")
         instructions += "\n" + source.text + "\n" + load_active_perspectives(contracts, source)
     if previous:
-        instructions += "\n" + load_prompt_file("re-review-handoff.md").format(prev_sha=previous[0], expected_sha=head)
-    fixed = dict(tree=tree, kind=cfg.kind, actual=actual, base=base, ranges=ranges,
-                 bindings=binding_record(source, docs), response_note=note_info,
-                 target=digest(encode(sorted(target.items()))), contracts={str(p): digest(p.read_bytes()) for p in required},
-                 instructions=digest(instructions.encode()), sources={k: digest(v) for k, v in files.items()})
+        instructions += "\n" + load_prompt_file("re-review-handoff.md").format(
+            prev_sha=previous[0], expected_sha=head
+        )
+    fixed = dict(
+        tree=tree,
+        kind=cfg.kind,
+        actual=actual,
+        base=base,
+        ranges=ranges,
+        bindings=binding_record(source, docs),
+        response_note=note_info,
+        target=digest(encode(sorted(target.items()))),
+        contracts={str(p): digest(p.read_bytes()) for p in required},
+        instructions=digest(instructions.encode()),
+        sources={k: digest(v) for k, v in files.items()},
+    )
     return Inputs(source, fixed, files, instructions)
 
 
@@ -232,13 +309,33 @@ def preview(cfg, data, candidate):
         body = first.encode() + b"\n" + raw + b"\n" + last.encode()
         write(path, body)
         entries.append(dict(id=i, source=name, path=str(path), sha256=digest(body)))
-    instructions = dict(kind=cfg.kind, objective=data.source.obj["objective"], **data.fixed["actual"],
-                        ranges=data.fixed["ranges"], files=entries, prior=candidate.get("prior", {}))
+    bindings = data.fixed["bindings"]["spec_bindings"]
+    for entry, doc in zip(entries, bindings):
+        entry["role"] = doc["role"]
+    actual = data.fixed["actual"].copy()
+    if candidate.get("outputs"):
+        actual["output_path"] = candidate["outputs"][0]
+    instructions = dict(
+        kind=cfg.kind,
+        objective=data.source.obj["objective"],
+        **actual,
+        ranges=data.fixed["ranges"],
+        files=entries,
+        response_note=data.fixed["response_note"],
+        prior=candidate.get("prior", {}),
+    )
     prompt = directory / "prompt.md"
-    body = (data.instructions + "\n" + PROMPT + "\n" + encode(instructions).decode()).replace("\r\n", "\n").replace("\r", "\n").encode()
+    body = (
+        (data.instructions + "\n" + PROMPT + "\n" + encode(instructions).decode())
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .encode()
+    )
     write(prompt, body)
     manifest = directory / "manifest.json"
-    raw = encode(dict(fixed=data.fixed, candidate=candidate, files=entries, prompt=str(prompt), prompt_hash=digest(body)))
+    raw = encode(
+        dict(fixed=data.fixed, candidate=candidate, files=entries, prompt=str(prompt), prompt_hash=digest(body))
+    )
     write(manifest, raw)
     return dict(validated=False, sha256=digest(raw), manifest=str(manifest), prompt=str(prompt), files=entries)
 
@@ -265,8 +362,11 @@ def approve(cfg, data, candidate, token):
         raw = local(cfg.repo_root, path, 20).read_bytes()
         if digest(raw) == token:
             m = strict(raw)
-            require(encode(m["fixed"]) == encode(data.fixed) and encode(m["candidate"]) == encode(candidate),
-                    "stale_preview", 20)
+            require(
+                encode(m["fixed"]) == encode(data.fixed) and encode(m["candidate"]) == encode(candidate),
+                "stale_preview",
+                20,
+            )
             for item in [*m["files"], dict(path=m["prompt"], sha256=m["prompt_hash"])]:
                 verified(local(cfg.repo_root, item["path"], 20), item["sha256"])
             return m
@@ -286,8 +386,16 @@ def invoke(row, op):
         args.append("task")
     args += ["--request-id", row["req"]]
     if op == "run":
-        args += ["--turn", str(row["turn"]), "--model", "neon", "--prompt-file", row["manifest"]["prompt"],
-                 "--require-tool-mention", TOOL]
+        args += [
+            "--turn",
+            str(row["turn"]),
+            "--model",
+            "neon",
+            "--prompt-file",
+            row["manifest"]["prompt"],
+            "--require-tool-mention",
+            TOOL,
+        ]
         if row["conv"]:
             args += ["--conversation", row["conv"]]
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG") or k.startswith("LC_")}
@@ -295,7 +403,7 @@ def invoke(row, op):
     try:
         proc = subprocess.run(args, env=env, capture_output=True, timeout=3660)
         obj = strict(proc.stdout, True)
-        return inspect_result(row, op, proc.returncode, obj)
+        return dict(inspect_result(row, op, proc.returncode, obj), cli_exit_code=proc.returncode)
     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
         raise Stop("invalid_transport") from None
 
@@ -306,13 +414,24 @@ ERRORS = {
     4: "UI_CONTRACT_MISMATCH CONVERSATION_UNAVAILABLE",
     5: "MODEL_UNAVAILABLE THINKING_UNAVAILABLE SOURCES_UNEXPECTED",
     6: "SUBMISSION_UNCONFIRMED RESEARCH_START_UNCONFIRMED RECOVER_AMBIGUOUS",
-    7: "DEADLINE_EXCEEDED", 8: "PROVIDER_ERROR RATE_LIMITED USER_ACTION_REQUIRED",
+    7: "DEADLINE_EXCEEDED",
+    8: "PROVIDER_ERROR RATE_LIMITED USER_ACTION_REQUIRED",
     9: "REQUEST_CONFLICT REQUEST_IN_PROGRESS REQUEST_SENT_BEFORE",
-    10: "ANSWER_EXTRACTION_FAILED", 11: "MODEL_MISMATCH",
-    12: "JOURNAL_WRITE_FAILED TAB_CLOSE_FAILED INTERNAL_ERROR", 13: "ABORTED",
+    10: "ANSWER_EXTRACTION_FAILED",
+    11: "MODEL_MISMATCH",
+    12: "JOURNAL_WRITE_FAILED TAB_CLOSE_FAILED INTERNAL_ERROR",
+    13: "ABORTED",
 }
-SENT = {0: {"sent"}, 2: {"not_sent"}, 5: {"not_sent"}, 6: {"unknown", "sent"},
-        7: {"not_sent", "sent"}, 8: {"sent", "unknown"}, 10: {"sent"}, 11: {"sent"}}
+SENT = {
+    0: {"sent"},
+    2: {"not_sent"},
+    5: {"not_sent"},
+    6: {"unknown", "sent"},
+    7: {"not_sent", "sent"},
+    8: {"sent", "unknown"},
+    10: {"sent"},
+    11: {"sent"},
+}
 
 
 def evidence(ok):
@@ -321,34 +440,60 @@ def evidence(ok):
 
 def inspect_result(row, op, rc, obj):
     code, sent, conv = obj["code"], obj["sent"], obj["conv"]
-    evidence(type(obj["schema"]) is int and obj["schema"] == 1 and obj["ev"] == "result"
-             and type(code) is int and obj["ok"] is (code == 0) and type(obj["replayed"]) is bool
-             and obj["status"] == ("completed" if code == 0 else "aborted" if code == 13 else "failed"))
+    evidence(
+        type(obj["schema"]) is int
+        and obj["schema"] == 1
+        and obj["ev"] == "result"
+        and type(code) is int
+        and obj["ok"] is (code == 0)
+        and type(obj["replayed"]) is bool
+        and obj["status"] == ("completed" if code == 0 else "aborted" if code == 13 else "failed")
+    )
     error = obj["error"]
     reason = None if error is None else error["code"]
-    evidence((not code and error is None) or (code in ERRORS and reason in ERRORS[code].split()
-             and isinstance(error["message"], str) and (error["phase"] is None or isinstance(error["phase"], str))))
-    evidence(sent in SENT.get(code, {"not_sent", "sent", "unknown"}) or
-             (reason == "USER_ACTION_REQUIRED" and sent == "not_sent"))
+    evidence(
+        (not code and error is None)
+        or (
+            code in ERRORS
+            and reason in ERRORS[code].split()
+            and isinstance(error["message"], str)
+            and (error["phase"] is None or isinstance(error["phase"], str))
+        )
+    )
+    evidence(
+        sent in SENT.get(code, {"not_sent", "sent", "unknown"})
+        or (reason == "USER_ACTION_REQUIRED" and sent == "not_sent")
+    )
     if op == "status" and reason == "REQUEST_NOT_FOUND" and rc == 2 and "turn" not in obj:
         evidence(obj["req"] == row["req"] and conv is None and obj["answer"] is None)
         return dict(code=2, reason=reason, sent="unknown", answer=None)
     evidence(rc == (0 if op == "status" else code))
     evidence(obj["req"] == row["req"] and obj["record"] == row["record"] and obj["kind"] == "task")
     turn = obj["turn"]
-    evidence(type(turn["version"]) is int and turn["version"] == 2 and turn["target_conv"] == row["conv"]
-             and type(turn["index"]) is int and turn["index"] == row["turn"]
-             and turn["required_tool"] == TOOL and turn["request_hash"] == row["request_hash"])
+    evidence(
+        type(turn["version"]) is int
+        and turn["version"] == 2
+        and turn["target_conv"] == row["conv"]
+        and type(turn["index"]) is int
+        and turn["index"] == row["turn"]
+        and turn["required_tool"] == TOOL
+        and turn["request_hash"] == row["request_hash"]
+    )
     base, chips = turn["baseline"], turn["mentions"]
     if sent != "not_sent":
         evidence(base and chips)
     if base is not None:
-        evidence(all(type(base[k]) is int and base[k] == row["turn"] - 1 for k in ("user_queries", "model_responses"))
-                 and re.fullmatch("[a-f0-9]{64}", base["prefix_sha256"])
-                 and (row["turn"] > 1 or base["prefix_sha256"] == digest(b"[]")))
+        evidence(
+            all(type(base[k]) is int and base[k] == row["turn"] - 1 for k in ("user_queries", "model_responses"))
+            and re.fullmatch("[a-f0-9]{64}", base["prefix_sha256"])
+            and (row["turn"] > 1 or base["prefix_sha256"] == digest(b"[]"))
+        )
     if chips is not None:
-        evidence(isinstance(chips, list) and all(c["tool"] is True and isinstance(c["text"], str) for c in chips)
-                 and any(c["text"] == TOOL for c in chips))
+        evidence(
+            isinstance(chips, list)
+            and all(c["tool"] is True and isinstance(c["text"], str) for c in chips)
+            and any(c["text"] == TOOL for c in chips)
+        )
     evidence(encode(obj.get("mentions", chips)) == encode(chips))
     if sent == "sent":
         evidence(re.fullmatch("[A-Za-z0-9_-]+", conv) and row["conv"] in (None, conv))
@@ -356,8 +501,12 @@ def inspect_result(row, op, rc, obj):
         evidence(conv is None)
     model = obj["model"]
     if model is not None:
-        evidence(model["requested"] == "neon" and model["selected"] in (None, "neon")
-                 and model["usage"] in (None, "unavailable") and model["observed"] is None)
+        evidence(
+            model["requested"] == "neon"
+            and model["selected"] in (None, "neon")
+            and model["usage"] in (None, "unavailable")
+            and model["observed"] is None
+        )
     run = obj["run"]
     evidence(isinstance(run, str) and re.fullmatch("[a-zA-Z0-9_.-]+", run) and run not in (".", ".."))
     observed = dict(baseline=base, mentions=chips, confirmed=conv)
@@ -367,11 +516,26 @@ def inspect_result(row, op, rc, obj):
     ref = obj["answer"]
     body = None
     if not code:
-        evidence(model and model["selected"] == "neon" and model["usage"] == "unavailable"
-                 and ref and ref["via"] == "copy-button" and ref["out"] is None)
+        evidence(
+            model
+            and model["selected"] == "neon"
+            and model["usage"] == "unavailable"
+            and ref
+            and ref["via"] == "copy-button"
+            and ref["out"] is None
+        )
         path = Path(row["record"]) / "runs" / run / "answer.md"
         evidence(ref["path"] == str(path) and not any(p.is_symlink() for p in path.parents))
         body = verified(path, ref["sha256"]).decode()
         evidence(body.strip() and type(ref["chars"]) is int and ref["chars"] == len(body))
-    return dict(code=code, reason=reason, sent=sent, run=run, replayed=obj["replayed"], model=model,
-                answer=body, answer_ref=ref, **observed)
+    return dict(
+        code=code,
+        reason=reason,
+        sent=sent,
+        run=run,
+        replayed=obj["replayed"],
+        model=model,
+        answer=body,
+        answer_ref=ref,
+        **observed,
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -32,6 +33,13 @@ EPILOG = """Configuration & environment variables (secret values are never print
   REVIEW_CONTRACT_DIR               Override default ~/.agents/libexec/review-contracts
   USE_WORKBENCH_SCRIPT              Override default ~/.agents/skills/use-workbench/scripts/use-workbench
 
+Gemini Web (explicit --provider google only, subscription, neon, no effort or fallback)
+  Use a dedicated .workbench/.../gemini review directory. Run --preview, inspect the prompt and every
+  copy, then replace --preview with --approve-input SHA256. Repeat for --resume (3 turns max).
+  Never resend after interruption. Use review-run recover --repo . --review-dir DIR.
+  Only after failed recovery and confirming all processes stopped, use --abandon REQ --reason TEXT.
+  Read README.md for privacy limits, required Task v2 setup and migration precautions.
+
 API-credit backend
   Set [providers.<provider>].api_backend to pi, or use the default (claude for Anthropic,
   codex for OpenAI). Subscription attempts use the official CLI for the provider.
@@ -44,7 +52,7 @@ API-credit backend
   for that provider and advance to the next candidate.
 
 Exit codes (aligned with validate-review.py):
-  0   Review passed, or an unvalidated result was written with --no-validate
+  0   Local Google preview (validated=false), review passed, or an unvalidated result was written with --no-validate
   10  Valid review failed (P0/P1 findings present; fix and re-run with --resume)
   20  HEAD or document binding mismatch, reviewer execution failure, or invalid review result
   3   No available API credit when --billing api-only is set
@@ -101,6 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
+    recover = sub.add_parser("recover", help="Check a Google reservation and recover without resending.")
+    recover.add_argument("--repo", default=".")
+    recover.add_argument("--review-dir", required=True, help="Original .workbench/.../gemini review directory")
+    recover.add_argument("--abandon", metavar="REQ", help="After failed recovery, attest all processes stopped and abandon")
+    recover.add_argument("--reason", help="Required explanation for --abandon")
+
     # run
     sp_run = sub.add_parser(
         "run",
@@ -121,10 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
     response_note.add_argument("--no-response-note", action="store_true", help="Disable automatic inclusion of review-response.md")
     sp_run.add_argument("--provider", default=None, choices=("auto", "anthropic", "openai", "google"), help="Reviewer provider (default: from config.toml or auto)")
     sp_run.add_argument("--billing", default=None, choices=("auto", "api-only", "sub-only"), help="Billing tier policy (default: from config.toml or auto)")
-    sp_run.add_argument("--backend")
-    sp_run.add_argument("--gemini-cmd")
-    sp_run.add_argument("--preview", action="store_true")
-    sp_run.add_argument("--approve-input")
+    sp_run.add_argument("--backend", help="gemini-web for explicit Google reviews")
+    sp_run.add_argument("--gemini-cmd", help="Single Gemini Web CLI executable")
+    sp_run.add_argument("--preview", action="store_true", help="Prepare Google inputs locally without sending")
+    sp_run.add_argument("--approve-input", metavar="SHA256", help="Approve the inspected Google preview for one run")
     sp_run.add_argument("--model", default=None, help="Override the model for every selected provider (passed as supplied)")
     sp_run.add_argument("--effort", default=None, help="Override the reasoning effort for every selected provider (passed as supplied)")
     sp_run.add_argument(
@@ -253,13 +267,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         contract_dir = resolve_contract_dir(Path(args.contract_dir) if args.contract_dir else None)
         packet_path = Path(args.packet).expanduser().absolute() if args.packet is not None else None
         campaign_path = Path(args.campaign).expanduser().absolute() if args.campaign is not None else None
-        response_note = Path(args.response_note).expanduser().resolve() if args.response_note else None
-        review_dir = ensure_review_dir(
-            repo_root=repo_root,
-            kind=args.kind,
-            slug=args.slug,
-            review_dir=Path(args.review_dir).expanduser() if args.review_dir else None,
-        )
+        response_note = Path(args.response_note).expanduser().absolute() if args.response_note else None
+        if args.provider == "google":
+            group = {"spec": "spec-review", "code": "code-review", "quality-gate": "final-quality-gate"}[args.kind]
+            review_dir = (Path(args.review_dir).expanduser().absolute() if args.review_dir else
+                          repo_root / ".workbench" / group / (args.slug or "default") / "gemini")
+        else:
+            if response_note:
+                response_note = response_note.resolve()
+            review_dir = ensure_review_dir(
+                repo_root=repo_root,
+                kind=args.kind,
+                slug=args.slug,
+                review_dir=Path(args.review_dir).expanduser() if args.review_dir else None,
+            )
     except (OSError, RuntimeError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 64
@@ -276,6 +297,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         provider=args.provider or ucfg.provider,
         backend=args.backend, preview=args.preview, approve_input=args.approve_input,
         gemini_cmd=args.gemini_cmd,
+        google_arguments=hashlib.sha256(json.dumps({k: v for k, v in vars(args).items()
+            if k not in ("preview", "approve_input")}, sort_keys=True).encode()).hexdigest() if args.provider == "google" else None,
         billing=args.billing or ucfg.billing,
         model=args.model,
         effort=args.effort,
@@ -318,6 +341,11 @@ def cmd_pin(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.subcmd == "recover":
+        from .google import recover_command
+        rc, info = recover_command(args)
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return rc
     if args.subcmd == "status":
         return cmd_status(args)
     if args.subcmd == "reset-circuit":

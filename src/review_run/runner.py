@@ -70,6 +70,7 @@ class RunConfig:
     preview: bool = False
     approve_input: str | None = None
     gemini_cmd: str | None = None
+    google_arguments: str | None = None
 
 
 @dataclass(frozen=True)
@@ -951,7 +952,10 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
                 return 3, {"ok": False, "error": "subscription disabled"}
         except ValueError as exc:
             return 64, {"ok": False, "error": str(exc)}
-        return 64, {"ok": False, "error": "google adapter unavailable"}
+        from .google import execute
+        return execute(cfg)
+    if cfg.review_dir.name.casefold() == "gemini" or (cfg.review_dir / "series").exists():
+        return 64, {"ok": False, "error": "reserved Google review directory"}
     if cfg.preview or any(x is not None for x in (cfg.approve_input, cfg.backend, cfg.gemini_cmd)):
         return 64, {"ok": False, "error": "Google options require --provider google"}
     t0 = time.monotonic()

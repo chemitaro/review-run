@@ -29,3 +29,24 @@
 - S4 cf340b2。S5 transport。未実装と schema=true の誤受理を確認後、41件成功。Node の固定ベクトル、独立 fake の run/status/recover、終了0・2〜13、証拠の改変を照合。
 - S5 caa1519。S6 answer。未実装と処分欠落の受理を再現後、3件成功。実 validator の0/10、欠落・重複・同一 blocker・添字と読取証拠を確認。gate 全義務の通し検証は S8。
 - S6 588b31a。S7 publish。公開未実装、変更後の誤採用、放棄未実装を再現後、11件成功。回答・公開3点・latest・放棄の中断と再表示、衝突、digest 不明、改変を検証。
+- S7 dbe8046。S8 real_contract。CLI 未接続の64から、3 kind の通常出力・--output、10 → 読取不足20 → 継続0、実 validator の処分欠落拒否、同じ承認による2プロセス競合、送信前後の中断、status と recover、放棄・遅着・新会話の引継ぎまで確認した。初回の -k google_real_contract は21件成功。追加で回収失敗後の新しい試行 ID、内容 pin と HEAD の差異、台帳だけを無視する設定、差分名とメモの衝突を Red → Green で確認。最終の実契約必須検査は既存10件と今回22件が成功。
+
+### S8 完了時の検証
+
+計画の test_commands を実行した。用語変更前の全405件・実契約31件も成功。最終結果は次のとおり。
+
+|番号|検査|結果|
+|---|---|---|
+|1|`uvx pytest -q tests`|409件成功、skip なし|
+|2|`REVIEW_CONTRACT_DIR="$HOME/.agents/libexec/review-contracts" REVIEW_RUN_REQUIRE_PRIOR_OBLIGATIONS_CONTRACT=1 uvx pytest -q tests -k real_contract`|32件成功、skip なし|
+|3|`ruff check src tests`|成功|
+|4|`node --test tests/pi_extensions/`|9件成功|
+|5|`uv build --wheel --out-dir .workbench/build`|成功。zipfile で google.py、backends/gemini_web.py、prompts/*.md 全8件のバイト一致を確認|
+|6|`git diff --check`|成功。開始 SHA からの検査も成功|
+
+run --help、recover --help、config.example.toml の load_user_config を直接確認。fake 以外での送信は行っていない。
+
+### 判断と引継ぎ
+
+- 統括からの追加指示により、実装・テスト・利用説明は review-dir と series に統一した。旧称の残る仕様本文は変更していない。統括による改訂対象は requirement.md 9行、design.md 24・25・29・31・32・47・63・84行、plan.md 68・72・74行。申請時の引数を照合するため preview と承認値を除いた引数の指紋を記録する。
+- S9 は別依頼。U1 正本 78b8cab（iss-00043）の Task v2・会話継続・必須チップ・回収に対応し、本人環境の実機確認を終えた版を使う。Node 24 以上、専用 Chrome Beta、日本語 UI、ログイン、Desktop Commander、browser status、doctor --kind task、同一 GEMINI_WEB_CLI_HOME と実行版を確認する。Google の明示指定、neon、購読枠、effort なしで無害な検証用 repo を使い、計画の初回・継続・中断回収を確認する。実機での長さや連携成立は未確認。旧入口での再送は禁止。最終品質ゲート・push・PR・移行は未実施。

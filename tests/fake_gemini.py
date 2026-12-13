@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Standalone D-01/02/07 fixture. Uses only argv and the fake's private directory."""
+
 import hashlib
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 
 def sha(b):
@@ -33,26 +34,71 @@ if args[0] == "run":
     n = int(option("--turn"))
     model = option("--model")
     key = ["gemini-web-cli/request/v2", "task", model, None, prompt, conv, n, tool]
-    turn = dict(version=2, target_conv=conv, index=n, required_tool=tool,
-                request_hash=sha(json.dumps(key, ensure_ascii=False, separators=(",", ":")).encode()),
-                baseline=dict(user_queries=n-1, model_responses=n-1, prefix_sha256=sha(b"[]")),
-                mentions=[dict(text=tool, tool=True)])
+    turn = dict(
+        version=2,
+        target_conv=conv,
+        index=n,
+        required_tool=tool,
+        request_hash=sha(json.dumps(key, ensure_ascii=False, separators=(",", ":")).encode()),
+        baseline=dict(user_queries=n - 1, model_responses=n - 1, prefix_sha256=sha(b"[]")),
+        mentions=[dict(text=tool, tool=True)],
+    )
     answer = record / "runs/try-1/answer.md"
     answer.parent.mkdir(parents=True)
     body = (root / "body").read_bytes()
     answer.write_bytes(body)
-    obj = dict(schema=1, ev="result", req=req, run="try-1", kind="task", record=str(record),
-               status="completed", code=0, ok=True, sent="sent", conv=conv or "ABC_1", replayed=False,
-               error=None, turn=turn, model=dict(requested=model, selected=model, usage="unavailable", observed=None),
-               answer=dict(via="copy-button", path=str(answer), out=None, chars=len(body.decode()), sha256=sha(body)))
+    obj = dict(
+        schema=1,
+        ev="result",
+        req=req,
+        run="try-1",
+        kind="task",
+        record=str(record),
+        status="completed",
+        code=0,
+        ok=True,
+        sent="sent",
+        conv=conv or "ABC_1",
+        replayed=False,
+        error=None,
+        turn=turn,
+        model=dict(requested=model, selected=model, usage="unavailable", observed=None),
+        answer=dict(via="copy-button", path=str(answer), out=None, chars=len(body.decode()), sha256=sha(body)),
+    )
     saved.write_text(json.dumps(obj))
     if control.get("sent") != "not_sent":
         with (root / "sends").open("a") as log:
             print(req, file=log)
 else:
     assert args == [args[0], "--request-id", req]
+    if not saved.exists():
+        print(
+            json.dumps(
+                dict(
+                    schema=1,
+                    ev="result",
+                    req=req,
+                    run=None,
+                    record=None,
+                    kind=None,
+                    ok=False,
+                    code=2,
+                    status="failed",
+                    sent="not_sent",
+                    conv=None,
+                    replayed=False,
+                    answer=None,
+                    model=None,
+                    error=dict(code="REQUEST_NOT_FOUND", message="missing", phase=None),
+                )
+            )
+        )
+        sys.exit(2)
     obj = json.loads(saved.read_text())
     obj["replayed"] = True
+if control.pop("new_attempt", False) and args[0] == "recover":
+    obj["run"] = "try-2"
+    saved.write_text(json.dumps(obj))
 for key, val in control.items():
     dest = obj
     *parts, last = key.split(".")
