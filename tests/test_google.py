@@ -171,3 +171,47 @@ def test_google_prior(repo, kind, tmp_path):
         with pytest.raises(Stop):
             prior(repo, state, data)
         p.write_bytes(raw)
+
+
+def test_google_reserve(repo, monkeypatch, tmp_path):
+    from review_run.google import locked, prepare, Stop
+    repo.gemini_cmd = sys.executable
+    monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
+    repo.preview = True
+    with locked(repo.review_dir) as lane:
+        result = prepare(repo, lane)
+        script = """import fcntl, sys
+with open(sys.argv[1], 'r') as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(42)
+"""
+        assert subprocess.run([sys.executable, "-c", script, repo.review_dir / "lock"]).returncode == 42
+    repo.preview = False
+    repo.approve_input = result["sha256"]
+    with locked(repo.review_dir) as lane:
+        row = prepare(repo, lane)
+        assert row["turn"] == 1 and row["conv"] is None and row["req"].endswith("-spec-r1-google")
+    with locked(repo.review_dir) as lane:
+        assert lane.state["pending"] == 1
+        for repo.output_path in (None, repo.review_dir / "custom.json"):
+            with pytest.raises(Stop) as error:
+                prepare(repo, lane)
+            assert error.value.code == 20
+    (repo.review_dir / "state.json").unlink()
+    with pytest.raises(Stop):
+        with locked(repo.review_dir):
+            pass
+
+
+@pytest.mark.parametrize("target,turn,expected", [("latest", 1, 2), ("conv", 2, 3), ("wrong", 1, None),
+                                                   ("latest", 3, None), (None, 3, 1)])
+def test_google_reserve_position(target, turn, expected):
+    from review_run.google import position, Stop
+    state = dict(conversation=dict(id="conv", turn=turn))
+    if expected:
+        assert position(state, target) == ("conv" if target else None, expected)
+    else:
+        with pytest.raises(Stop):
+            position(state, target)

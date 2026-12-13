@@ -270,3 +270,10 @@ def approve(cfg, data, candidate, token):
                 verified(local(cfg.repo_root, item["path"], 20), item["sha256"])
             return m
     raise Stop("stale_preview")
+
+
+TOOL = "@Desktop Commander"
+
+
+def request_hash(prompt, conv, turn):
+    return digest(encode(["gemini-web-cli/request/v2", "task", "neon", None, prompt, conv, turn, TOOL]))
