@@ -58,3 +58,9 @@ run --help、recover --help、config.example.toml の load_user_config を直接
 - 申請時の引数を照合するため preview と承認値を除いた引数の指紋を記録する。
 - S9 は別依頼。U1 正本 78b8cab（iss-00043）の Task v2・会話継続・必須チップ・回収に対応し、本人環境の実機確認を終えた版を使う。Node 24 以上、専用 Chrome Beta、日本語 UI、ログイン、Desktop Commander、browser status、doctor --kind task、同一 GEMINI_WEB_CLI_HOME と実行版を確認する。Google の明示指定、neon、購読枠、effort なしで無害な検証用 repo を使い、計画の初回・継続・中断回収を確認する。実機での長さや連携成立は未確認。旧入口での再送は禁止。最終品質ゲート・push・PR・移行は未実施。
 - S8 の実装 commit は 298fbf28fa4a1324f09c1eac94c9cfc4523784bb。S1〜S8 の各実装 commit 直後に作業ツリーが clean であることを確認した。
+
+### S9 実機確認（未完、送信判定で停止）
+
+- U2 は `76426bf`、指定された U1 作業ツリーの実行版は PR #44 の `0c8a7a2`。依頼書に併記された `17e1485` は `src/main.ts` を含まない。Node 26.15.0、専用 Chrome Beta（9224）、既定の記録ルートを使用。browser status は running、doctor --kind task は logged_in、neon は available かつ選択済み。
+- 架空の仕様1件だけを含む検証用 repo（`4c93be0`）で packet v2 を作成し、preview の manifest、prompt、写しを全件照合した。Google、gemini-web、neon、購読枠、effort 指定なしで初回を1回実行。U1 の送信前の履歴は質問・回答とも0件で、Desktop Commander のチップは tool=true。初回は submitted で RECOVER_AMBIGUOUS（U1 終了6、U2 終了20）。
+- U1 status でも RECOVER_AMBIGUOUS、同じ review-dir の review-run recover でも SUBMISSION_UNCONFIRMED（終了20）。ともに sent=unknown のため停止した。送信試行1回、実送信数は不明、再送・継続は0回。検証済み回答は0件。会話・位置・回答・回答側の SHA・latest の照合、連携による読取、変更後の再 pin と継続、2問目の中断回収は未確認。回収用の状態を保持し、統括へ引き継ぐ。
