@@ -77,3 +77,10 @@ run --help、recover --help、config.example.toml の load_user_config を直接
 - 初回 `66cc381` は検証済み fail（終了10）。表記を変更して `a1e877b` に commit・再 pin 後、差分と前回の義務を含めて `--resume` で継続した。2問目の U1 status が sent になった後に U2 だけを SIGTERM で中断した。U1 の終了0と回答保存を確認した時点で pending=2、latest=1。同じ系列で `review-run recover` を1回実行し、検証済み pass（終了0）、pending なし、latest=2 になった。
 - 同一会話の位置1・2、各送信前の質問・回答数（0組、1組）、両回の Desktop Commander チップ、U1 回答の SHA-256 と result、各回の対象 commit と reviewed_sha、latest.meta.json と各確定時の meta の一致を確認した。新系列の U1 run は各1回、計2送信。中断後は status と recover のみで再送なし。統括確認済みの旧系列1回を含めて計3送信。
 - 継続時の prompt には白紙セッションへの引き継ぎを前提とする説明が含まれていた。実際は同じ会話の2問目で resumed=true。今回の実機確認では文面を変更していない。Phase C は未実施。
+
+### Phase C 最終品質ゲート（合格）
+
+- S9 で見つかった継続時の説明を d9a657c で修正した。初回の fake 回答後の preview で継続時だけ白紙セッションの案内が残る失敗を再現し、修正後は継続・新規とも合格した。
+- 3e5d690 からの全差分を openai gpt-6.3-astra / medium で確認した。第1回は d9a657c で検査6件合格、レビュー P1 7件。7e63f2b で新規回収と保存済み再生の区別、未送信の矛盾と中断時の扱い、公開中の拒否からの復旧、契約依存ファイルの固定、既存 provider の slug 互換性を修正した。
+- D4 のモデル要件を維持した。U1（chemitaro/gemini-web-cli#44、95c8467）が送信前のモデル選択を保存し、新規回収時にも返すことをソースで確認した。fbf0380 で fake と利用説明を更新。選択証拠のない旧記録で selected=null となる回答は採用しない。S9 は保存済み回答の再生を実機確認した。新規回収は fake で確認し、Phase C では実送信していない。
+- 第2回の合格 commit は `fbf0380f26229c81c2153b9a945a507c89825683`。同じ会話を継続し全7観点を評価、前回7件解消、P0〜P3 は各0件。全テスト424件、実契約44件（skip なし）、ruff、Node 9件、wheel ビルドと adapter・prompts の内容照合、git diff --check が同一 commit で成功した。記録は `.workbench/final-quality-gate/gemini-web-adapter/closure.md` に保存する。
