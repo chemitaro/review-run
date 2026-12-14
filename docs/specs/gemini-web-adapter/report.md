@@ -69,3 +69,11 @@ run --help、recover --help、config.example.toml の load_user_config を直接
 
 - 統括から、U1 側の調査で初回の実送信1回と回答完了を確認したとの連絡を受けた。U2 `9cf78d7`、U1 `6d471e2` で、初回と同じ request_id・review-dir・記録ルートを使い、`review-run recover` を1回実行した。
 - 内部の status と recover はともに `SUBMISSION_UNCONFIRMED`、`sent=unknown`。U1 recover は終了6、U2 は終了20、phase は reserved、検証済み回答は0件のまま。U2 では初回の送信と回答を確定できなかったため、記録を保持して停止した。追加送信は0回。再 pin・継続・2問目の中断回収と各結果の照合は未実施。
+
+### S9 新系列での実機確認（合格）
+
+- 統括の指示により、旧依頼は関連処理の終了を確認し、指定理由で `recover --abandon` を実行した（終了20、abandoned、recoverable=false）。旧系列と U1 記録を保持した。同じ対象の再送を避け、同じ検証用 repo で架空仕様を変更して新系列を開始した。
+- U2 `c9df0a7`、U1 `6d471e2`、Node 26.15.0、同一の既定記録ルートを使用。専用 Chrome Beta（9224）は running、Task は logged_in、neon は選択済み。両回とも packet v2 を pin し、preview の manifest、prompt、全ての写しを確認してから承認した。
+- 初回 `66cc381` は検証済み fail（終了10）。表記を変更して `a1e877b` に commit・再 pin 後、差分と前回の義務を含めて `--resume` で継続した。2問目の U1 status が sent になった後に U2 だけを SIGTERM で中断した。U1 の終了0と回答保存を確認した時点で pending=2、latest=1。同じ系列で `review-run recover` を1回実行し、検証済み pass（終了0）、pending なし、latest=2 になった。
+- 同一会話の位置1・2、各送信前の質問・回答数（0組、1組）、両回の Desktop Commander チップ、U1 回答の SHA-256 と result、各回の対象 commit と reviewed_sha、latest.meta.json と各確定時の meta の一致を確認した。新系列の U1 run は各1回、計2送信。中断後は status と recover のみで再送なし。統括確認済みの旧系列1回を含めて計3送信。
+- 継続時の prompt には白紙セッションへの引き継ぎを前提とする説明が含まれていた。実際は同じ会話の2問目で resumed=true。今回の実機確認では文面を変更していない。Phase C は未実施。
