@@ -954,7 +954,7 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             return 64, {"ok": False, "error": str(exc)}
         from .google import execute
         return execute(cfg)
-    if cfg.review_dir.name.casefold() == "gemini" or (cfg.review_dir / "series").exists():
+    if os.path.lexists(cfg.review_dir / "series"):
         return 64, {"ok": False, "error": "reserved Google review directory"}
     if cfg.preview or any(x is not None for x in (cfg.approve_input, cfg.backend, cfg.gemini_cmd)):
         return 64, {"ok": False, "error": "Google options require --provider google"}

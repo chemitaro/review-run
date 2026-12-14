@@ -43,10 +43,7 @@ if args[0] == "run":
         baseline=dict(user_queries=n - 1, model_responses=n - 1, prefix_sha256=sha(b"[]")),
         mentions=[dict(text=tool, tool=True)],
     )
-    answer = record / "runs/try-1/answer.md"
-    answer.parent.mkdir(parents=True)
-    body = (root / "body").read_bytes()
-    answer.write_bytes(body)
+    record.mkdir(parents=True)
     obj = dict(
         schema=1,
         ev="result",
@@ -63,9 +60,8 @@ if args[0] == "run":
         error=None,
         turn=turn,
         model=dict(requested=model, selected=model, usage="unavailable", observed=None),
-        answer=dict(via="copy-button", path=str(answer), out=None, chars=len(body.decode()), sha256=sha(body)),
+        answer=None,
     )
-    saved.write_text(json.dumps(obj))
     if control.get("sent") != "not_sent":
         with (root / "sends").open("a") as log:
             print(req, file=log)
@@ -95,15 +91,26 @@ else:
         )
         sys.exit(2)
     obj = json.loads(saved.read_text())
-    obj["replayed"] = True
-if control.pop("new_attempt", False) and args[0] == "recover":
-    obj["run"] = "try-2"
-    saved.write_text(json.dumps(obj))
+    if args[0] == "recover" and obj["code"] and obj["sent"] != "not_sent":
+        attempt = int(obj["run"].split("-")[1]) + 1
+        obj.update(run=f"try-{attempt}", code=0, status="completed", sent="sent", ok=True,
+                   conv=obj["conv"] or "ABC_1", error=None, replayed=False)
+    elif not obj["code"]:
+        obj["replayed"] = True
+fresh = args[0] != "status" and not obj["replayed"]
+if fresh and not control.get("code"):
+    answer = record / "runs" / obj["run"] / "answer.md"
+    answer.parent.mkdir(parents=True)
+    body = (root / "body").read_bytes()
+    answer.write_bytes(body)
+    obj["answer"] = dict(via="copy-button", path=str(answer), out=None, chars=len(body.decode()), sha256=sha(body))
 for key, val in control.items():
     dest = obj
     *parts, last = key.split(".")
     for k in parts:
         dest = dest[k]
     dest[last] = val
+if fresh:
+    saved.write_text(json.dumps(obj))
 print(json.dumps(obj))
 sys.exit(0 if args[0] == "status" else obj["code"])

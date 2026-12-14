@@ -467,13 +467,8 @@ def observe(series, row, op):
     for key in ("baseline", "mentions", "confirmed"):
         if obs.get(key) is not None:
             row[key] = obs[key]
-    if obs["sent"] == "sent" or (
-        op == "run"
-        and obs["sent"] == "not_sent"
-        and not obs.get("replayed")
-        and obs["code"] in (3, 4, 5, 6, 7, 8, 10, 13)
-    ):
-        row["sent"] = obs["sent"]
+    if obs["sent"] == "sent":
+        row["sent"] = "sent"
     if body and op != "status":
         row.update(phase="answered", answer=body, answer_hash=digest(body.encode()))
         series.state["conversation"] = dict(id=row["confirmed"], turn=row["turn"])
@@ -597,6 +592,35 @@ def publish(cfg, series, row):
     return summary(cfg, series, row)
 
 
+def rollback_publication(cfg, series, row):
+    """Undo only this reservation's publication, including a replaced latest."""
+    stage = local(cfg.repo_root, row["stage"], 20)
+    owned = []
+    for i, name in enumerate(row["outputs"]):
+        out = local(series.path, name, 20)
+        if os.path.lexists(out):
+            src = stage / str(i)
+            verified(src, row["hashes"][i])
+            require(not out.is_symlink() and out.samefile(src), "output_collision", 20)
+            owned.append(out)
+    latest = series.path / "latest.meta.json"
+    current = None
+    if os.path.lexists(latest):
+        require(not latest.is_symlink() and latest.is_file(), "latest_collision", 20)
+        current = digest(latest.read_bytes())
+    require(current in (row["old_latest"], row["hashes"][1]), "latest_collision", 20)
+    if current == row["hashes"][1]:
+        if row["old_latest"] is None:
+            latest.unlink()
+        else:
+            prior = series.state["rounds"][series.state["latest"] - 1]
+            old_meta = local(series.path, prior["outputs"][1], 20)
+            replace(latest, verified(old_meta, row["old_latest"]))
+    for out in owned:
+        out.unlink()
+    sync_dir(series.path)
+
+
 def guard(cfg, series, row):
     m = row["manifest"]
     fixed = m["fixed"]
@@ -648,6 +672,8 @@ def recover(cfg, series, row, abandon, reason):
         raise Stop("in_progress")
     if abandon is not None:
         require(status == before and status["code"] != 0 and not status.get("answer_ref"), "status_changed", 20)
+        if row["sent"] != "sent":
+            row["sent"] = "unknown"
         row["abandon_reason"] = reason
         row["blocked_conversation"] = series.state["conversation"]
         series.state["conversation"] = None
@@ -688,7 +714,12 @@ def advance(cfg, series, start=False, abandon=None, reason=None):
                 20,
             )
             obs = communicate(cfg, series, row, "run")
-            if row["sent"] == "not_sent":
+            if (
+                obs["sent"] == "not_sent"
+                and not obs.get("replayed")
+                and obs["code"] in (3, 4, 5, 6, 7, 8, 10, 13)
+            ):
+                row["sent"] = "not_sent"
                 return failed(cfg, series, row, obs["reason"], "not_sent")
         if row["phase"] == "reserved":
             return failed(cfg, series, row, obs["reason"] or "recover_required")
@@ -696,6 +727,13 @@ def advance(cfg, series, start=False, abandon=None, reason=None):
     except (Stop, OSError) as exc:
         reason = str(exc) if isinstance(exc, Stop) else "publication_failed"
         terminal = "invalid" if row["phase"] == "answered" else None
+        if row["phase"] == "publishing" and row.get("rejected"):
+            try:
+                rollback_publication(cfg, series, row)
+                terminal = "invalid"
+            except (Stop, OSError):
+                # Foreign or inconsistent files must stay pending for inspection.
+                pass
         return failed(cfg, series, row, reason, terminal)
 
 

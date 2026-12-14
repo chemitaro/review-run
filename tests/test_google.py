@@ -962,7 +962,7 @@ def test_google_real_contract_new_attempt(repo, cli, tmp_path):
     control = tmp_path / "control"
     control.write_text(json.dumps(failure(8, "PROVIDER_ERROR", "sent")))
     cli(*args, rc=20)
-    control.write_text(json.dumps(dict(failure(8, "PROVIDER_ERROR", "sent"), new_attempt=True)))
+    control.write_text(json.dumps(failure(8, "PROVIDER_ERROR", "sent")))
     cli("recover", rc=20)
     info = cli("recover", "--abandon", manifest["candidate"]["req"], "--reason", "stopped", rc=20)
     assert info["phase"] == "abandoned"
@@ -1019,3 +1019,159 @@ def test_google_real_contract_rereview_prompt(repo, cli, tmp_path, resumed):
         assert "過去の会話に頼らず" not in prompt
     assert "一覧の写しだけを毎回全て読む" in prompt
     assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("selected", [None, "neon"])
+def test_google_fresh_recovery(reservation, tmp_path, selected):
+    from review_run.backends.gemini_web import Stop, invoke
+
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(10, "ANSWER_EXTRACTION_FAILED", "sent")))
+    first = invoke(reservation, "run")
+    control.write_text("{}")
+    status = invoke(reservation, "status")
+    assert status["code"] == 10 and status["answer"] is None
+    assert not list(Path(reservation["record"]).rglob("answer.md"))
+    control.write_text(json.dumps({"model.selected": selected}))
+    if selected is None:
+        with pytest.raises(Stop, match="invalid_transport"):
+            invoke(reservation, "recover")
+    else:
+        fresh = invoke(reservation, "recover")
+        assert not fresh["replayed"] and fresh["run"] != first["run"]
+        assert fresh["answer"] == "日😀"
+    control.write_text("{}")
+    if selected is None:
+        with pytest.raises(Stop, match="invalid_transport"):
+            invoke(reservation, "status")
+    else:
+        replay = invoke(reservation, "recover")
+        assert replay["replayed"] and replay["run"] == fresh["run"]
+        assert replay["answer_ref"] == fresh["answer_ref"]
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_google_real_contract_contradictory_not_sent(repo, cli, tmp_path):
+    args, _ = ready(repo, cli, tmp_path)
+    conflict = failure(3, "LOGIN_REQUIRED", "not_sent")
+    conflict["answer"] = {"via": "copy-button", "path": "answer.md", "chars": 1, "sha256": "a" * 64}
+    (tmp_path / "control").write_text(json.dumps(conflict))
+    info = cli(*args, rc=20)
+    assert info["recoverable"] and info["sent"] == "unknown"
+    assert info["error"] == "invalid_transport"
+    cli("--preview", rc=20)
+
+
+def test_google_real_contract_abandon_interrupted_not_sent(repo, cli, tmp_path, monkeypatch):
+    args, m = ready(repo, cli, tmp_path)
+    (tmp_path / "control").write_text(json.dumps(failure(3, "LOGIN_REQUIRED", "not_sent")))
+    replace = os.replace
+
+    def interrupt(src, dst):
+        replace(src, dst)
+        if dst.name == "state.json":
+            row = json.loads(dst.read_text())["rounds"][-1]
+            if row["phase"] == "reserved" and row["attempts"]:
+                raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    assert cli("recover", rc=20)["recoverable"]
+    info = cli("recover", "--abandon", m["candidate"]["req"], "--reason", "stopped", rc=20)
+    assert info["phase"] == "abandoned" and info["sent"] == "unknown"
+    assert json.loads(Path(info["failed_run"]).read_text())["sent"] == "unknown"
+    assert cli("recover", rc=20)["sent"] == "unknown"
+
+
+@pytest.mark.parametrize("point", ["result", "latest", "latest_with_prior", "collision"])
+def test_google_real_contract_reject_publishing(repo, cli, tmp_path, monkeypatch, point):
+    latest = repo.review_dir / "latest.meta.json"
+    previous = None
+    if point == "latest_with_prior":
+        cli(*ready(repo, cli, tmp_path, fail=True)[0], rc=10)
+        previous = latest.read_bytes()
+    args, m = ready(repo, cli, tmp_path)
+    outputs = list(map(Path, m["candidate"]["outputs"]))
+    link, replace = os.link, os.replace
+
+    def interrupt_link(src, dst):
+        link(src, dst)
+        if dst == outputs[0] and point == "result":
+            raise KeyboardInterrupt
+
+    def interrupt_replace(src, dst):
+        replace(src, dst)
+        if dst == latest:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "link", interrupt_link)
+        mp.setattr(os, "replace", interrupt_replace)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    dirty = repo.repo_root / "untracked"
+    dirty.touch()
+    if point == "collision":
+        latest.write_text("foreign")
+        assert cli("recover", rc=20)["recoverable"]
+        assert latest.read_text() == "foreign"
+        return
+    info = cli("recover", rc=20)
+    assert info["phase"] == "invalid" and not info["recoverable"]
+    assert info["error"] == "worktree_changed"
+    assert all(not out.exists() for out in outputs)
+    assert (latest.read_bytes() if latest.exists() else None) == previous
+    dirty.unlink()
+    assert cli("recover", rc=20)["phase"] == "invalid"
+    assert cli("--preview")["validated"] is False
+    assert len((tmp_path / "sends").read_text().splitlines()) == m["candidate"]["n"]
+
+
+@pytest.mark.parametrize("dependency", ["schema_subset.py", "schemas/campaign.schema.json"])
+@pytest.mark.parametrize("when", ["approve", "recover"])
+def test_google_real_contract_dependency(repo, cli, tmp_path, monkeypatch, dependency, when):
+    import shutil
+
+    contracts = shutil.copytree(repo.contract_dir, tmp_path / "contracts")
+    monkeypatch.setenv("REVIEW_CONTRACT_DIR", str(contracts))
+    if dependency.startswith("schemas/"):
+        repo.kind = "quality-gate"
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+    args, _ = ready(repo, cli, tmp_path)
+    if when == "recover":
+        (tmp_path / "control").write_text(json.dumps(failure(10, "ANSWER_EXTRACTION_FAILED", "sent")))
+        cli(*args, rc=20)
+        (tmp_path / "control").write_text("{}")
+    with (contracts / dependency).open("a") as file:
+        file.write("\n")
+    if when == "approve":
+        cli(*args, rc=20)
+        assert not (tmp_path / "calls").exists()
+    else:
+        assert cli("recover", rc=20)["error"] == "worktree_changed"
+        assert len((tmp_path / "calls").read_text().splitlines()) == 1
+
+
+def test_google_existing_slug(repo, cli, tmp_path, monkeypatch):
+    from review_run.cli import main
+    from test_review_run import make_fake_contracts, make_mock_claude
+
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
+    mode = tmp_path / "mode"
+    mode.write_text("ok")
+    calls = tmp_path / "claude-calls"
+    cmd = [
+        "run", "--kind", "spec", "--repo", str(repo.repo_root), "--packet", str(repo.packet_path),
+        "--provider", "anthropic", "--model", "test-claude", "--billing", "sub-only",
+        "--contract-dir", str(make_fake_contracts(tmp_path)),
+        "--claude-cmd", str(make_mock_claude(tmp_path, mode, calls)),
+    ]
+    cli("--preview")
+    assert main([*cmd, "--slug", "gemini"]) == 0
+    assert main([*cmd, "--slug", "gemini", "--resume"]) == 0
+    assert json.loads(calls.read_text().splitlines()[1])["resume"] == "sess-anthropic-001"
+    assert main([*cmd, "--review-dir", str(repo.review_dir)]) == 64
+    assert len(calls.read_text().splitlines()) == 2

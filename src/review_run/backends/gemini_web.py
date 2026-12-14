@@ -159,7 +159,7 @@ def collect(cfg, previous=()):
     checked_review_dir(root, cfg.review_dir)
     schema = schema_path_for(contracts, cfg.kind)
     method = method_path_for(contracts, cfg.kind)
-    required = [schema, method, contracts / "validate-review.py"]
+    required = [schema, method, contracts / "validate-review.py", contracts / "schema_subset.py"]
     require(all(p.is_file() for p in required), "contract_missing")
     try:
         strict(schema.read_bytes())
@@ -251,6 +251,8 @@ def collect(cfg, previous=()):
         files[str(path.relative_to(root))] = raw
         note_info = dict(path=str(path), sha256=digest(raw), source="explicit" if cfg.response_note else "auto")
     if gate:
+        campaign_schema = "campaign-v1.schema.json" if obj.get("schema_version") == 1 else "campaign.schema.json"
+        required.append(contracts / "schemas" / campaign_schema)
         for pid in obj["active_perspectives"]:
             require(isinstance(pid, str) and re.fullmatch("[a-z0-9-]+", pid))
             required.append(contracts / "perspectives" / f"{pid}.md")
@@ -520,6 +522,7 @@ def inspect_result(row, op, rc, obj):
         if row.get(key) is not None:
             evidence(encode(row[key]) == encode(value))
     ref = obj["answer"]
+    evidence(sent != "not_sent" or ref is None)
     body = None
     if not code:
         evidence(
