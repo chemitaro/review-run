@@ -1004,3 +1004,18 @@ def test_google_input_collision(repo):
     repo.packet_path.write_text(json.dumps(packet))
     with pytest.raises(Stop):
         collect(repo)
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_google_real_contract_rereview_prompt(repo, cli, tmp_path, resumed):
+    args, _ = ready(repo, cli, tmp_path, fail=True)
+    cli(*args, rc=10)
+    preview = cli("--preview", *(["--resume"] if resumed else []))
+    prompt = Path(preview["prompt"]).read_text()
+    assert ("白紙セッション" in prompt) is not resumed
+    assert ("同じ会話の前の回答" in prompt) is resumed
+    if resumed:
+        assert "今回の差分" in prompt and "前回の義務" in prompt
+        assert "過去の会話に頼らず" not in prompt
+    assert "一覧の写しだけを毎回全て読む" in prompt
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
