@@ -114,10 +114,18 @@ def load_user_config(explicit_config: Path | None = None, explicit_env_file: Pat
     providers = data.get("providers", {})
     if not isinstance(providers, dict):
         raise RuntimeError("providers must be a table")
-    for provider in ("anthropic", "openai"):
+    if defaults.get("provider") == "google":
+        raise RuntimeError("google requires explicit --provider google")
+    for provider in ("anthropic", "openai", "google"):
         settings = providers.get(provider, {})
         if not isinstance(settings, dict):
             raise RuntimeError(f"providers.{provider} must be a table")
+        if provider == "google" and (
+            "effort" in settings or "api_backend" in settings
+            or settings.get("backend", "gemini-web") != "gemini-web"
+            or settings.get("model", "neon") != "neon"
+        ):
+            raise RuntimeError("providers.google supports only gemini-web / neon without effort")
         if "model" in settings:
             cfg.provider_models[provider] = _nonempty_string(settings["model"], f"providers.{provider}.model")
         if "effort" in settings:

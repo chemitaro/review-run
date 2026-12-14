@@ -66,6 +66,11 @@ class RunConfig:
     provider_api_backends: dict[str, str] = field(default_factory=dict)
     no_response_note: bool = False
     pi_cmd: str = "pi"
+    backend: str | None = None
+    preview: bool = False
+    approve_input: str | None = None
+    gemini_cmd: str | None = None
+    google_arguments: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,7 +78,7 @@ class Candidate:
     provider: str
     billing_tier: str
     model: str | None
-    effort: str
+    effort: str | None
     backend: str
     skip_reason: str | None = None
 
@@ -894,6 +899,14 @@ def backend_for(cfg: RunConfig, provider: str, tier: str) -> str:
 
 
 def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str, str]) -> list[Candidate]:
+    if cfg.provider == "google":
+        model = cfg.model if cfg.model is not None else cfg.provider_models.get("google")
+        if (model != "neon" or cfg.backend not in (None, "gemini-web") or cfg.effort is not None
+                or not cfg.validate or "google" in cfg.provider_efforts or "google" in cfg.provider_api_backends):
+            raise ValueError("google requires neon, gemini-web, validation and no effort")
+        if "subscription" not in allowed_tiers(cfg, "google"):
+            return []
+        return [Candidate("google", "subscription", "neon", None, "gemini-web")]
     providers = permitted_providers(cfg)
     previous_provider = prev_meta.get("provider")
     if cfg.resume_target and previous_provider in providers:
@@ -933,6 +946,18 @@ def prior_failure(exc: PriorObligationsError) -> tuple[int, dict[str, Any]]:
 
 
 def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, Any]]:
+    if cfg.provider == "google":
+        try:
+            if not plan_attempts(cfg, {}, {}):
+                return 3, {"ok": False, "error": "subscription disabled"}
+        except ValueError as exc:
+            return 64, {"ok": False, "error": str(exc)}
+        from .google import execute
+        return execute(cfg)
+    if os.path.lexists(cfg.review_dir / "series"):
+        return 64, {"ok": False, "error": "reserved Google review directory"}
+    if cfg.preview or any(x is not None for x in (cfg.approve_input, cfg.backend, cfg.gemini_cmd)):
+        return 64, {"ok": False, "error": "Google options require --provider google"}
     t0 = time.monotonic()
     expected_sha = worktree_head(cfg.repo_root)
     if not expected_sha:

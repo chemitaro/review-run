@@ -36,3 +36,10 @@ model = "gpt-6.2-sol"
 effort = "high"
 api_backend = "pi"     # codex (default) | pi
 # billing = "sub-only"
+
+# Explicit --provider google only. Task has no effort, API key, or fallback.
+# Inspect --preview before replacing it with --approve-input SHA256.
+[providers.google]
+model = "neon"
+backend = "gemini-web"
+billing = "sub-only"
