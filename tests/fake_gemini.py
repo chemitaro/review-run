@@ -59,6 +59,7 @@ if args[0] == "run":
         replayed=False,
         error=None,
         turn=turn,
+        personal_intelligence="unavailable",
         model=dict(requested=model, selected=model, usage="unavailable", observed=None),
         answer=None,
     )
@@ -95,7 +96,7 @@ else:
         attempt = int(obj["run"].split("-")[1]) + 1
         obj.update(run=f"try-{attempt}", code=0, status="completed", sent="sent", ok=True,
                    conv=obj["conv"] or "ABC_1", error=None, replayed=False)
-    elif not obj["code"]:
+    elif args[0] == "recover" and not obj["code"]:
         obj["replayed"] = True
 fresh = args[0] != "status" and not obj["replayed"]
 if fresh and not control.get("code"):

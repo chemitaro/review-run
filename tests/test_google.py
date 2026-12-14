@@ -330,7 +330,7 @@ def test_google_transport(reservation):
     assert request_hash('日"本\n語', None, 1) == "a88698f8d67302cdca92566a8c044f9999aed81aa9a8078ae130a562d2893dc9"
     for op in ("run", "status", "recover"):
         obs = invoke(reservation, op)
-        assert obs["answer"] == "日😀" and obs["replayed"] == (op != "run")
+        assert obs["answer"] == "日😀" and obs["replayed"] == (op == "recover")
 
 
 @pytest.mark.parametrize(
@@ -1040,6 +1040,10 @@ def test_google_fresh_recovery(reservation, tmp_path, selected):
         fresh = invoke(reservation, "recover")
         assert not fresh["replayed"] and fresh["run"] != first["run"]
         assert fresh["answer"] == "日😀"
+        stored = json.loads((Path(reservation["record"]) / "saved.json").read_text())
+        assert stored["personal_intelligence"] == "unavailable"
+        assert stored["model"] == dict(requested="neon", selected="neon", usage="unavailable", observed=None)
+        assert invoke(reservation, "status")["replayed"] is False
     control.write_text("{}")
     if selected is None:
         with pytest.raises(Stop, match="invalid_transport"):
