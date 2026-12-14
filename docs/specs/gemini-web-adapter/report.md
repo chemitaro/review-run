@@ -64,3 +64,8 @@ run --help、recover --help、config.example.toml の load_user_config を直接
 - U2 は `76426bf`、指定された U1 作業ツリーの実行版は PR #44 の `0c8a7a2`。依頼書に併記された `17e1485` は `src/main.ts` を含まない。Node 26.15.0、専用 Chrome Beta（9224）、既定の記録ルートを使用。browser status は running、doctor --kind task は logged_in、neon は available かつ選択済み。
 - 架空の仕様1件だけを含む検証用 repo（`4c93be0`）で packet v2 を作成し、preview の manifest、prompt、写しを全件照合した。Google、gemini-web、neon、購読枠、effort 指定なしで初回を1回実行。U1 の送信前の履歴は質問・回答とも0件で、Desktop Commander のチップは tool=true。初回は submitted で RECOVER_AMBIGUOUS（U1 終了6、U2 終了20）。
 - U1 status でも RECOVER_AMBIGUOUS、同じ review-dir の review-run recover でも SUBMISSION_UNCONFIRMED（終了20）。ともに sent=unknown のため停止した。送信試行1回、実送信数は不明、再送・継続は0回。検証済み回答は0件。会話・位置・回答・回答側の SHA・latest の照合、連携による読取、変更後の再 pin と継続、2問目の中断回収は未確認。回収用の状態を保持し、統括へ引き継ぐ。
+
+### S9 修正版での初回回収（未完）
+
+- 統括から、U1 側の調査で初回の実送信1回と回答完了を確認したとの連絡を受けた。U2 `9cf78d7`、U1 `6d471e2` で、初回と同じ request_id・review-dir・記録ルートを使い、`review-run recover` を1回実行した。
+- 内部の status と recover はともに `SUBMISSION_UNCONFIRMED`、`sent=unknown`。U1 recover は終了6、U2 は終了20、phase は reserved、検証済み回答は0件のまま。U2 では初回の送信と回答を確定できなかったため、記録を保持して停止した。追加送信は0回。再 pin・継続・2問目の中断回収と各結果の照合は未実施。
