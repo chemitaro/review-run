@@ -50,3 +50,7 @@ S1　AC1〜3 を一つの読取手順として実装。README に手順と限界
 - uvx pytest -q 'tests/test_google.py::test_google_real_contract[False-code]' が直列指示の欠落で失敗し、変更後は成功。test_release_version_matches_package_metadata は旧表示で失敗し、両方の版更新後に成功。
 - test_google_real_contract_missing_reads で最初と最後の資料が不足した想定から、読み直しで揃った場合と最後の取得に失敗した場合の最終回答を作成。2件とも期待した終了値・送信数を確認。Gemini 内の呼び出しを観測したものではない。
 - uvx pytest -q tests/test_google.py tests/test_review_run.py は273件成功。ruff check src tests、git diff --check 成功。
+
+### 最終品質ゲート
+
+S1 の 4e4a1ab3271890a2a3a123441b7e20e3afdd2bb3 で合格。記録は .workbench/final-quality-gate/serial-read/closure.md。attempts/01/review.check.json は全4観点完了、P0〜P3 各0件。attempts/01/tests/manifest.check.json は計画の4コマンドすべて終了0。Gemini は preview まで。全8資料には試行用に限定されないソース・設定・テスト全文が含まれるため実機送信せず、追加審査は未取得。実機での効果は未確認。
