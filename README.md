@@ -10,7 +10,7 @@
 
 本人の PC で gemini-web-cli の iss-00043 対応版（PR #44 の 95c8467 以降、turn v2、チップ・回答ハッシュ・送信前のモデル選択記録に対応）を使います。旧記録に選択の証拠がない場合、新規回収で selected が null の回答は採用できません。専用 Chrome Beta、日本語 UI、同じアカウントで browser status、doctor --kind task、ログインと Desktop Commander 連携を確認します。認証や承認は本人が行い、処理中は他の操作をしません。既定は PATH の Node 24 以上と `/Volumes/990p2t/workspace/tools/gemini-web-cli/src/main.ts` です。GEMINI_WEB_CLI_NODE、GEMINI_WEB_CLI_REPO または単一実行ファイルの --gemini-cmd で指定できます。GEMINI_WEB_CLI_HOME（既定 ~/.gemini-web-cli）と対応版は回収完了まで維持します。既定の操作間隔1秒、Task の期限60分を使います。
 
-清浄な Git repo の直下で、Git が無視する .workbench を用意します。packet・campaign・回答メモは repo 内、文書と authority は HEAD の通常ファイルに限ります。spec と code は packet_version 2、documents、objective が必要です。code の range は祖先と今回の HEAD をともに40桁で記した `base..head`、quality-gate は campaign の base_sha と authority_paths を使います。外部資料、親参照、リンク、秘密名、binary、非 UTF-8 を含むと依頼できません。改名元や削除も対象です。
+清浄な Git repo の直下で、Git が無視する .workbench を用意します。packet・campaign・回答メモは repo 内、文書と authority は原則として HEAD の通常ファイルに限ります。下記の SpecDock 正本だけ例外があります。spec と code は packet_version 2、documents、objective が必要です。code の range は祖先と今回の HEAD をともに40桁で記した `base..head`、quality-gate は campaign の base_sha と authority_paths を使います。この例外以外の外部資料、親参照、リンク、秘密名、binary、非 UTF-8 を含むと依頼できません。改名元や削除も対象です。
 
 ```sh
 review_dir=.workbench/spec-review/demo/gemini
@@ -23,6 +23,25 @@ code は --kind code と専用の packet、quality-gate は --kind quality-gate 
 1. preview の終了0は準備完了（validated=false）です。表示された manifest、prompt、写しを全件読みます。差分、削除、過去の義務、設定、fixture、メモも含め、秘密、顧客情報、許可のない個人情報、他のレビューの情報がないことを確認します。判断できなければ停止します。
 2. 同じコマンドの --preview だけを `--approve-input <表示されたsha256>` に置き換えます。入力や引数が変われば再準備します。結果は0が合格、10が検証済み不合格、20が未取得です。最新の検証済み結果は latest.meta.json に対応します。途中の単独ファイルは使いません。
 3. 再評価は変更を commit し、再 pin 後、準備と承認の両方に --resume を付けます。任意の明示 ID は使えず、直近の回答の会話だけを最大3問まで継続できます。review-response.md を review-dir に置くか --response-note で指定します。自動検出は --no-response-note で止まります。新しい会話に移る場合は --resume を外します。読取不備で20でも回答済みの位置は進み、最後の0/10の義務は新会話にも引き継ぎます。通常2回と回復判断の管理は呼出し側が担います。
+
+### SpecDock の正本を含める（0.3.3 以降）
+
+Google の spec の `documents` と quality-gate の `authority_paths` では、対象と同じ clone の main checkout にある `spec-dock/.canonical` も使えます。開発用の linked worktree からも指定できます。code、回答メモ、packet、campaign の置き場所には例外がありません。
+
+1. `spec-dock canonical status --offline --json` で catalog の登録先と head を確認します。review-run 自体は Git の worktree 登録、ブランチ `spec-dock/canonical`、共通 Git ディレクトリ、追跡済みの `.spec-dock-canonical.json`（format 1）を照合します。
+2. 下の例で scope を実際の正本ディレクトリに置き換えます。対象は requirement、design、plan、spec の .md と .cue だけです。各文書には実体の絶対パスと SHA-256 が必須です。リンク、隠しディレクトリ、秘密名、バイナリ、非 UTF-8、未追跡、正本 HEAD の通常 blob と異なる内容は送れません。SpecDock の保存が終わってから固定してください。
+3. 通常どおり preview で manifest の `canonical_head`、`git_blob`、`sha256`、prompt と全写しを確認し、秘密、実データ、他の審査担当の結果がない場合だけ承認します。確認中や回収時に別文書の保存だけで正本 HEAD が動いても拒否します。送信後の中断時は recover の手順を守ります。
+
+```sh
+scope=/path/to/main/spec-dock/.canonical/00000-00999/iss-00001
+# objective を含む既存の packet に追加する前に一覧を確認
+review-run pin --repo . --dir "$scope" --packet .workbench/packet.json --dry-run
+review-run pin --repo . --dir "$scope" --packet .workbench/packet.json
+# gate では次の出力を campaign の authority_paths に設定
+review-run pin --repo . --dir "$scope" --format authority-paths
+```
+
+spec の再審査では再固定し、前回の検証済み回と直近の回答済み回から変更・追加・除外した正本の旧新本文も確認します。比較用の写しも送信対象です。旧版を送れないときは承認しません。gate の campaign は固定です。authority の変更には別の campaign と未解決事項の引き継ぎが必要です。
 
 ### 資料の読み落とし
 

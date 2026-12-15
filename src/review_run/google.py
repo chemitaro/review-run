@@ -228,6 +228,53 @@ def output_paths(cfg, n):
     return list(map(str, paths))
 
 
+def compare_canonical(cfg, state, data):
+    """Compare only approved documents, never the entire shared catalog history."""
+    latest = state["latest"]
+    answered = next((r["n"] for r in reversed(state["rounds"]) if r.get("answer_hash")), None)
+    current = {k: v for k, v in data.files.items() if Path(k).is_absolute()}
+    for n in dict.fromkeys((latest, answered)):
+        if not n:
+            continue
+        row = state["rounds"][n - 1]
+        manifest = row["manifest"]
+        bindings = manifest["fixed"]["bindings"]["spec_bindings"]
+        if not current and not any("canonical_head" in b for b in bindings):
+            continue
+        catalog = web.Canonical.registered(cfg.repo_root)
+        path = local(cfg.review_dir, directory(row) / "manifest.json", 20)
+        require(verified(path, row["token"]) == encode(manifest), "invalid_prior", 20)
+        old = {}
+        for binding, entry in zip(bindings, manifest["files"]):
+            if "canonical_head" not in binding:
+                continue
+            name = binding["real_path"]
+            catalog.document(name)
+            raw = verified(local(cfg.review_dir, entry["path"], 20), entry["sha256"])
+            body = raw.partition(b"\n")[2].rpartition(b"\n")[0]
+            require(entry["source"] == name and digest(body) == binding["sha256"], "invalid_prior", 20)
+            web.text_only(body, 20)
+            old[name] = body
+        changes = []
+        for name in sorted(old.keys() | current.keys()):
+            if old.get(name) != current.get(name):
+                changes.append(
+                    dict(
+                        path=name,
+                        before=old[name].decode() if name in old else None,
+                        after=current[name].decode() if name in current else None,
+                    )
+                )
+        if changes:
+            label = f"canonical-round-{n}.json"
+            require(label not in data.files, "ambiguous_patch", 20)
+            raw = encode(dict(previous_round=n, changes=changes))
+            data.files[label] = raw
+            data.fixed.setdefault("canonical_comparisons", {})[label] = dict(
+                head=catalog.head, sha256=digest(raw)
+            )
+
+
 def prepare(cfg, series):
     state = series.state
     require(not state or not state["pending"], "recover_required", 20)
@@ -239,6 +286,8 @@ def prepare(cfg, series):
         if state["answered_sha"]:
             previous.append(state["answered_sha"])
     data = web.collect(cfg, previous)
+    if state and cfg.kind == "spec":
+        compare_canonical(cfg, state, data)
     fixed = data.fixed
     identity = dict(
         kind=cfg.kind,
@@ -635,16 +684,30 @@ def guard(cfg, series, row):
         for path, h in fixed["contracts"].items():
             verified(Path(path), h)
         source = fixed["bindings"]["spec_binding_source"]
-        verified(local(cfg.repo_root, source["path"]), source["sha256"])
+        verified(web.control_file(cfg.repo_root, source["path"], 20), source["sha256"])
+        if fixed["response_note"]:
+            web.control_file(cfg.repo_root, fixed["response_note"]["path"], 20)
         patches = {r[2] for r in fixed["ranges"]}
+        canonical = {
+            b["real_path"]: b["canonical_head"]
+            for b in fixed["bindings"]["spec_bindings"]
+            if "canonical_head" in b
+        }
+        comparisons = fixed.get("canonical_comparisons", {})
+        catalog = web.Canonical.registered(cfg.repo_root) if canonical or comparisons else None
+        for comparison in comparisons.values():
+            require(catalog.head == comparison["head"])
         for path, h in fixed["sources"].items():
-            if path not in patches:
+            if path in canonical:
+                require(catalog.head == canonical[path])
+                verified(catalog.document(path), h)
+            elif path not in patches:
                 verified(local(cfg.repo_root, path), h)
         if not fixed["response_note"] and not row["no_note"]:
             require(not os.path.lexists(series.path / "review-response.md"))
         if row["prior"]["round"]:
             artifacts(cfg, series.state["rounds"][row["prior"]["round"] - 1], latest=row["phase"] != "publishing")
-    except (Stop, OSError, ValueError, KeyError, TypeError) as exc:
+    except (Stop, OSError, ValueError, KeyError, TypeError, BindingError) as exc:
         reason = "worktree_digest_unavailable" if str(exc) == "worktree_digest_unavailable" else "worktree_changed"
         if not row.get("rejected") or reason == "worktree_changed":
             row["rejected"] = reason
