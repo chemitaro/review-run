@@ -1216,3 +1216,173 @@ def test_google_existing_slug(repo, cli, tmp_path, monkeypatch):
     assert json.loads(calls.read_text().splitlines()[1])["resume"] == "sess-anthropic-001"
     assert main([*cmd, "--review-dir", str(repo.review_dir)]) == 64
     assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.fixture
+def canonical(repo):
+    root = repo.repo_root
+    catalog = root / "spec-dock/.canonical"
+    (root / ".git/info/exclude").write_text("/spec-dock/.canonical/\n")
+    git(root, "worktree", "add", "-qb", "spec-dock/canonical", str(catalog))
+    (catalog / ".spec-dock-canonical.json").write_text('{"format":1}')
+    doc = catalog / "issue/requirement.cue"
+    doc.parent.mkdir()
+    doc.write_text('title: "初版"\n')
+    git(catalog, "add", ".")
+    git(catalog, "commit", "-qm", "catalog")
+    return doc
+
+
+def pin_canonical(repo, doc):
+    from hashlib import sha256
+
+    gate = repo.kind == "quality-gate"
+    src = repo.packet_path.with_name("campaign.json") if gate else repo.packet_path
+    obj = json.loads(src.read_bytes())
+    entry = dict(path=str(doc), sha256=sha256(doc.read_bytes()).hexdigest())
+    if gate:
+        repo.campaign_path, repo.packet_path = src, None
+        obj["authority_paths"].append(entry)
+    else:
+        obj["documents"][1:] = [dict(entry, role="requirement")]
+    src.write_text(json.dumps(obj))
+
+
+@pytest.mark.parametrize("kind", ["spec", "quality-gate"])
+def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
+    repo.kind = kind
+    pin_canonical(repo, canonical)
+    preview = cli("--preview")
+    manifest = json.loads(Path(preview["manifest"]).read_bytes())
+    entry = manifest["files"][1]
+    assert entry["source"] == str(canonical)
+    assert canonical.read_bytes() in Path(entry["path"]).read_bytes()
+    (tmp_path / "body").write_text(fence(payload(repo, manifest, False)))
+    assert cli("--approve-input", preview["sha256"])["validated"]
+    meta = json.loads((repo.review_dir / "latest.meta.json").read_bytes())
+    binding = meta["spec_bindings"][1]
+    assert binding["canonical_head"] == git(canonical.parent, "rev-parse", "HEAD")
+    assert binding["git_blob"] == git(canonical.parent, "hash-object", str(canonical))
+    assert cli("recover")["validated_count"] == 1
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_google_real_contract_canonical_compare(repo, cli, canonical, tmp_path, resume):
+    pin_canonical(repo, canonical)
+    args, first = ready(repo, cli, tmp_path)
+    cli(*args)
+    canonical.write_text('title: "新版"\n')
+    git(canonical.parent, "commit", "-qam", "revision")
+    pin_canonical(repo, canonical)
+    args, second = ready(repo, cli, tmp_path, *(["--resume"] if resume else []))
+    comparison = Path(second["files"][-1]["path"]).read_text()
+    assert "初版" in comparison and "新版" in comparison
+    cli(*args)
+    packet = json.loads(repo.packet_path.read_bytes())
+    packet["documents"].pop()
+    repo.packet_path.write_text(json.dumps(packet))
+    args, third = ready(repo, cli, tmp_path)
+    assert "新版" in Path(third["files"][-1]["path"]).read_text()
+    Path(second["files"][1]["path"]).write_text("tampered")
+    cli(*args, rc=20)
+    assert len((tmp_path / "sends").read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("change", ["revision", "bytes", "link", "marker"])
+@pytest.mark.parametrize("when", ["approve", "recover"])
+def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, when, change):
+    pin_canonical(repo, canonical)
+    args, _ = ready(repo, cli, tmp_path)
+    if when == "recover":
+        (tmp_path / "control").write_text(json.dumps(failure(10, "ANSWER_EXTRACTION_FAILED", "sent")))
+        cli(*args, rc=20)
+        (tmp_path / "control").write_text("{}")
+    if change == "revision":
+        git(canonical.parent, "commit", "--allow-empty", "-qm", "other change")
+    elif change == "bytes":
+        canonical.write_text("changed")
+    elif change == "link":
+        target = tmp_path / "copy"
+        canonical.rename(target)
+        canonical.symlink_to(target)
+    else:
+        (canonical.parents[1] / ".spec-dock-canonical.json").write_text("{}")
+    if when == "approve":
+        cli(*args, rc=20)
+        assert not (tmp_path / "calls").exists()
+    else:
+        assert cli("recover", rc=20)["error"] == "worktree_changed"
+        assert len((tmp_path / "calls").read_text().splitlines()) == 1
+    assert not (repo.review_dir / "latest.meta.json").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "code",
+        "no-pin",
+        "relative",
+        "wrong-pin",
+        "untracked",
+        "dirty",
+        "foreign",
+        "report.md",
+        "secret-dir/spec.md",
+        ".runtime/spec.md",
+        "binary",
+        "nonutf8",
+        "symlink",
+        "branch",
+    ],
+)
+def test_google_real_contract_canonical_rejected(repo, cli, canonical, tmp_path, case):
+    catalog = canonical.parents[1]
+    doc = canonical
+    if case.endswith(".md") or case == "untracked":
+        doc = catalog / ("design.md" if case == "untracked" else case)
+        doc.parent.mkdir(exist_ok=True)
+        doc.write_text("text")
+    elif case in ("binary", "nonutf8", "dirty"):
+        doc.write_bytes({"binary": b"a\0b", "nonutf8": b"\xff", "dirty": b"changed"}[case])
+    elif case == "foreign":
+        doc = tmp_path / "other/spec-dock/.canonical/spec.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text("outside")
+    elif case == "symlink":
+        doc = catalog / "spec.md"
+        doc.symlink_to(canonical)
+    elif case == "branch":
+        git(catalog, "branch", "-m", "other")
+    elif case == "code":
+        repo.kind = "code"
+    if case.endswith(".md") or case in ("binary", "nonutf8", "symlink"):
+        git(catalog, "add", "-f", str(doc))
+        git(catalog, "commit", "-qm", "fixture")
+    pin_canonical(repo, doc)
+    packet = json.loads(repo.packet_path.read_bytes())
+    entry = packet["documents"][-1]
+    if case == "no-pin":
+        del entry["sha256"]
+    elif case == "relative":
+        entry["path"] = str(doc.relative_to(repo.repo_root))
+    elif case == "wrong-pin":
+        entry["sha256"] = "0" * 64
+    repo.packet_path.write_text(json.dumps(packet))
+    cli("--preview", rc=20 if case in ("dirty", "wrong-pin") else 64)
+    assert not (tmp_path / "calls").exists()
+
+
+def test_google_real_contract_canonical_linked(repo, cli, canonical, tmp_path):
+    linked = tmp_path / "development"
+    git(repo.repo_root, "worktree", "add", "-qb", "dev", str(linked))
+    repo.repo_root = linked
+    repo.review_dir = linked / ".workbench/gemini"
+    repo.review_dir.mkdir(parents=True)
+    packet = repo.packet_path.read_bytes()
+    repo.packet_path = linked / ".workbench/packet.json"
+    repo.packet_path.write_bytes(packet)
+    pin_canonical(repo, canonical)
+    args, _ = ready(repo, cli, tmp_path)
+    assert cli(*args)["validated"]
+    cli("--preview", "--response-note", str(canonical), rc=64)

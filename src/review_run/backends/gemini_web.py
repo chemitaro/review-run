@@ -102,6 +102,88 @@ def local(root, name, code=64):
     return path
 
 
+CATALOG = Path("spec-dock/.canonical")
+
+
+@dataclass(frozen=True)
+class Canonical:
+    root: Path
+    head: str
+
+    @classmethod
+    def registered(cls, repo):
+        # The first entry is the main checkout, even from a linked development tree.
+        entries = git(repo, "worktree", "list", "--porcelain", "-z").split(b"\0\0")
+        main = Path(os.fsdecode(entries[0].split(b"\0")[0].removeprefix(b"worktree ")))
+        root = local(main, CATALOG)
+        key = b"worktree " + os.fsencode(root)
+        matches = [e.split(b"\0") for e in entries if e.split(b"\0", 1)[0] == key]
+        require(
+            len(matches) == 1 and b"branch refs/heads/spec-dock/canonical" in matches[0], "unregistered_canonical"
+        )
+        head = worktree_head(root)
+        require(
+            re.fullmatch("[0-9a-f]{40}", head) and b"HEAD " + head.encode() in matches[0], "canonical_changed", 20
+        )
+        common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        require(
+            git(repo, *common) == git(root, *common)
+            and git(root, "rev-parse", "--show-toplevel") == os.fsencode(root) + b"\n"
+            and git(root, "symbolic-ref", "HEAD") == b"refs/heads/spec-dock/canonical\n",
+            "unregistered_canonical",
+        )
+        marker = local(root, ".spec-dock-canonical.json")
+        blob = read_git_blob(repo, head, marker.name)
+        require(blob and marker.is_file() and marker.read_bytes() == blob[1], "invalid_canonical")
+        version = strict(blob[1]).get("format")
+        require(type(version) is int and version == 1, "invalid_canonical")
+        return cls(root, head)
+
+    def document(self, name):
+        path = local(self.root, name)
+        parts = path.relative_to(self.root).parts
+        require(
+            str(path) == name
+            and not any(p.startswith(".") for p in parts)
+            and re.fullmatch(r"(requirement|design|plan|spec)\.(md|cue)", path.name),
+            "unsafe_canonical",
+        )
+        return path
+
+
+def collect_documents(cfg, refs, head):
+    root = cfg.repo_root
+    catalog = None
+    external = set()
+    for ref in refs:
+        path = root / ref.path
+        if path.is_relative_to(root) and not path.is_relative_to(root / CATALOG):
+            local(root, ref.path)
+            continue
+        require(
+            cfg.kind in ("spec", "quality-gate") and ref.sha256 and Path(ref.path).is_absolute(), "unsafe_path"
+        )
+        catalog = catalog or Canonical.registered(root)
+        external.add(catalog.document(ref.path))
+
+    docs = bind_documents(refs, root, head)
+    files = {}
+    for doc in docs:
+        text_only(doc.data, 64)
+        canonical = doc.real_path in external
+        if canonical:
+            require(str(doc.real_path) == doc.ref.path, "unsafe_path")
+        relative = str(doc.real_path.relative_to(catalog.root if canonical else root))
+        if doc.git_blob is None:
+            # A content pin alone does not establish membership in a commit.
+            blob = read_git_blob(root, catalog.head if canonical else head, relative)
+            require(blob is not None, "untracked_input")
+            require(blob[1] == doc.data, "worktree_changed", 20)
+            doc.git_blob = blob[0]
+        files[doc.ref.path if canonical else relative] = doc.data
+    return docs, files, catalog
+
+
 def checked_review_dir(root, review_dir):
     path = local(root, review_dir)
     require(path.name == "gemini" and path.is_relative_to(root / ".workbench"))
@@ -190,18 +272,7 @@ def collect(cfg, previous=()):
     if cfg.output_path:
         actual["output_path"] = str(cfg.output_path)
     require(all(obj.get(k, v) == v for k, v in actual.items()), "binding_mismatch", 20)
-    for ref in refs:
-        local(root, ref.path)
-    docs = bind_documents(refs, root, head)
-    files = {str(d.real_path.relative_to(root)): d.data for d in docs}
-    for doc in docs:
-        text_only(doc.data, 64)
-        if doc.git_blob is None:
-            # A content pin alone does not establish membership in this commit.
-            blob = read_git_blob(root, head, str(doc.real_path.relative_to(root)))
-            require(blob is not None, "untracked_input")
-            require(blob[1] == doc.data, "worktree_changed", 20)
-            doc.git_blob = blob[0]
+    docs, files, catalog = collect_documents(cfg, refs, head)
     target = {k: digest(v) for k, v in files.items()}
     ranges = []
     patches = set()
@@ -296,6 +367,15 @@ def collect(cfg, previous=()):
         instructions=digest(instructions.encode()),
         sources={k: digest(v) for k, v in files.items()},
     )
+    if catalog:
+        for binding in fixed["bindings"]["spec_bindings"]:
+            if Path(binding["real_path"]).is_relative_to(catalog.root):
+                binding["canonical_head"] = catalog.head
+        instructions += (
+            "\n正本の指摘位置は次のルートを spec-dock/.canonical に置き換えた相対パスで示す。"
+            + str(catalog.root) + "。原本は開かず一覧の写しだけを読む。"
+        )
+        fixed["instructions"] = digest(instructions.encode())
     return Inputs(source, fixed, files, instructions)
 
 
