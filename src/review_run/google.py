@@ -684,7 +684,9 @@ def guard(cfg, series, row):
         for path, h in fixed["contracts"].items():
             verified(Path(path), h)
         source = fixed["bindings"]["spec_binding_source"]
-        verified(local(cfg.repo_root, source["path"]), source["sha256"])
+        verified(web.control_file(cfg.repo_root, source["path"], 20), source["sha256"])
+        if fixed["response_note"]:
+            web.control_file(cfg.repo_root, fixed["response_note"]["path"], 20)
         patches = {r[2] for r in fixed["ranges"]}
         canonical = {
             b["real_path"]: b["canonical_head"]

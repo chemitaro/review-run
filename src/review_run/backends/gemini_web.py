@@ -105,6 +105,15 @@ def local(root, name, code=64):
 CATALOG = Path("spec-dock/.canonical")
 
 
+def control_file(root, name, code=64):
+    # The main checkout contains the ignored catalog. A packet, campaign or
+    # response note must never turn it into an unpinned source of review data.
+    path = local(root, name, code)
+    parts = path.relative_to(root).parts
+    require(tuple(part.casefold() for part in parts[:2]) != CATALOG.parts, "unsafe_path", code)
+    return path
+
+
 @dataclass(frozen=True)
 class Canonical:
     root: Path
@@ -252,7 +261,9 @@ def collect(cfg, previous=()):
     head = tree["head"]
     gate = cfg.kind == "quality-gate"
     require((cfg.packet_path is None) == gate and (cfg.campaign_path is not None) == gate)
-    source = read_strict_json(local(root, cfg.campaign_path or cfg.packet_path), "campaign" if gate else "packet")
+    source = read_strict_json(
+        control_file(root, cfg.campaign_path or cfg.packet_path), "campaign" if gate else "packet"
+    )
     obj = source.obj
     require(isinstance(obj.get("objective"), str) and obj["objective"].strip())
     if gate:
@@ -315,7 +326,7 @@ def collect(cfg, previous=()):
         note = auto
     note_info = None
     if note is not None:
-        path = local(root, note)
+        path = control_file(root, note)
         require(path.is_file() and str(path.relative_to(root)) not in patches, "invalid_response_note")
         raw = path.read_bytes()
         text_only(raw, 64)

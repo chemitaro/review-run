@@ -1386,3 +1386,21 @@ def test_google_real_contract_canonical_linked(repo, cli, canonical, tmp_path):
     args, _ = ready(repo, cli, tmp_path)
     assert cli(*args)["validated"]
     cli("--preview", "--response-note", str(canonical), rc=64)
+
+
+@pytest.mark.parametrize("source", ["note", "packet", "campaign"])
+def test_google_input_canonical_control_files(repo, canonical, source):
+    from review_run.backends.gemini_web import Stop, collect
+
+    path = canonical.parent / "report.md"
+    if source == "note":
+        path.write_text("excluded")
+        repo.response_note = path
+    elif source == "packet":
+        path.write_bytes(repo.packet_path.read_bytes())
+        repo.packet_path = path
+    else:
+        path.write_bytes(repo.packet_path.with_name("campaign.json").read_bytes())
+        repo.kind, repo.packet_path, repo.campaign_path = "quality-gate", None, path
+    with pytest.raises(Stop, match="unsafe_path"):
+        collect(repo)
