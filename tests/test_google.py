@@ -687,6 +687,12 @@ def test_google_real_contract(repo, cli, tmp_path, kind, custom):
         if custom:
             args += ["--output", str(repo.review_dir / f"custom-{i}.json")]
         preview = cli("--preview", *args)
+        prompt = Path(preview["prompt"]).read_text()
+        assert "一覧順に1件ずつ" in prompt and "応答を待" in prompt
+        assert "並列・一括" in prompt
+        assert "全 id" in prompt and "両端" in prompt
+        assert "不足した写しだけ" in prompt and "同じ turn 内で各1回だけ" in prompt
+        assert "読み直し後も残る不足" in prompt
         m = json.loads(Path(preview["manifest"]).read_text())
         obj = payload(repo, m, i == 1)
         if i == 2:
@@ -704,6 +710,37 @@ def test_google_real_contract(repo, cli, tmp_path, kind, custom):
     assert cli("recover")["validated_count"] == 2
     cli("--preview", "--resume", rc=64)
     assert len((tmp_path / "sends").read_text().splitlines()) == 3
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_google_real_contract_missing_reads(repo, cli, tmp_path, recovered):
+    repo.kind = "code"
+    preview = cli("--preview")
+    manifest = json.loads(Path(preview["manifest"]).read_text())
+    obj = payload(repo, manifest)
+    # Simulate an unread first file and a truncated last file in the same turn.
+    reads = obj["reads"]
+    assert len(reads) >= 3
+    first_pass = {r["id"]: r for r in reads[1:-1]}
+    first_pass[reads[-1]["id"]] = dict(reads[-1], last=None)
+    missing = [r for r in reads if not first_pass.get(r["id"], {}).get("last")]
+    for item in missing:
+        if not recovered and item is reads[-1]:
+            obj["read_errors"].append(dict(id=item["id"], reason="timeout"))
+            del first_pass[item["id"]]
+        else:
+            first_pass[item["id"]] = item
+    obj["reads"] = [first_pass[i] for i in sorted(first_pass)]
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=0 if recovered else 20)
+    if recovered:
+        assert info["turn"] == info["validated_count"] == 1
+    else:
+        assert info["error"] == "read_incomplete" and not info["recoverable"]
+        assert info["validated_count"] == 0 and not (repo.review_dir / "latest.meta.json").exists()
+        assert cli("recover", rc=20) == info
+    assert len((tmp_path / "calls").read_text().splitlines()) == 1
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
 
 
 def ready(repo, cli, tmp_path, *args, fail=False):

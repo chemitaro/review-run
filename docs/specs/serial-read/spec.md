@@ -43,3 +43,10 @@ S1　AC1〜3 を一つの読取手順として実装。README に手順と限界
 ### レビュー記録
 
 - 2026-12-15 self-check c2f5bfcfe6ed069f48519125e9e574f0ff3f851b。R1〜3 と設計・S1 の対応、共通 preview、承認済みの依頼文の固定、回答後の再送禁止を確認。
+
+### S1
+
+- 開始点 5a80456 で Python 424件、実契約44件、Ruff、Node 9件が成功。uvx の一時ファイル作成が制限されたため許可された環境で実行。
+- uvx pytest -q 'tests/test_google.py::test_google_real_contract[False-code]' が直列指示の欠落で失敗し、変更後は成功。test_release_version_matches_package_metadata は旧表示で失敗し、両方の版更新後に成功。
+- test_google_real_contract_missing_reads で最初と最後の資料が不足した想定から、読み直しで揃った場合と最後の取得に失敗した場合の最終回答を作成。2件とも期待した終了値・送信数を確認。Gemini 内の呼び出しを観測したものではない。
+- uvx pytest -q tests/test_google.py tests/test_review_run.py は273件成功。ruff check src tests、git diff --check 成功。
