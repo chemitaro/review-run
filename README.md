@@ -28,6 +28,12 @@ review-run queue cancel --review-dir "$dir" --ticket "$ticket"
 - CLI 起動後は gate 終了や対象の変化があっても止めません。不明時は同じ系列の recover だけを行います。遅着は終了20で `late`、`follow_up`（P0/P1の0始まり添字と重大度）が系列の state.json と失敗記録に残ります。元の回答を確認して呼び出し元にIssue候補を報告し、ゲートを開き直しません。所有台帳 review-owners.json を編集・削除しません。処理中の所有者が終了しても年齢だけで引き継ぎません。
 - 観測は `review-run queue metrics --since 2026-12-16T00:00:00+09:00 --until 2026-12-16T14:54:00+09:00`。UTC時刻・匿名UUIDv4・事象だけの review-queue.jsonl を登録時刻で集計し、上限時刻は除外します。基準は42/55、取得までの秒数のP90（nearest rank）は約240秒、先着が待機中に別の予約が取得した回数は1。旧履歴の未送信は断念だけ、回答後無効は未記録です。新履歴の unsent は取消・期限切れ・死亡・stale・確定した未送信、invalid は回答後無効を含みます。履歴は所有権を証明しません。
 
+### 所有者が終了した予約の回収（0.4.2 以降）
+
+- 後続が枠を取りに来るたびに、先頭の review-run と、起動時に記録した CLI の PID を確認します。どちらかが生存中なら譲りません。要求の lock、active、実行中の試行に生きた PID がある場合も同様です。
+- 所有者の終了を確認し、同じ要求 ID の記録が終了済みで lock も無ければ、その場で予約を `orphaned` として解放します。記録が無い、壊れている、終了を確認できない場合は起動から1,800秒経過後に同じ生存確認を行い、活動中の証拠がなければ解放します。旧台帳は登録時刻が起点です。通常の待ち期限の設定はこの上限に影響しません。
+- 自動回収の対象はブラウザの枠です。元の系列と送信記録を保持し、未送信扱いや再送はしません。元のディレクトリで下記の `review-run recover` を使うと、同じ要求 ID のまま FIFO の末尾に回収用の予約を取り、遅着した回答の P0/P1 候補を記録します。閉じたゲートは再開しません。回収用の予約は `recovery_wait` として記録し、レビューの取得率の母数から除きます。
+
 ### 準備と送信
 
 本人の PC で gemini-web-cli の iss-00043 対応版（PR #44 の 95c8467 以降、turn v2、チップ・回答ハッシュ・送信前のモデル選択記録に対応）を使います。旧記録に選択の証拠がない場合、新規回収で selected が null の回答は採用できません。専用 Chrome Beta、日本語 UI、同じアカウントで browser status、doctor --kind task、ログインと Desktop Commander 連携を確認します。認証や承認は本人が行い、処理中は他の操作をしません。既定は PATH の Node 24 以上と `/Volumes/990p2t/workspace/tools/gemini-web-cli/src/main.ts` です。GEMINI_WEB_CLI_NODE、GEMINI_WEB_CLI_REPO または単一実行ファイルの --gemini-cmd で指定できます。GEMINI_WEB_CLI_HOME（既定 ~/.gemini-web-cli）と対応版は回収完了まで維持します。既定の操作間隔1秒、Task の期限60分を使います。

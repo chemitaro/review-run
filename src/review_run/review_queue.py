@@ -1,9 +1,11 @@
 """One browser FIFO. Serialize only short transitions, never waiting or transport."""
 
 import fcntl
+import hashlib
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -12,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backends.gemini_web import require
+from .backends.gemini_web import require, strict
 
 
 def home():
@@ -51,6 +53,63 @@ def metrics(path, since=None, until=None):
     )
 
 
+def exited(pid):
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass
+    return False
+
+
+ORPHAN_LIMIT = 1800
+
+
+def record_json(path):
+    # The FIFO lock is held: only bounded local metadata, no browser, subprocess or series lock.
+    try:
+        if path.resolve() != path:
+            return {}
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_size <= 1024 * 1024:
+                return strict(stream.read(1024 * 1024))
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        pass
+    return {}
+
+
+def reclaimable(home, item, now):
+    if not exited(item["pid"]) or ("transport_pid" in item and not exited(item["transport_pid"])):
+        return False
+    key = hashlib.sha256(item["request"].encode()).hexdigest()[:16]
+    record = home / "requests" / key
+    lock = record / "lock"
+    owner = record_json(lock / "owner.json")
+    meta = record_json(record / "meta.json")
+    runs = meta.get("runs")
+    last = runs[-1] if isinstance(runs, list) and runs and isinstance(runs[-1], dict) else {}
+    # A child can outlive review-run. The CLI takes its lock before updating active.
+    for source in (owner, meta.get("active"), last if last.get("status") == "running" else None):
+        pid = source.get("pid") if isinstance(source, dict) else None
+        if type(pid) is int and pid > 0 and not exited(pid):
+            return False
+    if (
+        not os.path.lexists(lock)
+        and meta.get("schema") == 2 and meta.get("key") == key and meta.get("request_id") == item["request"]
+        and "active" in meta and meta["active"] is None
+        and last.get("status") in ("completed", "failed", "aborted") and type(last.get("code")) is int
+        and last["code"] != 9
+    ):
+        return True
+    # Old ledgers have only registration time. A missing record is never evidence of non-delivery.
+    return now - item.get("launched", item["start"]) >= ORPHAN_LIMIT
+
+
 class Queue:
     def __init__(self, directory, clock=time.time):
         self.home = Path(directory)
@@ -77,12 +136,9 @@ class Queue:
             for key, item in state.items():
                 if item["phase"] not in ("waiting", "held"):
                     continue
-                if item.get("pid"):
-                    try:
-                        os.kill(item["pid"], 0)
-                    except ProcessLookupError:
-                        self.end(item, "owner_died")
-                        continue
+                if exited(item.get("pid")):
+                    self.end(item, "owner_died")
+                    continue
                 if self.clock() >= item["deadline"]:
                     self.end(item, "queue_timeout")
             yield state
@@ -104,7 +160,7 @@ class Queue:
                 except OSError:
                     print("review queue: metrics unavailable", file=sys.stderr)
 
-    def register(self, series, head):
+    def register(self, series, head, *, recovery=False):
         key = str(uuid.uuid4())
         limit = int(os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800"))
         require(limit > 0, "invalid_queue_timeout")
@@ -118,7 +174,7 @@ class Queue:
                 start=now,
                 deadline=now + limit,
             )
-            self.event(item, "wait_start")
+            self.event(item, "recovery_wait" if recovery else "wait_start")
         return key
 
     @staticmethod
@@ -147,6 +203,9 @@ class Queue:
             require(item.get("owner", self.owner) == self.owner, "not_owner", 20)
             item.update(owner=self.owner, pid=os.getpid())
             self.notify(item)
+            head = next(v for v in state.values() if v["phase"] != "done")
+            if head["phase"] == "running" and reclaimable(self.home, head, self.clock()):
+                self.end(head, "orphaned")
             if next(k for k, v in state.items() if v["phase"] != "done") != key:
                 return False
             self.event(item, "acquired")
@@ -199,7 +258,7 @@ class Queue:
         with self.edit() as state:
             item = self.lookup(state, key, series)
             require(item["phase"] == "held" and item["owner"] == self.owner, "not_owner", 20)
-            item.update(phase="running", request=request)
+            item.update(phase="running", request=request, launched=self.clock())
 
     def takeover(self, key, series, request):
         # Caller holds the exclusive series lock; a PID alone never authorizes recovery.

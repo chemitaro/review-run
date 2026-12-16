@@ -1594,3 +1594,43 @@ def test_owner_lost_after_persist_before_launch_is_confirmed_unsent(repo, cli, t
             cli(*args)
     assert cli("recover", rc=20)["sent"] == "not_sent"
     assert not (tmp_path / "calls").exists()
+
+
+def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(repo, cli, tmp_path, fake):
+    from review_run.review_queue import Queue, home, metrics
+
+    args, manifest = ready(repo, cli, tmp_path, fail=True)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(7, "DEADLINE_EXCEEDED", "sent")))
+    cmd = [
+        sys.executable, "-m", "review_run.cli", "run", "--kind", "spec", "--provider", "google",
+        "--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir), "--packet", str(repo.packet_path),
+        "--model", "neon", "--gemini-cmd", str(fake), *args,
+    ]
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run(cmd, env=env, capture_output=True, timeout=60)
+    assert result.returncode == 20
+    ticket = json.loads(result.stdout)["ticket"]
+    q = Queue(home())
+    old = str(repo.review_dir)
+    q.close(ticket, old, "queue_timeout")
+    # No terminal metadata in this fixture. The inconclusive reservation ages out.
+    now = q.status(ticket, old)["start"] + 2000
+    later = Queue(home(), clock=lambda: now)
+    next_ticket = later.register("other", "sha")
+    assert later.claim(next_ticket, "other")
+    assert q.status(ticket, old)["outcome"] == "orphaned"
+    assert q.gate(ticket, old)["gemini"] == "queue_timeout"
+    later.finish(next_ticket, "other", "committed")
+    control.write_text("{}")
+    recovered = cli("recover", rc=20)
+    assert recovered["request_id"] == manifest["candidate"]["req"]
+    assert recovered["late"] and recovered["follow_up"] == [{"index": 0, "severity": "P1"}]
+    assert not recovered["recoverable"] and not (repo.review_dir / "latest.meta.json").exists()
+    assert cli("recover", rc=20)["follow_up"] == recovered["follow_up"]
+    assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+        "run", "status", "recover"
+    ]
+    assert q.status(ticket, old)["outcome"] == "orphaned"
+    # A recovery-only acquisition is not another review attempt in the rate denominator.
+    assert metrics(home() / "review-queue.jsonl")["attempts"] == 2

@@ -507,15 +507,18 @@ def invoke(row, op):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG") or k.startswith("LC_")}
     env["GEMINI_WEB_CLI_HOME"] = row["home"]
     try:
-        if op == "run" and row.get("queue_ticket"):
+        if op in ("run", "recover") and row.get("queue_ticket"):
             from ..review_queue import Queue
             queue = Queue(row["home"])
             # Close and process creation have a total order. Never hold the queue during the answer.
             with queue.edit() as state:
                 item = queue.lookup(state, row["queue_ticket"], str(Path(row["outputs"][0]).parent))
                 require(item["phase"] == "running" and item["request"] == row["req"]
-                        and not item.get("closed") and queue.clock() < item["deadline"], "queue_closed", 20)
+                        and item["pid"] == os.getpid(), "not_owner", 20)
+                if op == "run":
+                    require(not item.get("closed") and queue.clock() < item["deadline"], "queue_closed", 20)
                 child = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                item["transport_pid"] = child.pid
             try:
                 stdout, stderr = child.communicate(timeout=3660)
             except subprocess.TimeoutExpired:

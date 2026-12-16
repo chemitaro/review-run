@@ -127,3 +127,127 @@ def test_parked_ticket_reports_congestion_to_gate_then_expires(tmp_path, capsys,
     assert queue.gate(ticket, "gate")["gemini"] == "queue_timeout"
     assert "congested" in capsys.readouterr().err
     assert (tmp_path / "review-queue.jsonl").read_text().count("congested") == 1
+
+
+def dead_running(home, now=0):
+    """A separate owner exits after launch, as after an inconclusive CLI result."""
+    import subprocess
+
+    script = f"""from review_run.review_queue import Queue
+q = Queue({str(home)!r}, clock=lambda: {now})
+key = q.register('first', 'sha')
+assert q.claim(key, 'first')
+q.launch(key, 'first', 'request')
+print(key)
+"""
+    return subprocess.check_output(
+        [sys.executable, "-c", script], cwd=Path(__file__).parents[1] / "src", text=True
+    ).strip()
+
+
+def test_dead_running_with_finished_request_yields_to_next_waiter(tmp_path):
+    import hashlib
+    import json
+    from review_run.review_queue import Queue, metrics
+
+    first = dead_running(tmp_path)
+    key = hashlib.sha256(b"request").hexdigest()[:16]
+    record = tmp_path / "requests" / key
+    record.mkdir(parents=True)
+    meta = dict(schema=2, key=key, request_id="request", active=None,
+                runs=[dict(run="r-1", status="failed", code=7, has_answer=False)])
+    (record / "meta.json").write_text(json.dumps(meta))
+    queue = Queue(tmp_path, clock=lambda: 20)
+    second = queue.register("second", "sha")
+    assert queue.claim(second, "second")
+    assert queue.status(first, "first")["outcome"] == "orphaned"
+    assert queue.status(second, "second")["phase"] == "held"
+    assert metrics(tmp_path / "review-queue.jsonl")["unsent"] == 0
+
+
+def test_orphan_timeout_cannot_override_live_request_or_transport(tmp_path):
+    import hashlib
+    import json
+    import os
+    import subprocess
+    from review_run.review_queue import Queue
+
+    first = dead_running(tmp_path)
+    now = [1799]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    second = q.register("second", "sha")
+    assert not q.claim(second, "second")
+    now[0] += 1
+    key = hashlib.sha256(b"request").hexdigest()[:16]
+    record = tmp_path / "requests" / key
+    lock = record / "lock"
+    lock.mkdir(parents=True)
+    meta = dict(schema=2, key=key, request_id="request", active=dict(pid=os.getpid(), run="r-1"),
+                runs=[dict(run="r-1", pid=os.getpid(), status="running")])
+    (record / "meta.json").write_text(json.dumps(meta))
+    assert not q.claim(second, "second")
+    # A recovery can own the request lock before publishing a new active run.
+    (lock / "owner.json").write_text(json.dumps(dict(pid=os.getpid())))
+    (record / "meta.json").unlink()
+    assert not q.claim(second, "second")
+    (lock / "owner.json").unlink()
+    lock.rmdir()
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as proc:
+        try:
+            with q.edit() as state:
+                state[first]["transport_pid"] = proc.pid
+            assert not q.claim(second, "second")
+        finally:
+            proc.stdin.close()
+    assert q.claim(second, "second")
+    assert q.status(first, "first")["outcome"] == "orphaned"
+
+
+def test_orphan_bound_preserves_live_owner_and_requires_inactive_evidence(tmp_path):
+    import hashlib
+    import json
+    import os
+    from review_run.review_queue import Queue
+
+    first = dead_running(tmp_path)
+    now = [1]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    key = hashlib.sha256(b"request").hexdigest()[:16]
+    record = tmp_path / "requests" / key
+    record.mkdir(parents=True)
+    meta = dict(schema=2, key=key, request_id="different", active=None, runs=[dict(status="failed", code=7)])
+    (record / "meta.json").write_text(json.dumps(meta))
+    second = q.register("second", "sha")
+    assert not q.claim(second, "second")
+    (record / "meta.json").write_text("broken")
+    assert not q.claim(second, "second")
+    now[0] = 1800
+    assert q.claim(second, "second")
+    assert q.status(first, "first")["outcome"] == "orphaned"
+    q.launch(second, "second", "other")
+    now[0] = 5000
+    third = q.register("third", "sha")
+    assert not q.claim(third, "third")
+    assert q.status(second, "second")["pid"] == os.getpid()
+
+
+def test_legacy_orphan_yields_once_and_cannot_be_taken_over(tmp_path):
+    import json
+    import pytest
+    from review_run.backends.gemini_web import Stop
+    from review_run.review_queue import Queue
+
+    first = dead_running(tmp_path)
+    queue = Queue(tmp_path, clock=lambda: 2000)
+    with queue.edit() as ledger:
+        del ledger[first]["launched"]
+    second = queue.register("second", "sha")
+    third = queue.register("third", "sha")
+    assert not queue.claim(third, "third")
+    assert queue.claim(second, "second")
+    with pytest.raises(Stop, match="wrong_request"):
+        queue.takeover(first, "first", "request")
+    assert queue.status(second, "second")["phase"] == "held"
+    events = [json.loads(line) for line in (tmp_path / "review-queue.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events].count("orphaned") == 1
+    assert [e["event"] for e in events].count("released") == 1

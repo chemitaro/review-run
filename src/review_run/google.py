@@ -937,6 +937,27 @@ def execute(cfg):
         return error_result(exc, approved)
 
 
+def reserve_recovery(queue, series, row, item):
+    # Reaping returned only the browser slot. The original series and its no-resend
+    # obligation survive. Recover at the back of the FIFO and never reopen a gate.
+    path = str(series.path)
+    require(item["request"] == row["req"], "wrong_request", 20)
+    key = queue.register(path, row["head"], recovery=True)
+    try:
+        queue.wait(key, path)
+        queue.launch(key, path, row["req"])
+        queue.close(key, path, item.get("closed", "orphaned"))
+        row["queue_ticket"] = key
+        series.save()
+    except BaseException:
+        if queue.status(key, path)["phase"] == "running":
+            # Transport has not been invoked. Leave no new holder on a failed series save.
+            queue.finish(key, path, "orphaned")
+        else:
+            queue.close(key, path)
+        raise
+
+
 def recover_command(args):
     try:
         require(
@@ -965,7 +986,9 @@ def recover_command(args):
             if "queue_ticket" in row:
                 queue = review_queue.Queue(row["home"])
                 item = queue.status(row["queue_ticket"], str(path))
-                if series.state["pending"] and item["phase"] != "running":
+                if series.state["pending"] and item.get("outcome") == "orphaned":
+                    reserve_recovery(queue, series, row, item)
+                elif series.state["pending"] and item["phase"] != "running":
                     require(row["phase"] == "reserved" and not row["attempts"], "wrong_request", 20)
                     queue.close(row["queue_ticket"], str(path))
                     row["sent"] = "not_sent"
