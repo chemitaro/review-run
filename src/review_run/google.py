@@ -972,8 +972,8 @@ def recover_command(args):
                     return failed(cfg, series, row, "cancelled", "not_sent")
                 if item["phase"] == "running":
                     queue.takeover(row["queue_ticket"], str(path), row["req"])
-                    result = advance(cfg, series, abandon=args.abandon, reason=args.reason)
-                    return queued_result(queue, series, row, result)
+                result = advance(cfg, series, abandon=args.abandon, reason=args.reason)
+                return queued_result(queue, series, row, result)
             return advance(cfg, series, abandon=args.abandon, reason=args.reason)
     except ERROR_TYPES as exc:
         return error_result(exc)
