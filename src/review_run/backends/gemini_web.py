@@ -280,6 +280,9 @@ def collect(cfg, previous=()):
         base = obj.get("base_sha")
         require(isinstance(base, str) and re.fullmatch("[a-f0-9]{40}", base))
     actual = dict(repository=str(root), worktree=str(root), branch=tree["branch"], expected_sha=head)
+    # fingerprint() already established a clean tree. Keep legacy root-path bindings exact.
+    if not gate and obj.get("worktree") == "clean":
+        actual["worktree"] = "clean"
     if cfg.output_path:
         actual["output_path"] = str(cfg.output_path)
     require(all(obj.get(k, v) == v for k, v in actual.items()), "binding_mismatch", 20)
