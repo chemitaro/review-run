@@ -750,6 +750,70 @@ def ready(repo, cli, tmp_path, *args, fail=False):
     return ["--approve-input", preview["sha256"], *args], m
 
 
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_google_real_contract_skill_inputs(repo, cli, tmp_path, kind):
+    repo.kind = kind
+    output = repo.review_dir / ("attempt-01.json" if kind == "quality-gate" else f"{kind}-1.json")
+    if kind == "quality-gate":
+        # The additional reviewer receives the v3 campaign alone, without the primary packet.
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+        campaign = json.loads(repo.campaign_path.read_text())
+        campaign["schema_version"] = 3
+        repo.campaign_path.write_text(json.dumps(campaign))
+    else:
+        root = repo.repo_root
+        head = git(root, "rev-parse", "HEAD")
+        packet = dict(
+            packet_version=2, repository=str(root), contract_dir=str(repo.contract_dir),
+            branch="main", expected_sha=head, worktree="clean", output_path=str(output),
+            objective="review", assurance="standard", documents=[dict(role="spec", path="doc.md")],
+        )
+        if kind == "code":
+            packet.update(axis="both", range=git(root, "rev-parse", "HEAD~") + ".." + head)
+        repo.packet_path.write_text(json.dumps(packet))
+
+    args, manifest = ready(repo, cli, tmp_path, "--output", str(output))
+    assert not (tmp_path / "sends").exists()
+    assert ("diff.patch" in manifest["fixed"]["sources"]) == (kind != "spec")
+    assert cli(*args)["validated_count"] == 1
+    assert output.is_file()
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("worktree", "dirty"),
+        ("worktree", "."),
+        ("worktree", "/other-root"),
+        ("repository", "/other-root"),
+        ("branch", "other-branch"),
+        ("expected_sha", "a" * 40),
+        ("output_path", "/other-output.json"),
+    ],
+)
+def test_google_skill_packet_mismatch_is_unsent(repo, cli, tmp_path, field, value):
+    output = repo.review_dir / "spec-1.json"
+    packet = json.loads(repo.packet_path.read_text())
+    packet.update(worktree="clean", repository=str(repo.repo_root))
+    packet[field] = value
+    repo.packet_path.write_text(json.dumps(packet))
+    assert cli("--preview", "--output", str(output), rc=20)["error"] == "binding_mismatch"
+    assert not (tmp_path / "sends").exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_google_skill_packet_requires_clean_checkout(repo, cli, tmp_path, legacy):
+    packet = json.loads(repo.packet_path.read_text())
+    packet["worktree"] = str(repo.repo_root) if legacy else "clean"
+    repo.packet_path.write_text(json.dumps(packet))
+    assert cli("--preview")["validated"] is False
+    (repo.repo_root / "untracked.txt").write_text("dirty")
+    assert cli("--preview", rc=20)["error"] == "worktree_changed"
+    assert not (tmp_path / "sends").exists()
+
+
 @pytest.mark.parametrize("mode", ["sent", "missing", "not_sent"])
 def test_google_real_contract_interrupt(repo, cli, tmp_path, monkeypatch, mode):
     from review_run import google

@@ -34,6 +34,8 @@ review-run queue cancel --review-dir "$dir" --ticket "$ticket"
 
 清浄な Git repo の直下で、Git が無視する .workbench を用意します。packet・campaign・回答メモは repo 内、文書と authority は原則として HEAD の通常ファイルに限ります。下記の SpecDock 正本だけ例外があります。spec と code は packet_version 2、documents、objective が必要です。code の range は祖先と今回の HEAD をともに40桁で記した `base..head`、quality-gate は campaign の base_sha と authority_paths を使います。この例外以外の外部資料、親参照、リンク、秘密名、binary、非 UTF-8 を含むと依頼できません。改名元や削除も対象です。
 
+spec と code の packet では、`repository` に Git 作業ツリーのルートの絶対パス、`worktree` に状態 `"clean"` を指定します（0.4.1 以降）。従来の `worktree` 省略とルートの絶対パス指定も使えます。Gemini は実際の作業ツリーに変更がある場合や、指定された状態やパスが一致しない場合は送信しません。
+
 ```sh
 review_dir=.workbench/spec-review/demo/gemini
 review-run run --repo . --kind spec --review-dir "$review_dir" --packet .workbench/packet.json \
