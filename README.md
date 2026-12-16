@@ -28,6 +28,14 @@ review-run queue cancel --review-dir "$dir" --ticket "$ticket"
 - CLI 起動後は gate 終了や対象の変化があっても止めません。不明時は同じ系列の recover だけを行います。遅着は終了20で `late`、`follow_up`（P0/P1の0始まり添字と重大度）が系列の state.json と失敗記録に残ります。元の回答を確認して呼び出し元にIssue候補を報告し、ゲートを開き直しません。所有台帳 review-owners.json を編集・削除しません。処理中の所有者が終了しても年齢だけで引き継ぎません。
 - 観測は `review-run queue metrics --since 2026-12-16T00:00:00+09:00 --until 2026-12-16T14:54:00+09:00`。UTC時刻・匿名UUIDv4・事象だけの review-queue.jsonl を登録時刻で集計し、上限時刻は除外します。基準は42/55、取得までの秒数のP90（nearest rank）は約240秒、先着が待機中に別の予約が取得した回数は1。旧履歴の未送信は断念だけ、回答後無効は未記録です。新履歴の unsent は取消・期限切れ・死亡・stale・確定した未送信、invalid は回答後無効を含みます。履歴は所有権を証明しません。
 
+### ブラウザの共通予約（0.5.0 以降）
+
+対応する gemini-web-cli からは、Git 外の run、dry-run、ブラウザを使う recover も同じ列に入ります。review-run を先に導入し、旧クライアントの終了後に CLI と agents を更新してください。
+
+- CLI は専用パイプで `review-run queue browser --kind <task|chat|deep-research> --request-id <ID>` を子プロセスとして起動します。標準出力の最初の JSON 行が `browser=1` で `lease=owned` なら、タブの後片付けを終えてから標準入力に `release` と改行を送り、正常終了を確認します。待機中の切断は取消です。取得後の異常切断では CLI が生きている間は維持し、両プロセスの終了を確認して回収します。
+- review-run が起動した Task の PID と要求 ID が実行中の予約に一致した場合だけ `lease=borrowed` を返して即時終了します。元の review-run が解放します。それ以外の応答や起動失敗ではブラウザに接続しません。独自にこのコマンドを起動する必要はありません。
+- 直接利用の `browser_wait` はレビューの取得率に含めません。Deep Research は `deep_research_held` から解放まで先頭を保持します。送信後の回答停滞で CLI が `STALLED` を返したレビューは、回答未取得のまま枠を解放し、後日の recover は末尾に並びます。再送しません。
+
 ### 所有者が終了した予約の回収（0.4.2 以降）
 
 - 後続が枠を取りに来るたびに、先頭の review-run と、起動時に記録した CLI の PID を確認します。どちらかが生存中なら譲りません。要求の lock、active、実行中の試行に生きた PID がある場合も同様です。
