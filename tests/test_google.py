@@ -1634,3 +1634,24 @@ def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(re
     assert q.status(ticket, old)["outcome"] == "orphaned"
     # A recovery-only acquisition is not another review attempt in the rate denominator.
     assert metrics(home() / "review-queue.jsonl")["attempts"] == 2
+
+
+def test_google_real_contract_stalled_yields_before_process_exit_and_never_resends(repo, cli, tmp_path):
+    from review_run.review_queue import Queue, home
+
+    args, manifest = ready(repo, cli, tmp_path, fail=True)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(7, "STALLED", "sent")))
+    result = cli(*args, rc=20)
+    queue = Queue(home())
+    assert queue.status(result["ticket"], str(repo.review_dir))["outcome"] == "stalled"
+    key = queue.register("next", "sha")
+    assert queue.claim(key, "next")
+    queue.finish(key, "next", "committed")
+    control.write_text("{}")
+    recovered = cli("recover", rc=20)
+    assert recovered["request_id"] == manifest["candidate"]["req"]
+    assert recovered["late"] and recovered["follow_up"] == [{"index": 0, "severity": "P1"}]
+    assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+        "run", "status", "recover"
+    ]

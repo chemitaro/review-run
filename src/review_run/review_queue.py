@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import select
 import stat
 import sys
 import tempfile
@@ -86,6 +87,9 @@ def record_json(path):
 def reclaimable(home, item, now):
     if not exited(item["pid"]) or ("transport_pid" in item and not exited(item["transport_pid"])):
         return False
+    # A direct lease has exactly two processes and no review series to recover.
+    if item.get("browser") and "transport_pid" in item:
+        return True
     key = hashlib.sha256(item["request"].encode()).hexdigest()[:16]
     record = home / "requests" / key
     lock = record / "lock"
@@ -160,7 +164,7 @@ class Queue:
                 except OSError:
                     print("review queue: metrics unavailable", file=sys.stderr)
 
-    def register(self, series, head, *, recovery=False):
+    def register(self, series, head, *, recovery=False, browser=None):
         key = str(uuid.uuid4())
         limit = int(os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800"))
         require(limit > 0, "invalid_queue_timeout")
@@ -174,7 +178,11 @@ class Queue:
                 start=now,
                 deadline=now + limit,
             )
-            self.event(item, "recovery_wait" if recovery else "wait_start")
+            if browser:
+                item.update(browser=browser, pid=os.getpid())
+                self.event(item, "browser_wait")
+            else:
+                self.event(item, "recovery_wait" if recovery else "wait_start")
         return key
 
     @staticmethod
@@ -275,12 +283,46 @@ class Queue:
         return self.status(key, series)
 
 
+def browser_lease(queue, request, kind):
+    """Hold one lease over a private pipe for the lifetime of the browser operation."""
+    require(request and kind, "browser_arguments_required")
+    parent = os.getppid()
+    require(parent > 1, "disconnected", 20)
+    with queue.edit() as state:
+        for item in state.values():
+            if item["phase"] == "running" and item.get("transport_pid") == parent:
+                require(not item.get("browser") and kind == "task" and item["request"] == request,
+                        "wrong_request", 20)
+                # The review owns the ticket until it has inspected the transport result.
+                return 0, dict(browser=1, lease="borrowed")
+    series = "browser"
+    key = queue.register(series, None, browser=kind)
+    while not queue.claim(key, series):
+        item = queue.status(key, series)
+        require(item["phase"] == "waiting", item.get("outcome", "not_waiting"), 20)
+        if select.select([sys.stdin], [], [], 1)[0]:
+            queue.close(key, series)
+            require(False, "disconnected", 20)
+    with queue.edit() as state:
+        item = queue.lookup(state, key, series)
+        require(item["phase"] == "held" and item["owner"] == queue.owner, "not_owner", 20)
+        if kind == "deep-research":
+            queue.event(item, "deep_research_held")
+        item.update(phase="running", request=request, launched=queue.clock(), transport_pid=parent)
+    print(json.dumps(dict(browser=1, lease="owned")), flush=True)
+    require(sys.stdin.readline(9) == "release\n", "disconnected", 20)
+    queue.finish(key, series, "browser_done")
+    return 0, dict(browser=1, released=True)
+
+
 def command(args):
     from types import SimpleNamespace
     from .backends.gemini_web import checked_review_dir, fingerprint, Stop
     from .contracts import resolve_contract_dir
 
     try:
+        if args.action == "browser":
+            return browser_lease(Queue(home()), args.request_id, args.kind)
         if args.action == "metrics":
             bounds = [datetime.fromisoformat(v).timestamp() if v else None for v in (args.since, args.until)]
             return 0, metrics(home() / "review-queue.jsonl", *bounds)

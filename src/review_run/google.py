@@ -915,7 +915,11 @@ def queued_result(queue, series, row, result):
     key = row["queue_ticket"]
     path = str(series.path)
     rc, info = result
-    if not series.state["pending"] and queue.status(key, path)["phase"] == "running":
+    last = row["attempts"][-1] if row["attempts"] else {}
+    if series.state["pending"] and last.get("reason") == "STALLED" and last["op"] in ("run", "recover"):
+        # The transport has closed its tab. Keep the request recoverable, never resend.
+        queue.finish(key, path, "stalled")
+    elif not series.state["pending"] and queue.status(key, path)["phase"] == "running":
         queue.finish(key, path, row["phase"])
     return rc, dict(info, ticket=key, gemini=queue.report(queue.status(key, path))["gemini"])
 
@@ -946,7 +950,7 @@ def reserve_recovery(queue, series, row, item):
     try:
         queue.wait(key, path)
         queue.launch(key, path, row["req"])
-        queue.close(key, path, item.get("closed", "orphaned"))
+        queue.close(key, path, item.get("closed", item["outcome"]))
         row["queue_ticket"] = key
         series.save()
     except BaseException:
@@ -986,7 +990,7 @@ def recover_command(args):
             if "queue_ticket" in row:
                 queue = review_queue.Queue(row["home"])
                 item = queue.status(row["queue_ticket"], str(path))
-                if series.state["pending"] and item.get("outcome") == "orphaned":
+                if series.state["pending"] and item.get("outcome") in ("orphaned", "stalled"):
                     reserve_recovery(queue, series, row, item)
                 elif series.state["pending"] and item["phase"] != "running":
                     require(row["phase"] == "reserved" and not row["attempts"], "wrong_request", 20)

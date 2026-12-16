@@ -110,7 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     queue = sub.add_parser("queue", help="Manage a Gemini FIFO ticket or read anonymous metrics.")
-    queue.add_argument("action", choices=("register", "status", "gate", "cancel", "metrics"))
+    queue.add_argument("action", choices=("register", "status", "gate", "cancel", "metrics", "browser"))
+    queue.add_argument("--request-id")
+    queue.add_argument("--kind", choices=("task", "chat", "deep-research"))
     queue.add_argument("--repo", default=".")
     queue.add_argument("--review-dir")
     queue.add_argument("--ticket")

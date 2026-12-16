@@ -540,7 +540,7 @@ ERRORS = {
     4: "UI_CONTRACT_MISMATCH CONVERSATION_UNAVAILABLE",
     5: "MODEL_UNAVAILABLE THINKING_UNAVAILABLE SOURCES_UNEXPECTED",
     6: "SUBMISSION_UNCONFIRMED RESEARCH_START_UNCONFIRMED RECOVER_AMBIGUOUS",
-    7: "DEADLINE_EXCEEDED",
+    7: "DEADLINE_EXCEEDED STALLED",
     8: "PROVIDER_ERROR RATE_LIMITED USER_ACTION_REQUIRED",
     9: "REQUEST_CONFLICT REQUEST_IN_PROGRESS REQUEST_SENT_BEFORE",
     10: "ANSWER_EXTRACTION_FAILED",
@@ -641,6 +641,7 @@ def inspect_result(row, op, rc, obj):
             evidence(encode(row[key]) == encode(value))
     ref = obj["answer"]
     evidence(sent != "not_sent" or ref is None)
+    evidence(reason != "STALLED" or (sent == "sent" and ref is None))
     body = None
     if not code:
         evidence(
