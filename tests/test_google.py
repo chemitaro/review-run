@@ -1404,3 +1404,129 @@ def test_google_input_canonical_control_files(repo, canonical, source):
         repo.kind, repo.packet_path, repo.campaign_path = "quality-gate", None, path
     with pytest.raises(Stop, match="unsafe_path"):
         collect(repo)
+
+
+def test_direct_approval_joins_fifo_and_rechecks_after_wait(repo, cli, tmp_path, monkeypatch):
+    from review_run import review_queue as rq
+
+    args, _ = ready(repo, cli, tmp_path)
+    front = rq.Queue(rq.home())
+    key = front.register("other", "head")
+    assert front.claim(key, "other")
+    def release(seconds):
+        (repo.repo_root / "doc.md").write_text("changed while waiting")
+        front.finish(key, "other", "not_sent")
+    monkeypatch.setattr(rq.time, "sleep", release)
+    info = cli(*args, rc=20)
+    assert info["gemini"] == "stale"
+    assert not (tmp_path / "calls").exists()
+    assert rq.metrics(rq.home() / "review-queue.jsonl")["acquired"] == 2
+
+
+def test_queue_ticket_gates_one_preview_and_cannot_be_replayed(repo, cli, tmp_path, capsys):
+    from review_run.cli import main
+
+    def queue(action, *options):
+        assert main(["queue", action, "--repo", str(repo.repo_root), "--review-dir",
+                     str(repo.review_dir), *options]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    ticket = queue("register", "--expected-sha", git(repo.repo_root, "rev-parse", "HEAD"))["ticket"]
+    args, _ = ready(repo, cli, tmp_path, "--queue-ticket", ticket)
+    assert queue("cancel", "--ticket", ticket)["gemini"] == "cancelled"
+    assert cli(*args, rc=20)["gemini"] == "cancelled"
+    cli("--approve-input", args[1], rc=20)
+    assert not (tmp_path / "calls").exists()
+    other = queue("register", "--expected-sha", git(repo.repo_root, "rev-parse", "HEAD"))["ticket"]
+    args, _ = ready(repo, cli, tmp_path, "--queue-ticket", other)
+    assert cli(*args)["ticket"] == other
+    assert queue("gate", "--ticket", other)["gemini"] == "committed"
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("change", ["closed", "dirty"])
+def test_late_p1_is_recorded_outside_gate(repo, cli, tmp_path, monkeypatch, change):
+    from review_run import google, review_queue
+
+    args, _ = ready(repo, cli, tmp_path, fail=True)
+    invoke = google.web.invoke
+    def after_launch(row, op):
+        obs = invoke(row, op)
+        if change == "closed":
+            review_queue.Queue(review_queue.home()).close(row["queue_ticket"], str(repo.review_dir),
+                                                          "queue_timeout")
+        else:
+            (repo.repo_root / "other.txt").write_text("change")
+        return obs
+    monkeypatch.setattr(google.web, "invoke", after_launch)
+    info = cli(*args, rc=20)
+    assert info["late"] and info["sent"] == "unknown"
+    assert info["follow_up"] == [{"index": 0, "severity": "P1"}]
+    assert json.loads((repo.review_dir / "state.json").read_text())["rounds"][-1]["follow_up"] == info["follow_up"]
+    assert not (repo.review_dir / "latest.meta.json").exists()
+    assert not (review_queue.home() / "review-queue.jsonl").read_text().count("broken")
+    assert cli("recover", rc=20)["follow_up"] == info["follow_up"]
+
+
+def test_closed_before_transport_never_starts_cli(repo, cli, tmp_path, monkeypatch):
+    from review_run import google, review_queue
+
+    args, _ = ready(repo, cli, tmp_path)
+    invoke = google.web.invoke
+    def close_then_invoke(row, op):
+        review_queue.Queue(review_queue.home()).close(row["queue_ticket"], str(repo.review_dir))
+        return invoke(row, op)
+    monkeypatch.setattr(google.web, "invoke", close_then_invoke)
+    info = cli(*args, rc=20)
+    assert info["sent"] == "not_sent" and not info["recoverable"]
+    assert not (tmp_path / "calls").exists()
+
+
+def test_interrupt_then_changed_head_still_recovers_without_resending(repo, cli, tmp_path, monkeypatch):
+    from review_run import google
+
+    args, _ = ready(repo, cli, tmp_path, fail=True)
+    original = google.web.invoke
+
+    def stop(row, op):
+        original(row, op)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(google.web, "invoke", stop)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    git(repo.repo_root, "commit", "--allow-empty", "-qm", "moved")
+    info = cli("recover", rc=20)
+    assert info["late"] and info["follow_up"] == [{"index": 0, "severity": "P1"}]
+    assert not info["recoverable"]
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_close_during_validation_does_not_publish_late_answer(repo, cli, tmp_path, monkeypatch):
+    from review_run import google, review_queue
+    args, _ = ready(repo, cli, tmp_path, fail=True)
+    validate = google.validate
+
+    def validating(cfg, row, answer):
+        result = validate(cfg, row, answer)
+        review_queue.Queue(review_queue.home()).close(row["queue_ticket"], str(repo.review_dir))
+        return result
+
+    monkeypatch.setattr(google, "validate", validating)
+    assert cli(*args, rc=20)["late"]
+    assert not (repo.review_dir / "latest.meta.json").exists()
+
+
+def test_owner_lost_after_persist_before_launch_is_confirmed_unsent(repo, cli, tmp_path, monkeypatch):
+    from review_run import review_queue
+
+    args, _ = ready(repo, cli, tmp_path)
+    def stop(*args):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as mp:
+        mp.setattr(review_queue.Queue, "launch", stop)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    assert cli("recover", rc=20)["sent"] == "not_sent"
+    assert not (tmp_path / "calls").exists()

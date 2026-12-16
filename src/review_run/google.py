@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from . import review_queue
 from .backends import gemini_web as web
 from .backends.gemini_web import (
     Stop,
@@ -275,7 +276,7 @@ def compare_canonical(cfg, state, data):
             )
 
 
-def prepare(cfg, series):
+def prepare(cfg, series, ticket=None):
     state = series.state
     require(not state or not state["pending"], "recover_required", 20)
     require(cfg.preview != (cfg.approve_input is not None), "preview_or_approval_required")
@@ -361,6 +362,8 @@ def prepare(cfg, series):
         record=str(Path(candidate["home"]) / "requests" / digest(req.encode())[:16]),
         request_hash=web.request_hash(prompt, conv, turn),
     )
+    if ticket:
+        row["queue_ticket"] = ticket
     state["rounds"].append(row)
     state["pending"] = n
     series.save()
@@ -481,6 +484,8 @@ def summary(cfg, series, row):
         exit_code=20,
         request_id=row["req"],
         sent=row["sent"],
+        late=row.get("late", False),
+        follow_up=row.get("follow_up", []),
         phase=row["phase"],
         error=row.get("rejected") or row.get("reason", "recover_required"),
         recoverable=series.state["pending"] is not None,
@@ -490,7 +495,27 @@ def summary(cfg, series, row):
     )
 
 
+def follow_up(row):
+    # Never trust a late answer as a verdict. Point to possible blockers by index only.
+    result = []
+    match = re.fullmatch(r"```json\r?\n(.*?)\r?\n```", row.get("answer", "").strip(), re.S)
+    if match:
+        try:
+            findings = strict(match[1].encode())["result"]["findings"]
+            for i, finding in enumerate(findings):
+                if not isinstance(finding, dict):
+                    continue
+                severity = finding.get("severity", f"P{finding.get('priority')}")
+                if severity in ("P0", "P1"):
+                    result.append(dict(index=i, severity=severity))
+        except (ValueError, KeyError, TypeError):
+            pass
+    return result
+
+
 def failed(cfg, series, row, reason, terminal=None):
+    if row.get("queue_ticket") and terminal != "not_sent" and (row.get("rejected") or reason == "late"):
+        row.update(late=True, sent="unknown", follow_up=follow_up(row))
     row["reason"] = reason
     if terminal:
         row["phase"] = terminal
@@ -592,6 +617,22 @@ def metadata(cfg, row, code, proof, proof_hash):
 def publish(cfg, series, row):
     code, obj, check = validate(cfg, row, row["answer"])
     guard(cfg, series, row)
+    if "queue_ticket" not in row:
+        return commit_result(cfg, series, row, code, obj, check)
+    queue = review_queue.Queue(row["home"])
+    with queue.edit() as state:
+        key = row["queue_ticket"]
+        item = queue.lookup(state, key, str(series.path))
+        require(item["phase"] == "running" and item["request"] == row["req"], "wrong_request", 20)
+        if item.get("closed"):
+            row["rejected"] = "late"
+            raise Stop("late")
+        result = commit_result(cfg, series, row, code, obj, check)
+        queue.end(item, "committed")
+        return result
+
+
+def commit_result(cfg, series, row, code, obj, check):
     latest = series.path / "latest.meta.json"
     if row["phase"] == "answered":
         stage = directory(row) / uuid.uuid4().hex
@@ -670,11 +711,18 @@ def rollback_publication(cfg, series, row):
     sync_dir(series.path)
 
 
-def guard(cfg, series, row):
+def guard(cfg, series, row, *, recovering=False):
     m = row["manifest"]
     fixed = m["fixed"]
     try:
-        require(web.fingerprint(cfg) == fixed["tree"], "worktree_changed", 20)
+        try:
+            require(web.fingerprint(cfg) == fixed["tree"], "worktree_changed", 20)
+        except Stop as exc:
+            if not recovering or not row.get("queue_ticket") or str(exc) != "worktree_changed":
+                raise
+            # Only read the old request. Never publish it against the moved worktree.
+            row["rejected"] = "worktree_changed"
+            series.save()
         verified(local(cfg.repo_root, directory(row) / "manifest.json"), row["token"])
         verified(local(cfg.repo_root, m["prompt"]), m["prompt_hash"])
         for item in m["files"]:
@@ -701,7 +749,7 @@ def guard(cfg, series, row):
             if path in canonical:
                 require(catalog.head == canonical[path])
                 verified(catalog.document(path), h)
-            elif path not in patches:
+            elif path not in patches and not (recovering and row.get("rejected")):
                 verified(local(cfg.repo_root, path), h)
         if not fixed["response_note"] and not row["no_note"]:
             require(not os.path.lexists(series.path / "review-response.md"))
@@ -721,7 +769,7 @@ def communicate(cfg, series, row, op):
     try:
         return observe(series, row, op)
     finally:
-        guard(cfg, series, row)
+        guard(cfg, series, row, recovering=op != "run")
 
 
 def recover(cfg, series, row, abandon, reason):
@@ -765,7 +813,8 @@ def advance(cfg, series, start=False, abandon=None, reason=None):
     if not series.state["pending"]:
         return summary(cfg, series, row)
     try:
-        guard(cfg, series, row)
+        if not (start and row.get("queue_ticket")):
+            guard(cfg, series, row, recovering=not start and row["phase"] == "reserved")
         if row["phase"] == "reserved" and not start:
             result = recover(cfg, series, row, abandon, reason)
             if result:
@@ -786,9 +835,17 @@ def advance(cfg, series, start=False, abandon=None, reason=None):
                 return failed(cfg, series, row, obs["reason"], "not_sent")
         if row["phase"] == "reserved":
             return failed(cfg, series, row, obs["reason"] or "recover_required")
+        if row.get("queue_ticket"):
+            queue = review_queue.Queue(row["home"])
+            if queue.status(row["queue_ticket"], str(series.path)).get("closed"):
+                row["rejected"] = "late"
+                raise Stop("late")
         return publish(cfg, series, row)
     except (Stop, OSError) as exc:
         reason = str(exc) if isinstance(exc, Stop) else "publication_failed"
+        if reason == "queue_closed":
+            row["sent"] = "not_sent"
+            return failed(cfg, series, row, reason, "not_sent")
         terminal = "invalid" if row["phase"] == "answered" else None
         if row["phase"] == "publishing" and row.get("rejected"):
             try:
@@ -829,6 +886,40 @@ ERROR_TYPES = (
 )
 
 
+def queued_approval(cfg, series):
+    require(series.state and not series.state["pending"], "recover_required", 20)
+    queue = review_queue.Queue(review_queue.home())
+    path = str(series.path)
+    key = cfg.queue_ticket or queue.register(path, cfg.expected_sha)
+    row = None
+    try:
+        item = queue.wait(key, path)
+        row = prepare(cfg, series, key)
+        require(not item["head"] or item["head"] == row["head"], "worktree_changed", 20)
+        guard(cfg, series, row)
+        queue.launch(key, path, row["req"])
+    except BaseException as exc:
+        if row is not None and queue.status(key, path)["phase"] != "running":
+            row["sent"] = "not_sent"
+            failed(cfg, series, row, "stale", "not_sent")
+        if not isinstance(exc, ERROR_TYPES):
+            queue.close(key, path)
+            raise
+        result = queue.close(key, path, "stale")
+        rc, info = error_result(exc, True)
+        return rc, dict(info, ticket=key, gemini=result["gemini"])
+    return queued_result(queue, series, row, advance(cfg, series, start=True))
+
+
+def queued_result(queue, series, row, result):
+    key = row["queue_ticket"]
+    path = str(series.path)
+    rc, info = result
+    if not series.state["pending"] and queue.status(key, path)["phase"] == "running":
+        queue.finish(key, path, row["phase"])
+    return rc, dict(info, ticket=key, gemini=queue.report(queue.status(key, path))["gemini"])
+
+
 def execute(cfg):
     approved = False
     try:
@@ -837,10 +928,11 @@ def execute(cfg):
             require(re.fullmatch("[0-9a-f]{64}", cfg.approve_input))
             approved = True
         with locked(cfg.review_dir) as series:
-            info = prepare(cfg, series)
             if cfg.preview:
-                return 0, info
-            return advance(cfg, series, start=True)
+                return 0, prepare(cfg, series)
+            if approved:
+                return queued_approval(cfg, series)
+            raise Stop("preview_or_approval_required", 64)
     except ERROR_TYPES as exc:
         return error_result(exc, approved)
 
@@ -870,6 +962,18 @@ def recover_command(args):
                 contract_dir=Path(script).parent,
                 expected_sha=row["head"],
             )
+            if "queue_ticket" in row:
+                queue = review_queue.Queue(row["home"])
+                item = queue.status(row["queue_ticket"], str(path))
+                if series.state["pending"] and item["phase"] != "running":
+                    require(row["phase"] == "reserved" and not row["attempts"], "wrong_request", 20)
+                    queue.close(row["queue_ticket"], str(path))
+                    row["sent"] = "not_sent"
+                    return failed(cfg, series, row, "cancelled", "not_sent")
+                if item["phase"] == "running":
+                    queue.takeover(row["queue_ticket"], str(path), row["req"])
+                result = advance(cfg, series, abandon=args.abandon, reason=args.reason)
+                return queued_result(queue, series, row, result)
             return advance(cfg, series, abandon=args.abandon, reason=args.reason)
     except ERROR_TYPES as exc:
         return error_result(exc)

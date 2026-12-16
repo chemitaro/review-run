@@ -6,6 +6,28 @@
 
 `--provider google` を明示したときだけ、Gemini Web の Task を購読枠で使います。auto、API 課金、自動再送、他候補への切替はありません。全体または Google の billing が api-only なら終了3です。モデルは `--model neon` または設定例の指定が必要です。既定の backend は gemini-web です。defaults.provider に google、Google の api_backend・effort、別モデル、別 backend、明示の --effort、--no-validate は終了64です。
 
+### 共有予約（0.4.0 以降）
+
+同じブラウザを使う全 worktree で同じ `GEMINI_WEB_CLI_HOME`（既定 ~/.gemini-web-cli）を使います。旧手順の処理を回収してから review-run、続いて agents を切り替え、旧 mkdir 予約と混在させません。レビュー送信には必ず review-run を使います。単独で下の例を実行しても承認時に自動で同じ FIFO に入ります。preview 単独は送信も予約もしません。
+
+並行レビューでは通常担当を止めず、その起動と同時に次を実行します。準備・承認には両方とも `--queue-ticket "$ticket"` を追加します。登録時の ticket はローカルでだけ保管し、ログやPRに載せません。
+
+```sh
+dir=.workbench/spec-review/demo/gemini
+review-run queue register --repo . --review-dir "$dir" --expected-sha "$(git rev-parse HEAD)"
+# 出力の ticket を使って別プロセスで preview、検査、承認を進める
+review-run queue status --review-dir "$dir" --ticket "$ticket"
+# 追加担当のとき、通常担当がそろった時点で残り予算を待つ
+review-run queue gate --review-dir "$dir" --ticket "$ticket"
+# 準備中止やゲートの早期終了時
+review-run queue cancel --review-dir "$dir" --ticket "$ticket"
+```
+
+- 登録時に `REVIEW_RUN_GEMINI_WAIT_SECONDS`（正の整数、既定1800）を読みます。承認待機・gate・status は300秒以上の待機を初めて観測すると `congested` を標準エラーと履歴に通知します。期限は再計算しません。gate の JSON の gemini が queue_timeout なら未着を記録して通常担当で判定します。合否担当の不在では合格できません。Task 自体の60分期限は別です。
+- 承認時に先頭で取得し、準備時の入力・HEAD・差分を再検証します。stale は未送信です。起動前なら取消で離脱します。登録だけで承認しないときは必ず cancel します。取り残された登録は期限で失効します。待機・取得プロセスの死亡を検出すると次に譲ります。
+- CLI 起動後は gate 終了や対象の変化があっても止めません。不明時は同じ系列の recover だけを行います。遅着は終了20で `late`、`follow_up`（P0/P1の0始まり添字と重大度）が系列の state.json と失敗記録に残ります。元の回答を確認して呼び出し元にIssue候補を報告し、ゲートを開き直しません。所有台帳 review-owners.json を編集・削除しません。処理中の所有者が終了しても年齢だけで引き継ぎません。
+- 観測は `review-run queue metrics --since 2026-12-16T00:00:00+09:00 --until 2026-12-16T14:54:00+09:00`。UTC時刻・匿名UUIDv4・事象だけの review-queue.jsonl を登録時刻で集計し、上限時刻は除外します。基準は42/55、取得までの秒数のP90（nearest rank）は約240秒、先着が待機中に別の予約が取得した回数は1。旧履歴の未送信は断念だけ、回答後無効は未記録です。新履歴の unsent は取消・期限切れ・死亡・stale・確定した未送信、invalid は回答後無効を含みます。履歴は所有権を証明しません。
+
 ### 準備と送信
 
 本人の PC で gemini-web-cli の iss-00043 対応版（PR #44 の 95c8467 以降、turn v2、チップ・回答ハッシュ・送信前のモデル選択記録に対応）を使います。旧記録に選択の証拠がない場合、新規回収で selected が null の回答は採用できません。専用 Chrome Beta、日本語 UI、同じアカウントで browser status、doctor --kind task、ログインと Desktop Commander 連携を確認します。認証や承認は本人が行い、処理中は他の操作をしません。既定は PATH の Node 24 以上と `/Volumes/990p2t/workspace/tools/gemini-web-cli/src/main.ts` です。GEMINI_WEB_CLI_NODE、GEMINI_WEB_CLI_REPO または単一実行ファイルの --gemini-cmd で指定できます。GEMINI_WEB_CLI_HOME（既定 ~/.gemini-web-cli）と対応版は回収完了まで維持します。既定の操作間隔1秒、Task の期限60分を使います。

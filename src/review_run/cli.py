@@ -109,6 +109,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
+    queue = sub.add_parser("queue", help="Manage a Gemini FIFO ticket or read anonymous metrics.")
+    queue.add_argument("action", choices=("register", "status", "gate", "cancel", "metrics"))
+    queue.add_argument("--repo", default=".")
+    queue.add_argument("--review-dir")
+    queue.add_argument("--ticket")
+    queue.add_argument("--expected-sha")
+    queue.add_argument("--contract-dir", type=Path)
+    queue.add_argument("--since", help="ISO 8601 cohort start (inclusive)")
+    queue.add_argument("--until", help="ISO 8601 observation end (exclusive)")
+
     recover = sub.add_parser("recover", help="Check a Google reservation and recover without resending.")
     recover.add_argument("--repo", default=".")
     recover.add_argument("--review-dir", required=True, help="Original .workbench/.../gemini review directory")
@@ -137,6 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--billing", default=None, choices=("auto", "api-only", "sub-only"), help="Billing tier policy (default: from config.toml or auto)")
     sp_run.add_argument("--backend", help="gemini-web for explicit Google reviews")
     sp_run.add_argument("--gemini-cmd", help="Single Gemini Web CLI executable")
+    sp_run.add_argument("--queue-ticket", help="Ticket registered at the usual reviewers' launch")
     sp_run.add_argument("--preview", action="store_true", help="Prepare Google inputs locally without sending")
     sp_run.add_argument("--approve-input", metavar="SHA256", help="Approve the inspected Google preview for one run")
     sp_run.add_argument("--model", default=None, help="Override the model for every selected provider (passed as supplied)")
@@ -296,9 +307,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         output_path=Path(args.output).expanduser().absolute() if args.output else None,
         provider=args.provider or ucfg.provider,
         backend=args.backend, preview=args.preview, approve_input=args.approve_input,
-        gemini_cmd=args.gemini_cmd,
+        gemini_cmd=args.gemini_cmd, queue_ticket=args.queue_ticket,
         google_arguments=hashlib.sha256(json.dumps({k: v for k, v in vars(args).items()
-            if k not in ("preview", "approve_input")}, sort_keys=True).encode()).hexdigest() if args.provider == "google" else None,
+            if k not in ("preview", "approve_input") and (k != "queue_ticket" or v is not None)}, sort_keys=True).encode()).hexdigest() if args.provider == "google" else None,
         billing=args.billing or ucfg.billing,
         model=args.model,
         effort=args.effort,
@@ -341,6 +352,11 @@ def cmd_pin(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.subcmd == "queue":
+        from .review_queue import command
+        rc, info = command(args)
+        print(json.dumps(info, ensure_ascii=False))
+        return rc
     if args.subcmd == "recover":
         from .google import recover_command
         rc, info = recover_command(args)
