@@ -504,7 +504,24 @@ def invoke(row, op):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG") or k.startswith("LC_")}
     env["GEMINI_WEB_CLI_HOME"] = row["home"]
     try:
-        proc = subprocess.run(args, env=env, capture_output=True, timeout=3660)
+        if op == "run" and row.get("queue_ticket"):
+            from ..review_queue import Queue
+            queue = Queue(row["home"])
+            # Close and process creation have a total order. Never hold the queue during the answer.
+            with queue.edit() as state:
+                item = queue.lookup(state, row["queue_ticket"], str(Path(row["outputs"][0]).parent))
+                require(item["phase"] == "running" and item["request"] == row["req"]
+                        and not item.get("closed") and queue.clock() < item["deadline"], "queue_closed", 20)
+                child = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                stdout, stderr = child.communicate(timeout=3660)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                raise
+            proc = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+        else:
+            proc = subprocess.run(args, env=env, capture_output=True, timeout=3660)
         obj = strict(proc.stdout, True)
         return dict(inspect_result(row, op, proc.returncode, obj), cli_exit_code=proc.returncode)
     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
