@@ -586,6 +586,7 @@ def test_google_publish_guard(repo, fake, tmp_path, monkeypatch, mode):
         elif mode == "collision":
             Path(row["outputs"][1]).write_text("keep")
         elif mode == "changed":
+            Path(row["manifest"]["prompt"]).chmod(0o600)
             Path(row["manifest"]["prompt"]).write_text("other")
         else:
 
@@ -605,13 +606,14 @@ def test_google_publish_guard(repo, fake, tmp_path, monkeypatch, mode):
     monkeypatch.setattr(google.web, "invoke", alter)
     with google.locked(repo.review_dir) as series:
         rc, info = google.advance(repo, series, start=True)
+        if mode in ("dirty", "invalid", "missing"):
+            assert rc == 0 and info["reviewed_sha"] == row["head"]
+            return
         assert rc == 20 and not (repo.review_dir / "latest.meta.json").exists()
         if mode == "collision":
             assert Path(row["outputs"][1]).read_text() == "keep"
         else:
-            assert info["error"] == (
-                "worktree_digest_unavailable" if mode in ("invalid", "missing") else "worktree_changed"
-            )
+            assert info["error"] == "worktree_changed"
             assert not series.state["count"]
 
 
@@ -1231,6 +1233,7 @@ def test_google_real_contract_reject_publishing(repo, cli, tmp_path, monkeypatch
             cli(*args)
     dirty = repo.repo_root / "untracked"
     dirty.touch()
+    Path(m["prompt"]).chmod(0o600)
     if point == "collision":
         latest.write_text("foreign")
         assert cli("recover", rc=20)["recoverable"]
@@ -1363,6 +1366,7 @@ def test_google_real_contract_canonical_compare(repo, cli, canonical, tmp_path, 
     repo.packet_path.write_text(json.dumps(packet))
     args, third = ready(repo, cli, tmp_path)
     assert "新版" in Path(third["files"][-1]["path"]).read_text()
+    Path(second["files"][1]["path"]).chmod(0o600)
     Path(second["files"][1]["path"]).write_text("tampered")
     cli(*args, rc=20)
     assert len((tmp_path / "sends").read_text().splitlines()) == 2
@@ -1485,7 +1489,7 @@ def test_google_input_canonical_control_files(repo, canonical, source):
         collect(repo)
 
 
-def test_direct_approval_joins_fifo_and_rechecks_after_wait(repo, cli, tmp_path, monkeypatch):
+def test_snapshot_pin_direct_approval_joins_fifo_and_rechecks_after_wait(repo, cli, tmp_path, monkeypatch):
     from review_run import review_queue as rq
 
     args, _ = ready(repo, cli, tmp_path)
@@ -1496,9 +1500,9 @@ def test_direct_approval_joins_fifo_and_rechecks_after_wait(repo, cli, tmp_path,
         (repo.repo_root / "doc.md").write_text("changed while waiting")
         front.finish(key, "other", "not_sent")
     monkeypatch.setattr(rq.time, "sleep", release)
-    info = cli(*args, rc=20)
-    assert info["gemini"] == "stale"
-    assert not (tmp_path / "calls").exists()
+    info = cli(*args)
+    assert info["gemini"] == "committed"
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
     assert rq.metrics(rq.home() / "review-queue.jsonl")["acquired"] == 2
 
 
@@ -1538,6 +1542,10 @@ def test_late_p1_is_recorded_outside_gate(repo, cli, tmp_path, monkeypatch, chan
             (repo.repo_root / "other.txt").write_text("change")
         return obs
     monkeypatch.setattr(google.web, "invoke", after_launch)
+    if change == "dirty":
+        assert cli(*args, rc=10)["validated"]
+        assert len((tmp_path / "sends").read_text().splitlines()) == 1
+        return
     info = cli(*args, rc=20)
     assert info["late"] and info["sent"] == "unknown"
     assert info["follow_up"] == [{"index": 0, "severity": "P1"}]
@@ -1576,8 +1584,8 @@ def test_interrupt_then_changed_head_still_recovers_without_resending(repo, cli,
         with pytest.raises(KeyboardInterrupt):
             cli(*args)
     git(repo.repo_root, "commit", "--allow-empty", "-qm", "moved")
-    info = cli("recover", rc=20)
-    assert info["late"] and info["follow_up"] == [{"index": 0, "severity": "P1"}]
+    info = cli("recover", rc=10)
+    assert info["reviewed_sha"] == git(repo.repo_root, "rev-parse", "HEAD~")
     assert not info["recoverable"]
     assert len((tmp_path / "sends").read_text().splitlines()) == 1
 
@@ -1691,8 +1699,7 @@ def test_ticket_kind_and_head_checked_before_admission(repo, cli, tmp_path, caps
     q = Queue(home())
     series = str(repo.review_dir)
     for key in (ticket, q.register(series, "obsolete")):
-        args, _ = ready(repo, cli, tmp_path, "--queue-ticket", key)
-        assert cli(*args, rc=20)["gemini"] == "stale"
+        assert cli("--preview", "--queue-ticket", key, rc=20)["error"] in ("wrong_kind", "worktree_changed")
         assert "acquired_at" not in q.status(key, series)
     key = q.register(series, head)
     args, _ = ready(repo, cli, tmp_path, "--queue-ticket", key)
@@ -1888,3 +1895,63 @@ def test_snapshot_limit_aggregate(delta):
     else:
         check_size(files)
         check_size(dict.fromkeys(range(256 + delta), b"x"))
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+@pytest.mark.parametrize("ticket", [False, True])
+def test_snapshot_pin_real_contract(repo, cli, tmp_path, kind, ticket):
+    from review_run.review_queue import Queue, home
+    from hashlib import sha256
+
+    root = repo.repo_root
+    head = git(root, "rev-parse", "HEAD")
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    elif kind == "quality-gate":
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+        campaign = json.loads(repo.campaign_path.read_bytes())
+        doc = root / "doc.md"
+        campaign["authority_paths"] = [dict(path=str(doc), sha256=sha256(doc.read_bytes()).hexdigest())]
+        repo.campaign_path.write_text(json.dumps(campaign))
+    options = ["--expected-sha", head]
+    if ticket:
+        options += ["--queue-ticket", Queue(home()).register(str(repo.review_dir), head, kind=kind)]
+    args, manifest = ready(repo, cli, tmp_path, *options, fail=ticket)
+    git(root, "switch", "-qc", "moved")
+    (root / "doc.md").unlink()
+    git(root, "commit", "-qam", "move")
+    (root / "staged").touch()
+    git(root, "add", "staged")
+    info = cli(*args, rc=10 if ticket else 0)
+    assert info["reviewed_sha"] == head
+    for path in manifest["candidate"]["outputs"] + [repo.review_dir / "latest.meta.json"]:
+        assert json.loads(Path(path).read_bytes())["reviewed_sha"] == head
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("case", ["mode", "content", "link", "unknown", "note", "control", "index"])
+def test_snapshot_pin_substitution(repo, cli, tmp_path, case):
+    args, m = ready(repo, cli, tmp_path)
+    path = Path(m["files"][0]["path"])
+    if case in ("mode", "content"):
+        path.chmod(0o600)
+        if case == "content":
+            path.write_text("tampered")
+            path.chmod(0o400)
+    elif case == "link":
+        os.link(path, tmp_path / "other")
+    elif case == "unknown":
+        path.parent.chmod(0o700)
+        (path.parent / "extra").touch()
+        path.parent.chmod(0o500)
+    elif case == "note":
+        (repo.review_dir / "review-response.md").touch()
+    elif case == "control":
+        repo.packet_path.write_text("{}")
+    else:
+        (path.parent.parent / "index.json").unlink()
+    assert cli(*args, rc=20)["gemini"] == "stale"
+    assert not (tmp_path / "calls").exists()
+    assert not (repo.review_dir / "latest.meta.json").exists()

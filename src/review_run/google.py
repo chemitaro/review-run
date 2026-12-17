@@ -64,7 +64,7 @@ def prior(cfg, state, data):
     require(meta["round"] == n and row["phase"] == "committed", "invalid_prior", 20)
     if cfg.kind == "quality-gate":
         with tempfile.TemporaryDirectory(dir=cfg.review_dir) as tmp:
-            ctx = prepare_prior_context(cfg, meta, True, data.source, data.fixed["tree"]["head"], Path(tmp))
+            ctx = prepare_prior_context(cfg, meta, True, validation_campaign(data), data.fixed["tree"]["head"], Path(tmp))
             require(ctx.sha256 == row["hashes"][0], "invalid_prior", 20)
             return dict(
                 round=n,
@@ -285,7 +285,45 @@ def prepare(cfg, series, ticket=None):
         return result
 
 
-def prepare_input(cfg, series, ticket, owner=None):
+def load_snapshot(cfg, state):
+    token = cfg.approve_input
+    with snapshot.allocations(review_queue.home()) as entries:
+        matches = [e for e in entries.values() if e.get("token") == token]
+    require(len(matches) == 1, "stale_preview", 20)
+    entry = matches[0]
+    require(entry["series"] == state["uuid"] and entry["review_dir"] == str(cfg.review_dir)
+            and entry["repo"] == str(cfg.repo_root) and entry["state"] == "sealed"
+            and time.time() < entry["created"] + 86400, "stale_preview", 20)
+    parent = cfg.review_dir / "previews" / entry["id"]
+    manifest = snapshot.verify(parent, token)
+    with snapshot.folder(parent, mode=0o700) as fd:
+        index = strict(snapshot.get(fd, "index.json"))
+    require(index == dict(token=token, generation=digest(encode(state)), ticket=cfg.queue_ticket)
+            and manifest["series"] == state["uuid"], "stale_preview", 20)
+    fixed = manifest["fixed"]
+    require(cfg.kind == fixed["kind"] and cfg.expected_sha in (None, fixed["tree"]["head"]),
+            "binding_mismatch", 20)
+    check_controls(cfg, fixed, cfg.no_response_note)
+    check_comparisons(cfg, state, fixed)
+    binding = fixed["bindings"]["spec_binding_source"]
+    require(str(cfg.campaign_path or cfg.packet_path) == binding["path"], "binding_mismatch", 20)
+    source = web.read_strict_json(Path(binding["path"]), binding["type"])
+    require(source.sha256 == binding["sha256"], "control_changed", 20)
+    return web.Inputs(source, fixed, {}, ""), manifest
+
+
+def validation_campaign(data):
+    changes = data.fixed.get("authority_map", {})
+    if not changes:
+        return data.source
+    obj = data.source.obj.copy()
+    obj["authority_paths"] = [changes.get(a["path"], a) if isinstance(a, dict) else a
+                              for a in obj["authority_paths"]]
+    raw = encode(obj)
+    return web.LoadedInput("campaign", data.source.path, raw, raw.decode(), obj, digest(raw))
+
+
+def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
     state = series.state
     require(not state or not state["pending"], "recover_required", 20)
     require(cfg.preview != (cfg.approve_input is not None), "preview_or_approval_required")
@@ -295,9 +333,19 @@ def prepare_input(cfg, series, ticket, owner=None):
             previous.append(state["rounds"][state["latest"] - 1]["head"])
         if state["answered_sha"]:
             previous.append(state["answered_sha"])
-    data = web.collect(cfg, previous)
-    if state and cfg.kind == "spec":
-        compare_canonical(cfg, state, data)
+    if cfg.preview:
+        data = web.collect(cfg, previous)
+        if state and cfg.kind == "spec":
+            compare_canonical(cfg, state, data)
+        if cfg.campaign_path:
+            data.fixed["authority_map"] = {
+                item["path"]: str(Path(item["real_path"]).relative_to(cfg.repo_root))
+                for item in data.fixed["bindings"]["spec_bindings"]
+                if "canonical_head" not in item and Path(item["path"]).is_absolute()
+            }
+    else:
+        require(state, "stale_preview", 20)
+        data, manifest = load_snapshot(cfg, state)
     fixed = data.fixed
     identity = dict(
         kind=cfg.kind,
@@ -336,6 +384,8 @@ def prepare_input(cfg, series, ticket, owner=None):
         previous=previous,
         generation=digest(encode(state)),
         arguments=cfg.google_arguments,
+        ticket=cfg.queue_ticket,
+        contract_dir=str(cfg.contract_dir),
         expected_sha=cfg.expected_sha,
         model="neon",
         resume=cfg.resume_target,
@@ -347,13 +397,17 @@ def prepare_input(cfg, series, ticket, owner=None):
     )
     snapshots = {}
     if cfg.campaign_path:
-        snapshots["campaign.json"] = data.source.raw
+        snapshots["campaign.json"] = validation_campaign(data).raw
     if state["latest"]:
         prev = state["rounds"][state["latest"] - 1]
         snapshots["prior.json"] = verified(Path(prev["outputs"][0]), prev["hashes"][0])
     if cfg.preview:
         return web.preview(cfg, data, candidate, owner=owner, snapshots=snapshots)
-    manifest = web.approve(cfg, data, candidate, cfg.approve_input)
+    require(encode(manifest["candidate"]) == encode(candidate)
+            and manifest["snapshots"] == {k: digest(v) for k, v in snapshots.items()},
+            "stale_preview", 20)
+    if inspect_only:
+        return candidate
     prompt = verified(Path(manifest["prompt"]), manifest["prompt_hash"]).decode()
     row = dict(
         candidate,
@@ -716,54 +770,56 @@ def rollback_publication(cfg, series, row):
     sync_dir(series.path)
 
 
+def check_comparisons(cfg, state, fixed):
+    for name in fixed.get("canonical_comparisons", {}):
+        n = int(re.fullmatch(r"canonical-round-(\d+)\.json", name)[1])
+        old = state["rounds"][n - 1]
+        snapshot.verify(directory(old).parent, old["token"])
+
+
+def check_controls(cfg, fixed, no_note):
+    root = cfg.repo_root
+    web.checked_review_dir(root, cfg.review_dir)
+    for sha in {fixed["tree"]["head"], *(r[0] for r in fixed["ranges"])}:
+        require(web.git(root, "cat-file", "-t", sha) == b"commit\n", "missing_commit", 20)
+    for path, h in fixed["contracts"].items():
+        verified(Path(path), h)
+    source = fixed["bindings"]["spec_binding_source"]
+    verified(web.control_file(root, source["path"], 20), source["sha256"])
+    note = fixed["response_note"]
+    if note:
+        verified(web.control_file(root, note["path"], 20), note["sha256"])
+    elif not no_note:
+        require(not os.path.lexists(cfg.review_dir / "review-response.md"), "note_changed", 20)
+    canonical = [b for b in fixed["bindings"]["spec_bindings"] if "canonical_head" in b]
+    comparisons = fixed.get("canonical_comparisons", {})
+    if canonical or comparisons:
+        catalog = web.Canonical.registered(root)
+        for comparison in comparisons.values():
+            require(catalog.head == comparison["head"], "catalog_changed", 20)
+        for doc in canonical:
+            require(catalog.head == doc["canonical_head"], "catalog_changed", 20)
+            verified(catalog.document(doc["real_path"]), doc["sha256"])
+
+
 def guard(cfg, series, row, *, recovering=False):
     m = row["manifest"]
-    fixed = m["fixed"]
     try:
-        try:
-            require(web.fingerprint(cfg) == fixed["tree"], "worktree_changed", 20)
-        except Stop as exc:
-            if not recovering or not row.get("queue_ticket") or str(exc) != "worktree_changed":
-                raise
-            # Only read the old request. Never publish it against the moved worktree.
-            row["rejected"] = "worktree_changed"
-            series.save()
-        verified(local(cfg.repo_root, directory(row) / "manifest.json"), row["token"])
-        verified(local(cfg.repo_root, m["prompt"]), m["prompt_hash"])
-        for item in m["files"]:
-            verified(local(cfg.repo_root, item["path"]), item["sha256"])
-        for name, h in row["snapshots"].items():
-            verified(directory(row) / name, h)
-        for path, h in fixed["contracts"].items():
-            verified(Path(path), h)
-        source = fixed["bindings"]["spec_binding_source"]
-        verified(web.control_file(cfg.repo_root, source["path"], 20), source["sha256"])
-        if fixed["response_note"]:
-            web.control_file(cfg.repo_root, fixed["response_note"]["path"], 20)
-        patches = {r[2] for r in fixed["ranges"]}
-        canonical = {
-            b["real_path"]: b["canonical_head"]
-            for b in fixed["bindings"]["spec_bindings"]
-            if "canonical_head" in b
-        }
-        comparisons = fixed.get("canonical_comparisons", {})
-        catalog = web.Canonical.registered(cfg.repo_root) if canonical or comparisons else None
-        for comparison in comparisons.values():
-            require(catalog.head == comparison["head"])
-        for path, h in fixed["sources"].items():
-            if path in canonical:
-                require(catalog.head == canonical[path])
-                verified(catalog.document(path), h)
-            elif path not in patches and not (recovering and row.get("rejected")):
-                verified(local(cfg.repo_root, path), h)
-        if not fixed["response_note"] and not row["no_note"]:
-            require(not os.path.lexists(series.path / "review-response.md"))
+        require(directory(row).parent.parent == series.path / "previews" and
+                encode(snapshot.verify(directory(row).parent, row["token"])) == encode(m) and
+                m["series"] == series.state["uuid"] and row["req"] == request_id(series.state, row["n"])
+                and all(encode(row[k]) == encode(v) for k, v in m["candidate"].items())
+                and row["snapshots"] == m["snapshots"], "reservation_changed", 20)
+        prompt = verified(Path(m["prompt"]), m["prompt_hash"]).decode()
+        require(web.request_hash(prompt, row["conv"], row["turn"]) == row["request_hash"]
+                and ("answer" not in row or digest(row["answer"].encode()) == row["answer_hash"]),
+                "request_changed", 20)
+        check_controls(cfg, m["fixed"], row["no_note"])
+        check_comparisons(cfg, series.state, m["fixed"])
         if row["prior"]["round"]:
             artifacts(cfg, series.state["rounds"][row["prior"]["round"] - 1], latest=row["phase"] != "publishing")
-    except (Stop, OSError, ValueError, KeyError, TypeError, BindingError) as exc:
-        reason = "worktree_digest_unavailable" if str(exc) == "worktree_digest_unavailable" else "worktree_changed"
-        if not row.get("rejected") or reason == "worktree_changed":
-            row["rejected"] = reason
+    except (Stop, OSError, ValueError, KeyError, TypeError, BindingError):
+        row["rejected"] = "worktree_changed"
         series.save()
         raise Stop(row["rejected"]) from None
     if row.get("rejected") and row["phase"] != "reserved":
@@ -818,8 +874,7 @@ def advance(cfg, series, start=False, abandon=None, reason=None):
     if not series.state["pending"]:
         return summary(cfg, series, row)
     try:
-        if not (start and row.get("queue_ticket")):
-            guard(cfg, series, row, recovering=not start and row["phase"] == "reserved")
+        guard(cfg, series, row, recovering=not start and row["phase"] == "reserved")
         if row["phase"] == "reserved" and not start:
             result = recover(cfg, series, row, abandon, reason)
             if result:
@@ -895,13 +950,18 @@ def queued_approval(cfg, series):
     require(series.state and not series.state["pending"], "recover_required", 20)
     queue = review_queue.Queue(review_queue.home())
     path = str(series.path)
-    key = cfg.queue_ticket or queue.register(path, cfg.expected_sha, kind=cfg.kind)
+    key = cfg.queue_ticket
     row = None
     try:
-        if cfg.queue_ticket:
-            head = web.worktree_head(cfg.repo_root)
-            require(head and cfg.expected_sha in (None, head), "worktree_changed", 20)
+        if key:
+            item = queue.status(key, path)
+            require(item["phase"] == "waiting" and not item.get("recovery") and not item.get("browser"),
+                    item.get("outcome", "not_waiting"), 20)
+        head = prepare_input(cfg, series, key, inspect_only=True)["head"]
+        if key:
             queue.bind_review(key, path, head, cfg.kind)
+        else:
+            key = queue.register(path, head, kind=cfg.kind)
         item = queue.wait(key, path)
         row = prepare(cfg, series, key)
         require(not item["head"] or item["head"] == row["head"], "worktree_changed", 20)
@@ -912,10 +972,22 @@ def queued_approval(cfg, series):
             row["sent"] = "not_sent"
             failed(cfg, series, row, "stale", "not_sent")
         if not isinstance(exc, ERROR_TYPES):
-            queue.close(key, path)
+            if key:
+                queue.close(key, path)
             raise
-        result = queue.close(key, path, "stale")
+        result = {"gemini": "stale"}
+        if key:
+            item = queue.status(key, path)
+            if item["phase"] in ("waiting", "held", "done") and not item.get("recovery") and not item.get("browser"):
+                result = queue.close(key, path, "stale")
         rc, info = error_result(exc, True)
+        if result["gemini"] == "stale":
+            root = local(cfg.repo_root, series.path / "failed-runs", 20)
+            root.mkdir(exist_ok=True)
+            failure = root / f"stale-{uuid.uuid4().hex}.json"
+            write(failure, encode(dict(reason="stale", detail=info["error"], token=cfg.approve_input,
+                                       ticket=key, time=time.time())))
+            info["failed_run"] = str(failure)
         return rc, dict(info, ticket=key, gemini=result["gemini"])
     return queued_result(queue, series, row, advance(cfg, series, start=True))
 
