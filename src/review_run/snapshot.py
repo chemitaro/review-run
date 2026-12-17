@@ -120,3 +120,113 @@ def verify(parent, token):
         for name, expected in hashes.items():
             require(digest(get(src, name)) == expected, "input_changed", 20)
         return m
+
+
+MIB = 1024**2
+RESERVE = 20 * MIB
+
+
+@contextmanager
+def allocations(home):
+    import fcntl
+    import secrets
+
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with folder(home) as fd:
+        lock = os.open("snapshot.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        with os.fdopen(lock, "r+"):
+            check(lock, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                raw = get(fd, "snapshots.json")
+            except FileNotFoundError:
+                raw = b"{}"
+            entries = strict(raw)
+            yield entries
+            data = encode(entries)
+            if data != raw:
+                tmp = ".alloc-" + secrets.token_hex(16)
+                try:
+                    put(fd, tmp, data)
+                    os.replace(tmp, "snapshots.json", src_dir_fd=fd, dst_dir_fd=fd)
+                    os.fsync(fd)
+                finally:
+                    try:
+                        os.unlink(tmp, dir_fd=fd)
+                    except FileNotFoundError:
+                        pass
+
+
+def reserve(cfg, series, home):
+    import secrets
+    import shutil
+    import time
+
+    device = cfg.review_dir.stat().st_dev
+    with allocations(home) as entries:
+        rows = list(entries.values())
+        require(len(rows) < 32 and sum(e["series"] == series for e in rows) < 4 and
+                sum(e["state"] == "building" for e in rows) < 4, "snapshot_busy", 20)
+        held = sum(RESERVE - e.get("bytes", 0) for e in rows if e["device"] == device)
+        require(shutil.disk_usage(cfg.review_dir).free >= 1024 * MIB + held + RESERVE, "snapshot_space", 20)
+        while True:
+            key = secrets.token_hex(16)
+            if key not in entries and not os.path.lexists(cfg.review_dir / "previews" / key):
+                break
+        entries[key] = dict(id=key, version=1, series=series, repo=str(cfg.repo_root),
+                            review_dir=str(cfg.review_dir), device=device, created=time.time(), state="building")
+        return entries[key].copy()
+
+
+def remove_input(parent, owner, *, partial=False):
+    with folder(parent, mode=0o700) as fd:
+        require(strict(get(fd, "owner.json")) == owner, "snapshot_owner", 20)
+        names = set(os.listdir(fd)) & {"building", "input", "deleting"}
+        if not names:
+            return
+        require(len(names) == 1, "snapshot_contents", 20)
+        name = names.pop()
+        with folder(name, fd) as src:
+            mode = stat.S_IMODE(os.fstat(src).st_mode)
+            require(mode == 0o500 or (mode == 0o700 and name != "input"), "snapshot_permissions", 20)
+            check(src, mode, directory=True)
+            files = os.listdir(src)
+            for file in files:
+                require(file in {"prompt.md", "manifest.json", "campaign.json", "prior.json"} or
+                        re.fullmatch(r"read-[0-9]{1,3}\.txt", file), "snapshot_contents", 20)
+                get(src, file)
+            if name != "deleting":
+                move(fd, name, "deleting")
+            os.fchmod(src, 0o700)
+            for file in files:
+                os.unlink(file, dir_fd=src)
+            os.fsync(src)
+        os.rmdir("deleting", dir_fd=fd)
+        os.fsync(fd)
+
+
+@contextmanager
+def allocation(cfg, series):
+    from .review_queue import home
+    from .backends.gemini_web import Stop
+
+    try:
+        location = home()
+        owner = reserve(cfg, series, location)
+        key = owner["id"]
+        parent = cfg.review_dir / "previews" / key
+        result = {}
+        try:
+            yield owner, result
+            with allocations(location) as entries:
+                require(entries[key] == owner, "snapshot_owner", 20)
+                entries[key].update(state="sealed", **result)
+        except BaseException:
+            if os.path.lexists(parent):
+                remove_input(parent, owner, partial=True)
+            with allocations(location) as entries:
+                if entries.get(key) == owner:
+                    del entries[key]
+            raise
+    except OSError:
+        raise Stop("snapshot_io") from None

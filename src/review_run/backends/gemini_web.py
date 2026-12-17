@@ -63,10 +63,19 @@ def strict(raw, line=False):
 
 
 def git(root, *args):
-    p = subprocess.run(["git", "--literal-pathspecs", *args], cwd=root, capture_output=True,
-                       env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1"))
-    require(p.returncode == 0, "git_input_unavailable", 20)
-    return p.stdout
+    with subprocess.Popen(["git", "--literal-pathspecs", *args], cwd=root, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,
+                          env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")) as child:
+        buf = bytearray()
+        try:
+            while chunk := child.stdout.read(65536):
+                require(len(buf) + len(chunk) <= 4 * 1024**2, "snapshot_limit", 20)
+                buf.extend(chunk)
+        except BaseException:
+            child.kill()
+            raise
+        require(child.wait() == 0, "git_input_unavailable", 20)
+        return bytes(buf)
 
 
 SECRET = (
@@ -178,12 +187,14 @@ def read_git_blob(root, head, name):
     mode, kind, oid = info.split()
     require(mode in (b"100644", b"100755") and kind == b"blob" and path == os.fsencode(name),
             "unsafe_change", 20)
+    require(int(git(root, "cat-file", "-s", oid.decode())) <= 4 * 1024**2, "snapshot_limit", 20)
     return oid.decode(), git(root, "cat-file", "blob", oid.decode())
 
 
 def collect_documents(cfg, refs, head):
     root = cfg.repo_root
     catalog = None
+    require(len(refs) <= 256, "snapshot_limit", 20)
     files, docs = {}, []
     for ref in refs:
         path = root / ref.path
@@ -208,6 +219,7 @@ def collect_documents(cfg, refs, head):
         docs.append(BoundDoc(ref, path, "sha256" if ref.sha256 else "commit",
                              raw, digest(raw), oid, ""))
         files[name] = raw
+        check_size(files)
     return docs, files, catalog
 
 
@@ -261,6 +273,15 @@ class Inputs:
     instructions: str
 
 
+def check_size(files):
+    require(len(files) <= 256 and sum(map(len, files.values())) <= 16 * 1024**2, "snapshot_limit", 20)
+
+
+def bounded(path):
+    require(path.is_file() and path.stat().st_size <= 4 * 1024**2, "snapshot_limit", 20)
+    return path
+
+
 def collect(cfg, previous=()):
     from ..runner import load_active_perspectives, load_prompt_file
 
@@ -280,7 +301,7 @@ def collect(cfg, previous=()):
     gate = cfg.kind == "quality-gate"
     require((cfg.packet_path is None) == gate and (cfg.campaign_path is not None) == gate)
     source = read_strict_json(
-        control_file(root, cfg.campaign_path or cfg.packet_path), "campaign" if gate else "packet"
+        bounded(control_file(root, cfg.campaign_path or cfg.packet_path)), "campaign" if gate else "packet"
     )
     obj = source.obj
     require(isinstance(obj.get("objective"), str) and obj["objective"].strip())
@@ -313,6 +334,7 @@ def collect(cfg, previous=()):
     target = {k: digest(v) for k, v in files.items()}
     ranges = []
     patches = set()
+    changed = 0
     for i, start in enumerate(dict.fromkeys(x for x in (base, *previous) if x)):
         git(root, "merge-base", "--is-ancestor", start, head)
         flags = [
@@ -325,6 +347,8 @@ def collect(cfg, previous=()):
         ]
         changes = git(root, *flags, "--name-status", "-z", start, head, "--").decode().split("\0")[:-1]
         names = changes[1::2]
+        changed += len(names)
+        require(changed <= 512, "snapshot_limit", 20)
         for status, name in zip(changes[::2], names, strict=True):
             require(name not in patches, "ambiguous_patch", 20)
             path = local(root, name, 20)
@@ -337,6 +361,7 @@ def collect(cfg, previous=()):
             if blob:
                 require(path.is_file() and path.read_bytes() == blob[1], "worktree_changed", 20)
                 files[name] = blob[1]
+                check_size(files)
             if start == base:
                 target[name] = digest(blob[1]) if blob else None
         label = f"diff-{i}.patch" if i else "diff.patch"
@@ -344,6 +369,7 @@ def collect(cfg, previous=()):
         files[label] = git(root, *flags, start, head, "--", *names) if names else b"Empty diff\n"
         text_only(files[label], 20)
         require(not re.search(rb"^Binary files .* differ$", files[label], re.M), "unsafe_change", 20)
+        check_size(files)
         patches.add(label)
         ranges.append([start, head, label])
     note = cfg.response_note
@@ -355,7 +381,7 @@ def collect(cfg, previous=()):
         path = control_file(root, note)
         require(path.is_file() and str(path.relative_to(root)) not in patches, "invalid_response_note")
         require(path != source.path and str(path.relative_to(root)) not in files, "duplicate_control", 20)
-        raw = path.read_bytes()
+        raw = bounded(path).read_bytes()
         text_only(raw, 64)
         files[str(path.relative_to(root))] = raw
         note_info = dict(path=str(path), sha256=digest(raw), source="explicit" if cfg.response_note else "auto")
@@ -425,12 +451,12 @@ def write(path, raw):
         os.fsync(stream.fileno())
 
 
-def preview(cfg, data, candidate, *, series=None, snapshots=None):
+def preview(cfg, data, candidate, *, owner=None, snapshots=None):
     from .. import snapshot
 
-    uid = series or secrets.token_hex(16)
-    parent = local(cfg.repo_root, cfg.review_dir / "previews" / secrets.token_hex(16))
-    owner = dict(version=1, series=uid, id=parent.name, created=time.time())
+    owner = owner or dict(version=1, series=secrets.token_hex(16), id=secrets.token_hex(16), created=time.time())
+    uid = owner["series"]
+    parent = local(cfg.repo_root, cfg.review_dir / "previews" / owner["id"])
     with snapshot.building(parent, owner) as (fd, dest):
         result = seal(cfg, data, candidate, parent / "input", dest, uid, snapshots or {})
         require(fingerprint(cfg) == data.fixed["tree"], "worktree_changed", 20)
@@ -447,17 +473,27 @@ def preview(cfg, data, candidate, *, series=None, snapshots=None):
 
 
 def seal(cfg, data, candidate, directory, fd, uid, snapshots):
-    from ..snapshot import put
+    from ..snapshot import put, MIB
+
+    total = 0
+
+    def emit(name, raw):
+        nonlocal total
+        total += len(raw)
+        require(len(raw) <= 4 * MIB and total <= 16 * MIB, "snapshot_limit", 20)
+        put(fd, name, raw)
+
+    require(len(data.files) <= 256, "snapshot_limit", 20)
 
     for name, raw in snapshots.items():
-        put(fd, name, raw)
+        emit(name, raw)
     entries = []
     for i, (name, raw) in enumerate(data.files.items()):
         path = directory / f"read-{i}.txt"
         first, last = secrets.token_hex(16), secrets.token_hex(16)
         body = first.encode() + b"\n" + raw + b"\n" + last.encode()
         text_only(raw, 20)
-        put(fd, path.name, body)
+        emit(path.name, body)
         entries.append(dict(id=i, source=name, role="change", path=str(path), sha256=digest(body)))
     bindings = data.fixed["bindings"]["spec_bindings"]
     for entry, doc in zip(entries, bindings):
@@ -483,14 +519,14 @@ def seal(cfg, data, candidate, directory, fd, uid, snapshots):
         .encode()
     )
     text_only(body, 20)
-    put(fd, prompt.name, body)
+    emit(prompt.name, body)
     manifest = directory / "manifest.json"
     raw = encode(
         dict(version=1, series=uid, snapshots={k: digest(v) for k, v in snapshots.items()},
              fixed=data.fixed, candidate=candidate, files=entries, prompt=str(prompt), prompt_hash=digest(body))
     )
-    put(fd, manifest.name, raw)
-    return dict(validated=False, sha256=digest(raw), manifest=str(manifest), prompt=str(prompt), files=entries)
+    emit(manifest.name, raw)
+    return dict(validated=False, bytes=total, sha256=digest(raw), manifest=str(manifest), prompt=str(prompt), files=entries)
 
 
 PROMPT = """@Desktop Commander で一覧の写しだけを毎回全て読む。{guidance}差分、変更ファイル、回答メモも読み直す。

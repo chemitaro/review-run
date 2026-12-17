@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import review_queue
+from . import review_queue, snapshot
 from .backends import gemini_web as web
 from .backends.gemini_web import (
     Stop,
@@ -150,8 +150,7 @@ class Series:
         self.check()
         replace(self.path / "state.json", encode(dict(self.state, checksum=digest(encode(self.state)))))
 
-    def initialize(self, identity):
-        uid = uuid.uuid4().hex
+    def initialize(self, identity, uid):
         write(self.path / "series", uid.encode())
         sync_dir(self.path)
         self.state = dict(
@@ -277,6 +276,16 @@ def compare_canonical(cfg, state, data):
 
 
 def prepare(cfg, series, ticket=None):
+    if not cfg.preview:
+        return prepare_input(cfg, series, ticket)
+    uid = series.state["uuid"] if series.state else uuid.uuid4().hex
+    with snapshot.allocation(cfg, uid) as (owner, summary):
+        result = prepare_input(cfg, series, ticket, owner)
+        summary.update(token=result["sha256"], bytes=result["bytes"])
+        return result
+
+
+def prepare_input(cfg, series, ticket, owner=None):
     state = series.state
     require(not state or not state["pending"], "recover_required", 20)
     require(cfg.preview != (cfg.approve_input is not None), "preview_or_approval_required")
@@ -301,7 +310,7 @@ def prepare(cfg, series, ticket=None):
     )
     if not state:
         require(cfg.preview and cfg.resume_target is None, "new_series_requires_preview")
-        series.initialize(identity)
+        series.initialize(identity, owner["series"])
         state = series.state
     require(state["identity"] == identity, "different_series")
     require(
@@ -343,7 +352,7 @@ def prepare(cfg, series, ticket=None):
         prev = state["rounds"][state["latest"] - 1]
         snapshots["prior.json"] = verified(Path(prev["outputs"][0]), prev["hashes"][0])
     if cfg.preview:
-        return web.preview(cfg, data, candidate, series=state["uuid"], snapshots=snapshots)
+        return web.preview(cfg, data, candidate, owner=owner, snapshots=snapshots)
     manifest = web.approve(cfg, data, candidate, cfg.approve_input)
     prompt = verified(Path(manifest["prompt"]), manifest["prompt_hash"]).decode()
     row = dict(

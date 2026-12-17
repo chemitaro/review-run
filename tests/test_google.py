@@ -1805,3 +1805,86 @@ def test_snapshot_input_sealed(repo, cli, kind):
         assert file.stat().st_mode & 0o777 == 0o400 and file.stat().st_nlink == 1
     assert (path.parent / "campaign.json").exists() == (kind == "quality-gate")
     assert all(Path(f["path"]).parent == path.parent for f in manifest["files"])
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_snapshot_limit_file(repo, cli, delta):
+    doc = repo.repo_root / "doc.md"
+    doc.write_bytes(b"a" * (4 * 1024**2 - 66 + delta))
+    git(repo.repo_root, "commit", "-qam", "size")
+    info = cli("--preview", rc=20 if delta > 0 else 0)
+    if delta > 0:
+        assert info["error"] == "snapshot_limit"
+    else:
+        assert Path(info["files"][0]["path"]).stat().st_size == 4 * 1024**2 + delta
+
+
+def test_snapshot_limit_slots(repo, cli, tmp_path):
+    for _ in range(4):
+        cli("--preview")
+    assert cli("--preview", rc=20)["error"] == "snapshot_busy"
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_snapshot_limit_space(repo, cli, monkeypatch, delta):
+    import shutil
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=1044 * 1024**2 + delta))
+    result = cli("--preview", rc=20 if delta < 0 else 0)
+    if delta < 0:
+        assert result["error"] == "snapshot_space"
+
+
+def test_snapshot_limit_enospc(repo, cli, tmp_path, monkeypatch):
+    import errno
+    from review_run import snapshot
+
+    put = snapshot.put
+
+    def full(fd, name, raw):
+        put(fd, name, raw)
+        if name == "prompt.md":
+            raise OSError(errno.ENOSPC, "full")
+
+    monkeypatch.setattr(snapshot, "put", full)
+    assert cli("--preview", rc=20)["error"] == "snapshot_io"
+    assert not list(repo.review_dir.rglob("read-*.txt"))
+    assert not json.loads((tmp_path / "u1/snapshots.json").read_bytes())
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_limit_parallel(repo, tmp_path):
+    from review_run import snapshot
+    from review_run.backends.gemini_web import Stop
+
+    home = tmp_path / "u1"
+    for n in range(4):
+        snapshot.reserve(repo, str(n), home)
+    with pytest.raises(Stop, match="snapshot_busy"):
+        snapshot.reserve(repo, "fifth", home)
+    for n in range(4, 32):
+        with snapshot.allocations(home) as entries:
+            for row in entries.values():
+                row["state"] = "sealed"
+        snapshot.reserve(repo, str(n), home)
+    with pytest.raises(Stop, match="snapshot_busy"):
+        snapshot.reserve(repo, "last", home)
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_snapshot_limit_aggregate(delta):
+    from review_run.backends.gemini_web import check_size, Stop
+
+    part = b"x" * (4 * 1024**2)
+    files = dict.fromkeys(range(3), part)
+    files[3] = b"y" * (len(part) + delta)
+    if delta > 0:
+        with pytest.raises(Stop, match="snapshot_limit"):
+            check_size(files)
+        with pytest.raises(Stop, match="snapshot_limit"):
+            check_size(dict.fromkeys(range(257), b"x"))
+    else:
+        check_size(files)
+        check_size(dict.fromkeys(range(256 + delta), b"x"))
