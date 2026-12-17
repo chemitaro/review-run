@@ -508,7 +508,7 @@ def invoke(row, op):
     env["GEMINI_WEB_CLI_HOME"] = row["home"]
     try:
         if op in ("run", "recover") and row.get("queue_ticket"):
-            from ..review_queue import Queue
+            from ..review_queue import Queue, lease_stats
             queue = Queue(row["home"])
             # Close and process creation have a total order. Never hold the queue during the answer.
             with queue.edit() as state:
@@ -517,6 +517,9 @@ def invoke(row, op):
                         and item["pid"] == os.getpid(), "not_owner", 20)
                 if op == "run":
                     require(not item.get("closed") and queue.clock() < item["deadline"], "queue_closed", 20)
+                stats = lease_stats(item)
+                env.update(GEMINI_WEB_CLI_REVIEW="1", QUEUE_WAIT_MS=str(stats["wait_ms"]),
+                           QUEUE_ACTIVE=str(stats["active"]))
                 child = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 item["transport_pid"] = child.pid
             try:

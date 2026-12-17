@@ -20,6 +20,9 @@ args = sys.argv[1:]
 root = Path(__file__).parent
 with (root / "calls").open("a") as log:
     print(json.dumps(args), file=log)
+with (root / "queue-env").open("a") as log:
+    keys = ("GEMINI_WEB_CLI_REVIEW", "QUEUE_WAIT_MS", "QUEUE_ACTIVE")
+    print(json.dumps([os.getenv(k) for k in keys]), file=log)
 assert "ANTHROPIC_API_KEY" not in os.environ
 req = option("--request-id")
 record = Path(os.environ["GEMINI_WEB_CLI_HOME"]) / "requests" / sha(req.encode())[:16]
@@ -113,5 +116,7 @@ for key, val in control.items():
     dest[last] = val
 if fresh:
     saved.write_text(json.dumps(obj))
+if "warning" in obj:
+    print(json.dumps(dict(ev="warning", message=obj["warning"])), file=sys.stderr)
 print(json.dumps(obj))
 sys.exit(0 if args[0] == "status" else obj["code"])

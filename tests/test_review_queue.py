@@ -251,3 +251,178 @@ def test_legacy_orphan_yields_once_and_cannot_be_taken_over(tmp_path):
     events = [json.loads(line) for line in (tmp_path / "review-queue.jsonl").read_text().splitlines()]
     assert [e["event"] for e in events].count("orphaned") == 1
     assert [e["event"] for e in events].count("released") == 1
+
+
+def test_shared_limits_across_worktrees(tmp_path):
+    import os
+    import subprocess
+    from contextlib import ExitStack
+
+    script = """
+import sys
+from review_run.review_queue import Queue, home
+q = Queue(home(), clock=lambda: 100)
+series = sys.argv[1]
+ticket = q.register(series, 'sha')
+print('ready', flush=True)
+sys.stdin.readline()
+if q.claim(ticket, series):
+    print(q.status(ticket, series)['active'], flush=True)
+else:
+    print(0, flush=True)
+sys.stdin.readline()
+"""
+    for slots in (1, 3, 5, 10, 20, 21):
+        root = tmp_path / str(slots)
+        root.mkdir()
+        (root / "queue-limits.json").write_text(f'{{"slots":{slots},"starts_per_hour":100}}')
+        env = {**os.environ, "GEMINI_WEB_CLI_HOME": str(root),
+               "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        with ExitStack() as stack:
+            children = []
+            for i in range(slots + 1):
+                cwd = root / f"worktree-{i}"
+                cwd.mkdir()
+                children.append(stack.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", script, str(cwd)], cwd=cwd, env=env, text=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                )))
+            for child in children:
+                assert child.stdout.readline() == "ready\n"
+            for child in children:
+                print("claim", file=child.stdin, flush=True)
+            active = [int(child.stdout.readline()) for child in children]
+            assert sorted(active) == list(range(slots + 1))
+
+
+def test_sliding_hour_counts_released_future_and_closed_leases(tmp_path):
+    from review_run.review_queue import Queue
+
+    now = [100]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    path = tmp_path / "queue-limits.json"
+    path.write_text('{"slots":3,"starts_per_hour":2}')
+    first = q.register("one", "sha")
+    assert q.claim(first, "one")
+    q.finish(first, "one", "not_sent")
+    now[0] = 200
+    second = q.register("two", "sha")
+    assert q.claim(second, "two")
+    q.launch(second, "two", "request")
+    q.close(second, "two")
+    now[0] = 50
+    third = q.register("three", "sha")
+    assert not q.claim(third, "three")
+    q.close(third, "three")
+    now[0] = 3699
+    fourth = q.register("four", "sha")
+    assert not q.claim(fourth, "four")
+    now[0] += 1
+    path.write_text('{"slots":1,"starts_per_hour":2}')
+    assert not q.claim(fourth, "four")
+    path.write_text('{"slots":3,"starts_per_hour":2}')
+    assert q.claim(fourth, "four")
+    assert q.status(fourth, "four")["active"] == 2
+    assert q.status(first, "one")["acquired_at"] == 100
+
+
+def test_bad_limits_block_only_new_claims(tmp_path):
+    import pytest
+    from review_run.backends.gemini_web import Stop
+    from review_run.review_queue import Queue
+
+    queue = Queue(tmp_path, clock=lambda: 10)
+    first = queue.register("first", "sha")
+    assert queue.claim(first, "first")
+    path = tmp_path / "queue-limits.json"
+    path.write_text("{")
+    queue.finish(first, "first", "not_sent")
+    ticket = queue.register("next", "sha")
+    for raw in ("{", "{}", '{"slots":1,"slots":2,"starts_per_hour":1}',
+                '{"slots":true,"starts_per_hour":1}', '{"slots":1,"starts_per_hour":0}',
+                '{"slots":1.5,"starts_per_hour":2}', '{"slots":1,"starts_per_hour":9007199254740992}'):
+        path.write_text(raw)
+        with pytest.raises(Stop, match="invalid_queue_limits"):
+            queue.claim(ticket, "next")
+        assert queue.status(ticket, "next")["phase"] == "waiting"
+    path.unlink()
+    assert queue.claim(ticket, "next")
+
+
+def test_ready_waiters_use_priority_then_registration_order(tmp_path):
+    from review_run.review_queue import Queue
+
+    q = Queue(tmp_path, clock=lambda: 100)
+    (tmp_path / "queue-limits.json").write_text('{"slots":2,"starts_per_hour":20}')
+    running = [q.register("browser", None, browser="chat") for _ in range(2)]
+    for key in running:
+        assert q.claim(key, "browser")
+    waiting = {
+        "a": q.register("a", None, browser="chat"),
+        "b": q.register("b", None, browser="task"),
+        "recover": q.register("recover", "sha", kind="quality-gate", recovery=True),
+        "spec": q.register("spec", "sha", kind="spec"),
+        "g1": q.register("g1", "sha", kind="quality-gate"),
+        "g2": q.register("g2", "sha", kind="quality-gate"),
+    }
+    for series in reversed(waiting):
+        assert not q.claim(waiting[series], series)
+    for key in running:
+        q.finish(key, "browser", "browser_done")
+    for expected in ("g1", "g2", "spec", "a", "b", "recover"):
+        for series in reversed(waiting):
+            if series != expected:
+                assert not q.claim(waiting[series], series)
+        key = waiting.pop(expected)
+        assert q.claim(key, expected)
+        q.finish(key, expected, "not_sent")
+
+
+def test_each_unready_ticket_reserves_one_place_in_both_budgets(tmp_path):
+    from review_run.review_queue import Queue
+
+    q = Queue(tmp_path, clock=lambda: 10)
+    path = tmp_path / "queue-limits.json"
+    path.write_text('{"slots":3,"starts_per_hour":2}')
+    a, b, c = [q.register(name, "sha") for name in "abc"]
+    assert not q.claim(c, "c")
+    path.write_text('{"slots":3,"starts_per_hour":3}')
+    assert q.claim(c, "c")
+    assert q.status(c, "c")["active"] == 1
+    assert q.claim(b, "b")
+    assert q.claim(a, "a")
+
+
+def test_non_head_orphan_reclaimed_at_boundary_without_preempting_live_owner(tmp_path):
+    from review_run.review_queue import Queue
+
+    (tmp_path / "queue-limits.json").write_text('{"slots":2,"starts_per_hour":3}')
+    now = [0]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    live = q.register("live", "sha")
+    assert q.claim(live, "live")
+    q.launch(live, "live", "live-request")
+    orphan = dead_running(tmp_path)
+    now[0] = 1799
+    gate = q.register("gate", "sha", kind="quality-gate")
+    assert not q.claim(gate, "gate")
+    now[0] = 1800
+    assert q.claim(gate, "gate")
+    assert q.status(orphan, "first")["outcome"] == "orphaned"
+    assert q.status(live, "live")["phase"] == "running"
+    assert q.status(gate, "gate")["active"] == 2
+
+
+def test_legacy_reservation_promoted_at_approval(tmp_path):
+    from review_run.review_queue import Queue
+
+    q = Queue(tmp_path, clock=lambda: 10)
+    ordinary = q.register("spec", "sha", kind="spec")
+    gate = q.register("gate", "sha")
+    with q.edit() as state:
+        del state[gate]["kind"], state[gate]["recovery"]
+    q.bind_review(gate, "gate", "sha", "quality-gate")
+    assert not q.claim(ordinary, "spec")
+    assert q.claim(gate, "gate")
+    q.close(gate, "gate")
+    assert q.claim(ordinary, "spec")

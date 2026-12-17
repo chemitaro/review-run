@@ -1,4 +1,4 @@
-"""One browser FIFO. Serialize only short transitions, never waiting or transport."""
+"""Shared browser leases. Serialize only short transitions, never waiting or transport."""
 
 import fcntl
 import hashlib
@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backends.gemini_web import require, strict
+from .backends.gemini_web import Stop, require, strict
 
 
 def home():
@@ -70,7 +70,7 @@ ORPHAN_LIMIT = 1800
 
 
 def record_json(path):
-    # The FIFO lock is held: only bounded local metadata, no browser, subprocess or series lock.
+    # The queue lock is held: only bounded local metadata, no browser, subprocess or series lock.
     try:
         if path.resolve() != path:
             return {}
@@ -112,6 +112,37 @@ def reclaimable(home, item, now):
         return True
     # Old ledgers have only registration time. A missing record is never evidence of non-delivery.
     return now - item.get("launched", item["start"]) >= ORPHAN_LIMIT
+
+
+def limits(home):
+    path = home / "queue-limits.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return 1, None
+    except OSError:
+        raise Stop("invalid_queue_limits") from None
+    config = record_json(path.absolute())
+    values = config.get("slots"), config.get("starts_per_hour")
+    require(all(type(n) is int and 0 < n < 2**53 for n in values), "invalid_queue_limits", 20)
+    return values
+
+
+def occupied(state):
+    return sum(v["phase"] in ("held", "running") for v in state.values())
+
+
+def lease_stats(item):
+    if "handover_active" in item:
+        return dict(wait_ms=0, active=item["handover_active"])
+    wait = max(0, item["acquired_at"] - item["start"])
+    return dict(wait_ms=int(wait * 1000), active=item["active"])
+
+
+def priority(item):
+    if item.get("browser") or item.get("recovery"):
+        return 2
+    return 0 if item.get("kind") == "quality-gate" else 1
 
 
 class Queue:
@@ -164,7 +195,7 @@ class Queue:
                 except OSError:
                     print("review queue: metrics unavailable", file=sys.stderr)
 
-    def register(self, series, head, *, recovery=False, browser=None):
+    def register(self, series, head, *, kind=None, recovery=False, browser=None):
         key = str(uuid.uuid4())
         limit = int(os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800"))
         require(limit > 0, "invalid_queue_timeout")
@@ -173,6 +204,8 @@ class Queue:
             item = state[key] = dict(
                 id=str(uuid.uuid4()),
                 series=series,
+                kind=kind,
+                recovery=recovery,
                 head=head,
                 phase="waiting",
                 start=now,
@@ -189,6 +222,16 @@ class Queue:
     def lookup(state, key, series):
         require(key in state and state[key]["series"] == series, "wrong_series", 20)
         return state[key]
+
+    def bind_review(self, key, series, head, kind):
+        with self.edit() as state:
+            item = self.lookup(state, key, series)
+            if item["phase"] != "waiting":
+                return
+            require(not item.get("browser") and not item.get("recovery"), "wrong_request", 20)
+            require(item["head"] == head, "worktree_changed", 20)
+            require(item.get("kind") in (None, kind), "wrong_kind", 20)
+            item["kind"] = kind
 
     def notify(self, item):
         if not item.get("notified") and self.clock() - item["start"] >= 300:
@@ -209,15 +252,30 @@ class Queue:
             if item["phase"] != "waiting":
                 return False
             require(item.get("owner", self.owner) == self.owner, "not_owner", 20)
-            item.update(owner=self.owner, pid=os.getpid())
+            item.update(owner=self.owner, pid=os.getpid(), ready=True)
             self.notify(item)
-            head = next(v for v in state.values() if v["phase"] != "done")
-            if head["phase"] == "running" and reclaimable(self.home, head, self.clock()):
-                self.end(head, "orphaned")
-            if next(k for k, v in state.items() if v["phase"] != "done") != key:
+            now = self.clock()
+            for other in state.values():
+                if other["phase"] == "running" and reclaimable(self.home, other, now):
+                    self.end(other, "orphaned")
+            slots, hourly = limits(self.home)
+            active = occupied(state)
+            available = slots - active
+            if hourly is not None:
+                # Include future timestamps after a clock rollback, even for released leases.
+                starts = sum("acquired_at" in v and v["acquired_at"] > now - 3600 for v in state.values())
+                available = min(available, hourly - starts)
+            if available <= 0:
+                return False
+            waiting = [v for v in state.values() if v["phase"] == "waiting"]
+            # Stable sort keeps ledger insertion order. Each unready reservation
+            # occupies one candidate position but never consumes a start.
+            waiting.sort(key=priority)
+            candidate = next((v for v in waiting[:available] if v.get("ready")), None)
+            if candidate is not item:
                 return False
             self.event(item, "acquired")
-            item.update(phase="held")
+            item.update(phase="held", acquired_at=now, active=active + 1)
             return True
 
     def end(self, item, outcome):
@@ -273,7 +331,7 @@ class Queue:
         with self.edit() as state:
             item = self.lookup(state, key, series)
             require(item["phase"] == "running" and item["request"] == request, "wrong_request", 20)
-            item.update(owner=self.owner, pid=os.getpid())
+            item.update(owner=self.owner, pid=os.getpid(), handover_active=occupied(state))
 
     def wait(self, key, series):
         while not self.claim(key, series):
@@ -285,7 +343,7 @@ class Queue:
 
 def browser_lease(queue, request, kind):
     """Hold one lease over a private pipe for the lifetime of the browser operation."""
-    require(request and kind, "browser_arguments_required")
+    require(request and kind in ("task", "chat", "deep-research"), "browser_arguments_required")
     parent = os.getppid()
     require(parent > 1, "disconnected", 20)
     with queue.edit() as state:
@@ -294,7 +352,8 @@ def browser_lease(queue, request, kind):
                 require(not item.get("browser") and kind == "task" and item["request"] == request,
                         "wrong_request", 20)
                 # The review owns the ticket until it has inspected the transport result.
-                return 0, dict(browser=1, lease="borrowed")
+                return 0, dict(browser=1, lease="borrowed", **lease_stats(item))
+        require(os.getenv("GEMINI_WEB_CLI_REVIEW") != "1", "wrong_request", 20)
     series = "browser"
     key = queue.register(series, None, browser=kind)
     while not queue.claim(key, series):
@@ -309,7 +368,7 @@ def browser_lease(queue, request, kind):
         if kind == "deep-research":
             queue.event(item, "deep_research_held")
         item.update(phase="running", request=request, launched=queue.clock(), transport_pid=parent)
-    print(json.dumps(dict(browser=1, lease="owned")), flush=True)
+    print(json.dumps(dict(browser=1, lease="owned", **lease_stats(item))), flush=True)
     require(sys.stdin.readline(9) == "release\n", "disconnected", 20)
     queue.finish(key, series, "browser_done")
     return 0, dict(browser=1, released=True)
@@ -317,7 +376,7 @@ def browser_lease(queue, request, kind):
 
 def command(args):
     from types import SimpleNamespace
-    from .backends.gemini_web import checked_review_dir, fingerprint, Stop
+    from .backends.gemini_web import checked_review_dir, fingerprint
     from .contracts import resolve_contract_dir
 
     try:
@@ -331,6 +390,7 @@ def command(args):
         path = str(checked_review_dir(root, Path(args.review_dir).expanduser().absolute()))
         queue = Queue(home())
         if args.action == "register":
+            require(args.kind in (None, "quality-gate", "spec", "code"), "wrong_kind")
             require(args.expected_sha, "expected_sha_required")
             pin = fingerprint(
                 SimpleNamespace(
@@ -339,7 +399,7 @@ def command(args):
                     contract_dir=resolve_contract_dir(args.contract_dir),
                 )
             )
-            key = queue.register(path, pin["head"])
+            key = queue.register(path, pin["head"], kind=args.kind)
         else:
             key = args.ticket
             require(key, "ticket_required")
