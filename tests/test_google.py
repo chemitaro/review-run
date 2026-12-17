@@ -104,6 +104,7 @@ def repo(tmp_path, monkeypatch):
     from test_prior_obligations_real_contract import setup_review
 
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
     layout = setup_review(tmp_path)
     root = tmp_path / "repo"
     (root / ".gitignore").write_text(".workbench/\n")
@@ -119,7 +120,6 @@ def repo(tmp_path, monkeypatch):
                 objective="review",
                 private="omit-me",
                 documents=[dict(role="spec", path="doc.md")],
-                range=git(root, "rev-parse", "HEAD~") + ".." + git(root, "rev-parse", "HEAD"),
             )
         )
     )
@@ -131,6 +131,8 @@ def test_google_input(repo, kind):
     from review_run.backends.gemini_web import Stop, approve, collect, preview
 
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     if kind == "quality-gate":
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
         repo.packet_path = None
@@ -139,6 +141,7 @@ def test_google_input(repo, kind):
     result = preview(repo, data, {"n": 1})
     m = approve(repo, collect(repo), {"n": 1}, result["sha256"])
     assert "omit-me" not in Path(m["prompt"]).read_text()
+    Path(m["files"][-1]["path"]).chmod(0o600)
     Path(m["files"][-1]["path"]).write_text("changed")
     with pytest.raises(Stop):
         approve(repo, collect(repo), {"n": 1}, result["sha256"])
@@ -147,7 +150,7 @@ def test_google_input(repo, kind):
 @pytest.mark.parametrize(
     "name,body", [("id_RSA2", b"text"), ("a", b"a\0b"), ("b", b"\xff"), ("a.SECRET", b"text"), ("test.PEM", b"x")]
 )
-def test_google_input_removed(repo, name, body):
+def test_google_snapshot_input_removed(repo, name, body):
     from review_run.backends.gemini_web import Stop, collect
 
     root = repo.repo_root
@@ -165,7 +168,7 @@ def test_google_input_removed(repo, name, body):
 
 
 @pytest.mark.parametrize("path", ["../repo/doc.md", "doc.link", "/etc/hosts", "missing.key"])
-def test_google_input_paths(repo, path):
+def test_google_snapshot_input_paths(repo, path):
     from review_run.backends.gemini_web import Stop, collect
 
     (repo.repo_root / ".workbench/doc.link").symlink_to(repo.repo_root / "doc.md")
@@ -193,6 +196,8 @@ def test_google_prior(repo, kind, tmp_path):
     from review_run.google import prior
 
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     gate = kind == "quality-gate"
     if gate:
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
@@ -496,6 +501,8 @@ def test_google_answer_dispositions(repo, fake, kind):
     from review_run.google import Stop, validate
 
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     row = reserve(repo, fake)
     obj = payload(repo, row["manifest"], True)
     finding = obj["result"]["findings"][0]
@@ -679,6 +686,8 @@ def cli(repo, fake, monkeypatch, tmp_path, capsys):
 @pytest.mark.parametrize("custom", [False, True])
 def test_google_real_contract(repo, cli, tmp_path, kind, custom):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     if kind == "quality-gate":
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
         repo.packet_path = None
@@ -714,7 +723,7 @@ def test_google_real_contract(repo, cli, tmp_path, kind, custom):
 
 @pytest.mark.parametrize("recovered", [True, False])
 def test_google_real_contract_missing_reads(repo, cli, tmp_path, recovered):
-    repo.kind = "code"
+    code_packet(repo)
     preview = cli("--preview")
     manifest = json.loads(Path(preview["manifest"]).read_text())
     obj = payload(repo, manifest)
@@ -753,6 +762,8 @@ def ready(repo, cli, tmp_path, *args, fail=False):
 @pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
 def test_google_real_contract_skill_inputs(repo, cli, tmp_path, kind):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     output = repo.review_dir / ("attempt-01.json" if kind == "quality-gate" else f"{kind}-1.json")
     if kind == "quality-gate":
         # The additional reviewer receives the v3 campaign alone, without the primary packet.
@@ -906,6 +917,8 @@ def test_google_real_contract_guard(repo, cli, tmp_path):
 @pytest.mark.parametrize("kind", ["quality-gate", "spec", "code"])
 def test_google_real_contract_prior(repo, cli, tmp_path, kind):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     if kind == "quality-gate":
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
         repo.packet_path = None
@@ -1095,7 +1108,7 @@ def test_google_input_ignore(repo):
 def test_google_input_collision(repo):
     from review_run.backends.gemini_web import collect, Stop
 
-    repo.kind = "code"
+    code_packet(repo)
     repo.response_note = repo.repo_root / "diff.patch"
     repo.response_note.write_text("note")
     git(repo.repo_root, "add", "diff.patch")
@@ -1315,6 +1328,8 @@ def pin_canonical(repo, doc):
 @pytest.mark.parametrize("kind", ["spec", "quality-gate"])
 def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     pin_canonical(repo, canonical)
     preview = cli("--preview")
     manifest = json.loads(Path(preview["manifest"]).read_bytes())
@@ -1400,7 +1415,7 @@ def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, 
         "branch",
     ],
 )
-def test_google_real_contract_canonical_rejected(repo, cli, canonical, tmp_path, case):
+def test_google_real_contract_snapshot_input_canonical_rejected(repo, cli, canonical, tmp_path, case):
     catalog = canonical.parents[1]
     doc = canonical
     if case.endswith(".md") or case == "untracked":
@@ -1419,7 +1434,7 @@ def test_google_real_contract_canonical_rejected(repo, cli, canonical, tmp_path,
     elif case == "branch":
         git(catalog, "branch", "-m", "other")
     elif case == "code":
-        repo.kind = "code"
+        code_packet(repo)
     if case.endswith(".md") or case in ("binary", "nonutf8", "symlink"):
         git(catalog, "add", "-f", str(doc))
         git(catalog, "commit", "-qm", "fixture")
@@ -1710,3 +1725,83 @@ def test_review_child_measurements_and_takeover(repo, cli, tmp_path, monkeypatch
     ]
     assert queue.status(key, str(repo.review_dir))["active"] == 2
     assert (rq.home() / "review-queue.jsonl").read_text().count('"acquired"') == 2
+
+
+@pytest.mark.parametrize("value", ["API_KEY='sample-value'", '"access_token": "sample-value"',
+                                    "-----BEGIN OPENSSH PRIVATE KEY-----"])
+def test_snapshot_input_deleted_secret(repo, cli, tmp_path, value):
+    root = repo.repo_root
+    path = root / "removed.txt"
+    path.write_text(value)
+    git(root, "add", path.name)
+    git(root, "commit", "-qm", "old")
+    path.unlink()
+    git(root, "commit", "-qam", "delete")
+    code_packet(repo)
+    info = cli("--preview", rc=20)
+    assert info["error"] == "unsafe_input" and value not in str(info)
+    assert not (tmp_path / "calls").exists()
+
+
+def code_packet(repo):
+    repo.kind = "code"
+    packet = json.loads(repo.packet_path.read_text())
+    packet.update(axis="both", range=git(repo.repo_root, "rev-parse", "HEAD~") + ".."
+                  + git(repo.repo_root, "rev-parse", "HEAD"))
+    repo.packet_path.write_text(json.dumps(packet))
+
+
+@pytest.mark.parametrize("case", ["range", "axis", "alias", "dirty", "during", "note", "objective"])
+def test_snapshot_input_scope(repo, cli, tmp_path, monkeypatch, case):
+    from review_run.backends import gemini_web as web
+
+    if case == "axis":
+        code_packet(repo)
+    packet = json.loads(repo.packet_path.read_text())
+    if case == "alias":
+        packet["documents"].append(dict(role="decision", path="./doc.md"))
+    elif case == "range":
+        packet["range"] = "working-tree"
+    elif case == "axis":
+        packet["axis"] = "security"
+    elif case == "dirty":
+        (repo.repo_root / "other").touch()
+    elif case == "during":
+        original = web.collect
+
+        def collect(*args):
+            data = original(*args)
+            (repo.repo_root / "other").touch()
+            return data
+
+        monkeypatch.setattr(web, "collect", collect)
+    elif case == "objective":
+        packet["objective"] = "password=example"
+    repo.packet_path.write_text(json.dumps(packet))
+    args = ["--response-note", str(repo.repo_root / "doc.md")] if case == "note" else []
+    cli("--preview", *args, rc=64 if case == "alias" else 20)
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_snapshot_input_sealed(repo, cli, kind):
+    import hashlib
+
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    elif kind == "quality-gate":
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+    result = cli("--preview")
+    path = Path(result["manifest"])
+    assert path.parent.name == "input"
+    assert path.parent.stat().st_mode & 0o777 == 0o500
+    assert path.parent.parent.stat().st_mode & 0o777 == 0o700
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == result["sha256"]
+    manifest = json.loads(path.read_bytes())
+    assert manifest["version"] == 1 and manifest["series"] in manifest["candidate"]["req"]
+    for file in path.parent.iterdir():
+        assert file.stat().st_mode & 0o777 == 0o400 and file.stat().st_nlink == 1
+    assert (path.parent / "campaign.json").exists() == (kind == "quality-gate")
+    assert all(Path(f["path"]).parent == path.parent for f in manifest["files"])

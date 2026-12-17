@@ -336,19 +336,15 @@ def prepare(cfg, series, ticket=None):
         provider_billing=cfg.provider_billing.get("google", "sub-only"),
         **runtime(cfg),
     )
-    if cfg.preview:
-        return web.preview(cfg, data, candidate)
-    manifest = web.approve(cfg, data, candidate, cfg.approve_input)
-    directory = Path(manifest["prompt"]).parent
     snapshots = {}
     if cfg.campaign_path:
         snapshots["campaign.json"] = data.source.raw
     if state["latest"]:
         prev = state["rounds"][state["latest"] - 1]
         snapshots["prior.json"] = verified(Path(prev["outputs"][0]), prev["hashes"][0])
-    for name, raw in snapshots.items():
-        write(directory / name, raw)
-    sync_dir(directory)
+    if cfg.preview:
+        return web.preview(cfg, data, candidate, series=state["uuid"], snapshots=snapshots)
+    manifest = web.approve(cfg, data, candidate, cfg.approve_input)
     prompt = verified(Path(manifest["prompt"]), manifest["prompt_hash"]).decode()
     row = dict(
         candidate,
@@ -635,7 +631,7 @@ def publish(cfg, series, row):
 def commit_result(cfg, series, row, code, obj, check):
     latest = series.path / "latest.meta.json"
     if row["phase"] == "answered":
-        stage = directory(row) / uuid.uuid4().hex
+        stage = directory(row).parent / uuid.uuid4().hex
         stage.mkdir()
         proof = stage / "evidence.json"
         raw = encode({k: v for k, v in obj.items() if k != "result"})
