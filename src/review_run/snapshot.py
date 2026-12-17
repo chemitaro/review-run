@@ -138,7 +138,13 @@ def allocations(home):
 
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     with folder(home) as fd:
-        lock = os.open("snapshot.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        # Separate exclusive creation from opening a concurrent winner. On Darwin
+        # simultaneous O_CREAT | O_NOFOLLOW opens can return ENOENT to a loser.
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            lock = os.open("snapshot.lock", flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        except (FileExistsError, FileNotFoundError):
+            lock = os.open("snapshot.lock", flags, dir_fd=fd)
         with os.fdopen(lock, "r+"):
             check(lock, 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX)
