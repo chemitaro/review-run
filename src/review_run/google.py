@@ -228,6 +228,34 @@ def output_paths(cfg, n):
     return list(map(str, paths))
 
 
+def canonical_evidence(row, *, save=False, discard=False):
+    manifest = row["manifest"]
+    require(digest(encode(manifest)) == row["token"], "invalid_prior", 20)
+    docs = manifest["fixed"]["bindings"]["spec_bindings"]
+    bodies = {}
+    for i, doc in enumerate(docs):
+        if "canonical_head" not in doc:
+            continue
+        entry = manifest["files"][i]
+        name = f"canonical-{i}.txt"
+        with snapshot.folder(directory(row).parent, mode=0o700) as fd:
+            if save:
+                raw = verified(Path(entry["path"]), entry["sha256"])
+                body = raw.partition(b"\n")[2].rpartition(b"\n")[0]
+                snapshot.put(fd, name, body)
+                os.fsync(fd)
+            if discard and name not in os.listdir(fd):
+                continue
+            body = snapshot.get(fd, name)
+            require(entry["source"] == doc["real_path"] and digest(body) == doc["sha256"], "invalid_prior", 20)
+            if discard:
+                os.unlink(name, dir_fd=fd)
+                os.fsync(fd)
+            else:
+                bodies[doc["real_path"]] = body
+    return bodies
+
+
 def compare_canonical(cfg, state, data):
     """Compare only approved documents, never the entire shared catalog history."""
     latest = state["latest"]
@@ -242,19 +270,9 @@ def compare_canonical(cfg, state, data):
         if not current and not any("canonical_head" in b for b in bindings):
             continue
         catalog = web.Canonical.registered(cfg.repo_root)
-        path = local(cfg.review_dir, directory(row) / "manifest.json", 20)
-        require(verified(path, row["token"]) == encode(manifest), "invalid_prior", 20)
-        old = {}
-        for binding, entry in zip(bindings, manifest["files"]):
-            if "canonical_head" not in binding:
-                continue
-            name = binding["real_path"]
+        old = canonical_evidence(row)
+        for name in old:
             catalog.document(name)
-            raw = verified(local(cfg.review_dir, entry["path"], 20), entry["sha256"])
-            body = raw.partition(b"\n")[2].rpartition(b"\n")[0]
-            require(entry["source"] == name and digest(body) == binding["sha256"], "invalid_prior", 20)
-            web.text_only(body, 20)
-            old[name] = body
         changes = []
         for name in sorted(old.keys() | current.keys()):
             if old.get(name) != current.get(name):
@@ -423,6 +441,7 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
     )
     if ticket:
         row["queue_ticket"] = ticket
+    canonical_evidence(row, save=True)
     state["rounds"].append(row)
     state["pending"] = n
     series.save()
@@ -774,7 +793,7 @@ def check_comparisons(cfg, state, fixed):
     for name in fixed.get("canonical_comparisons", {}):
         n = int(re.fullmatch(r"canonical-round-(\d+)\.json", name)[1])
         old = state["rounds"][n - 1]
-        snapshot.verify(directory(old).parent, old["token"])
+        canonical_evidence(old)
 
 
 def check_controls(cfg, fixed, no_note):
@@ -804,6 +823,13 @@ def check_controls(cfg, fixed, no_note):
 
 def guard(cfg, series, row, *, recovering=False):
     m = row["manifest"]
+    if recovering:
+        record = review_queue.home() / "requests" / digest(row["req"].encode())[:16]
+        require(row["record"] == str(record) and record.resolve() == record
+                and row["home"] == str(review_queue.home())
+                and digest(encode(m)) == row["token"]
+                and all(encode(row[k]) == encode(v) for k, v in m["candidate"].items()),
+                "unsafe_recovery", 20)
     try:
         require(directory(row).parent.parent == series.path / "previews" and
                 encode(snapshot.verify(directory(row).parent, row["token"])) == encode(m) and
@@ -816,11 +842,14 @@ def guard(cfg, series, row, *, recovering=False):
                 "request_changed", 20)
         check_controls(cfg, m["fixed"], row["no_note"])
         check_comparisons(cfg, series.state, m["fixed"])
+        canonical_evidence(row)
         if row["prior"]["round"]:
             artifacts(cfg, series.state["rounds"][row["prior"]["round"] - 1], latest=row["phase"] != "publishing")
     except (Stop, OSError, ValueError, KeyError, TypeError, BindingError):
         row["rejected"] = "worktree_changed"
         series.save()
+        if recovering and row["phase"] == "reserved":
+            return
         raise Stop(row["rejected"]) from None
     if row.get("rejected") and row["phase"] != "reserved":
         raise Stop(row["rejected"])
@@ -903,7 +932,7 @@ def advance(cfg, series, start=False, abandon=None, reason=None):
         return publish(cfg, series, row)
     except (Stop, OSError) as exc:
         reason = str(exc) if isinstance(exc, Stop) else "publication_failed"
-        if reason == "queue_closed":
+        if reason == "queue_closed" or (start and not row["attempts"] and row.get("rejected")):
             row["sent"] = "not_sent"
             return failed(cfg, series, row, reason, "not_sent")
         terminal = "invalid" if row["phase"] == "answered" else None

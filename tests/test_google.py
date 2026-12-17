@@ -530,7 +530,7 @@ def test_google_answer_dispositions(repo, fake, kind):
 
 
 @pytest.mark.parametrize("point", ["answered", "result", "meta", "check", "latest"])
-def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
+def test_google_snapshot_recover_publish(repo, fake, tmp_path, monkeypatch, point):
     from review_run import google
 
     monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
@@ -562,6 +562,7 @@ def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
         mp.setattr(os, "replace", swap)
         with google.locked(repo.review_dir) as series, pytest.raises(KeyboardInterrupt):
             google.advance(repo, series, start=True)
+    (repo.repo_root / "doc.md").write_text("moved")
     for _ in range(2):
         with google.locked(repo.review_dir) as series:
             assert google.advance(repo, series)[0] == 0
@@ -1273,7 +1274,9 @@ def test_google_real_contract_dependency(repo, cli, tmp_path, monkeypatch, depen
         assert not (tmp_path / "calls").exists()
     else:
         assert cli("recover", rc=20)["error"] == "worktree_changed"
-        assert len((tmp_path / "calls").read_text().splitlines()) == 1
+        assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+            "run", "status", "recover"
+        ]
 
 
 def test_google_existing_slug(repo, cli, tmp_path, monkeypatch):
@@ -1350,7 +1353,7 @@ def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
 
 
 @pytest.mark.parametrize("resume", [True, False])
-def test_google_real_contract_canonical_compare(repo, cli, canonical, tmp_path, resume):
+def test_google_snapshot_recover_real_contract_canonical_compare(repo, cli, canonical, tmp_path, resume):
     pin_canonical(repo, canonical)
     args, first = ready(repo, cli, tmp_path)
     cli(*args)
@@ -1366,8 +1369,11 @@ def test_google_real_contract_canonical_compare(repo, cli, canonical, tmp_path, 
     repo.packet_path.write_text(json.dumps(packet))
     args, third = ready(repo, cli, tmp_path)
     assert "新版" in Path(third["files"][-1]["path"]).read_text()
-    Path(second["files"][1]["path"]).chmod(0o600)
-    Path(second["files"][1]["path"]).write_text("tampered")
+    evidence = Path(second["prompt"]).parent.parent / "canonical-1.txt"
+    assert "新版" in evidence.read_text()
+    evidence.chmod(0o600)
+    evidence.write_text("tampered")
+    evidence.chmod(0o400)
     cli(*args, rc=20)
     assert len((tmp_path / "sends").read_text().splitlines()) == 2
 
@@ -1396,7 +1402,9 @@ def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, 
         assert not (tmp_path / "calls").exists()
     else:
         assert cli("recover", rc=20)["error"] == "worktree_changed"
-        assert len((tmp_path / "calls").read_text().splitlines()) == 1
+        assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+            "run", "status", "recover"
+        ]
     assert not (repo.review_dir / "latest.meta.json").exists()
 
 
@@ -1955,3 +1963,19 @@ def test_snapshot_pin_substitution(repo, cli, tmp_path, case):
     assert cli(*args, rc=20)["gemini"] == "stale"
     assert not (tmp_path / "calls").exists()
     assert not (repo.review_dir / "latest.meta.json").exists()
+
+
+def test_snapshot_recover_corrupt_input_real_contract(repo, cli, tmp_path):
+    args, manifest = ready(repo, cli, tmp_path, fail=True)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(10, "ANSWER_EXTRACTION_FAILED", "sent")))
+    assert cli(*args, rc=20)["recoverable"]
+    Path(manifest["prompt"]).chmod(0o600)
+    control.write_text("{}")
+    info = cli("recover", rc=20)
+    assert info["phase"] == "invalid" and info["late"]
+    assert info["follow_up"] == [{"index": 0, "severity": "P1"}]
+    assert not (repo.review_dir / "latest.meta.json").exists()
+    assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+        "run", "status", "recover"
+    ]
