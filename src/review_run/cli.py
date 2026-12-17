@@ -36,6 +36,8 @@ EPILOG = """Configuration & environment variables (secret values are never print
 Gemini Web (explicit --provider google only, subscription, neon, no effort or fallback)
   Use a dedicated .workbench/.../gemini review directory. Run --preview, inspect the prompt and every
   copy, then replace --preview with --approve-input SHA256. Repeat for --resume (3 turns max).
+  Preview pins a clean commit. Later edits do not move the verdict to a new HEAD.
+  Use snapshot list and snapshot gc --repo . --review-dir DIR before retiring the series.
   Never resend after interruption. Use review-run recover --repo . --review-dir DIR.
   Only after failed recovery and confirming all processes stopped, use --abandon REQ --reason TEXT.
   Read README.md for privacy limits, required Task v2 setup and migration precautions.

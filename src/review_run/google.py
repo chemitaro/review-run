@@ -108,7 +108,7 @@ def replace(path, raw):
 class Series:
     def __init__(self, path):
         self.path = path
-        marker = path / "series"
+        marker = path / "snapshot-series"
         self.state = None
         if os.path.lexists(marker):
             state_file = path / "state.json"
@@ -134,6 +134,7 @@ class Series:
 
     def check(self):
         s = self.state
+        require(type(s.get("snapshot_version")) is int and s["snapshot_version"] == 1, "legacy_series", 20)
         rows = s["rounds"]
         pending, latest, count = None, None, 0
         for n, r in enumerate(rows, 1):
@@ -151,9 +152,10 @@ class Series:
         replace(self.path / "state.json", encode(dict(self.state, checksum=digest(encode(self.state)))))
 
     def initialize(self, identity, uid):
-        write(self.path / "series", uid.encode())
+        write(self.path / "snapshot-series", uid.encode())
         sync_dir(self.path)
         self.state = dict(
+            snapshot_version=1,
             uuid=uid,
             identity=identity,
             rounds=[],
@@ -168,6 +170,7 @@ class Series:
 
 @contextmanager
 def locked(path):
+    require(not os.path.lexists(path / "series"), "legacy_series", 20)
     path.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(path / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as lock:
         try:
@@ -325,7 +328,7 @@ def load_snapshot(cfg, state):
     check_comparisons(cfg, state, fixed)
     binding = fixed["bindings"]["spec_binding_source"]
     require(str(cfg.campaign_path or cfg.packet_path) == binding["path"], "binding_mismatch", 20)
-    source = web.read_strict_json(Path(binding["path"]), binding["type"])
+    source = web.load_control(Path(binding["path"]), binding["type"])
     require(source.sha256 == binding["sha256"], "control_changed", 20)
     return web.Inputs(source, fixed, {}, ""), manifest
 
@@ -420,7 +423,10 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
         prev = state["rounds"][state["latest"] - 1]
         snapshots["prior.json"] = verified(Path(prev["outputs"][0]), prev["hashes"][0])
     if cfg.preview:
-        return web.preview(cfg, data, candidate, owner=owner, snapshots=snapshots)
+        result = web.preview(cfg, data, candidate, owner=owner, snapshots=snapshots)
+        check_controls(cfg, fixed, cfg.no_response_note)
+        check_comparisons(cfg, state, fixed)
+        return result
     require(encode(manifest["candidate"]) == encode(candidate)
             and manifest["snapshots"] == {k: digest(v) for k, v in snapshots.items()},
             "stale_preview", 20)
@@ -440,7 +446,7 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
         request_hash=web.request_hash(prompt, conv, turn),
     )
     if ticket:
-        row["queue_ticket"] = ticket
+        row["queue_ticket"] = row["original_ticket"] = ticket
     state["rounds"].append(row)
     state["pending"] = n
     series.save()
@@ -566,6 +572,7 @@ def summary(cfg, series, row):
         follow_up=row.get("follow_up", []),
         phase=row["phase"],
         error=row.get("rejected") or row.get("reason", "recover_required"),
+        detail=row.get("rejection_detail"),
         recoverable=series.state["pending"] is not None,
         state=str(series.path / "state.json"),
         failed_run=row.get("failed_run"),
@@ -796,18 +803,25 @@ def check_comparisons(cfg, state, fixed):
         canonical_evidence(old)
 
 
+def verify_control(path, expected, reason):
+    try:
+        return verified(web.bounded(path), expected)
+    except (Stop, OSError):
+        raise Stop(reason) from None
+
+
 def check_controls(cfg, fixed, no_note):
     root = cfg.repo_root
     web.checked_review_dir(root, cfg.review_dir)
     for sha in {fixed["tree"]["head"], *(r[0] for r in fixed["ranges"])}:
         require(web.git(root, "cat-file", "-t", sha) == b"commit\n", "missing_commit", 20)
     for path, h in fixed["contracts"].items():
-        verified(Path(path), h)
+        verify_control(Path(path), h, "contract_changed")
     source = fixed["bindings"]["spec_binding_source"]
-    verified(web.control_file(root, source["path"], 20), source["sha256"])
+    verify_control(web.control_file(root, source["path"], 20), source["sha256"], "control_changed")
     note = fixed["response_note"]
     if note:
-        verified(web.control_file(root, note["path"], 20), note["sha256"])
+        verify_control(web.control_file(root, note["path"], 20), note["sha256"], "note_changed")
     elif not no_note:
         require(not os.path.lexists(cfg.review_dir / "review-response.md"), "note_changed", 20)
     canonical = [b for b in fixed["bindings"]["spec_bindings"] if "canonical_head" in b]
@@ -818,7 +832,7 @@ def check_controls(cfg, fixed, no_note):
             require(catalog.head == comparison["head"], "catalog_changed", 20)
         for doc in canonical:
             require(catalog.head == doc["canonical_head"], "catalog_changed", 20)
-            verified(catalog.document(doc["real_path"]), doc["sha256"])
+            verify_control(catalog.document(doc["real_path"]), doc["sha256"], "catalog_changed")
 
 
 def guard(cfg, series, row, *, recovering=False):
@@ -845,7 +859,8 @@ def guard(cfg, series, row, *, recovering=False):
         canonical_evidence(row)
         if row["prior"]["round"]:
             artifacts(cfg, series.state["rounds"][row["prior"]["round"] - 1], latest=row["phase"] != "publishing")
-    except (Stop, OSError, ValueError, KeyError, TypeError, BindingError):
+    except (Stop, OSError, ValueError, KeyError, TypeError, BindingError) as exc:
+        row["rejection_detail"] = str(exc) if isinstance(exc, Stop) else "snapshot_io"
         row["rejected"] = "worktree_changed"
         series.save()
         if recovering and row["phase"] == "reserved":
@@ -1026,6 +1041,13 @@ def queued_result(queue, series, row, result):
     path = str(series.path)
     rc, info = result
     last = row["attempts"][-1] if row["attempts"] else {}
+    if row.get("rejected") == "worktree_changed" and row["phase"] != "not_sent" and not row.get("logged_change"):
+        with queue.edit() as state:
+            original = queue.lookup(state, row["original_ticket"], path)
+            require(original["request"] == row["req"], "wrong_request", 20)
+            queue.event(original, "worktree_changed")
+        row["logged_change"] = True
+        series.save()
     if series.state["pending"] and last.get("reason") == "STALLED" and last["op"] in ("run", "recover"):
         # The transport has closed its tab. Keep the request recoverable, never resend.
         queue.finish(key, path, "stalled")
@@ -1178,6 +1200,7 @@ def reclaim(series, entry, discard):
                     item = q.lookup(queue, ticket, str(series.path))
                     require(item["phase"] in ("waiting", "done"), "ticket_active", 20)
                     expired = item["phase"] == "done"
+                    require(discard != token or expired, "ticket_active", 20)
             else:
                 expired = time.time() >= entry["created"] + 86400
             require(discard == token or expired or index["generation"] != digest(encode(state)),

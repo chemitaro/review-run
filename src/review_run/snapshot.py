@@ -64,8 +64,11 @@ def get(fd, name):
     require(Path(name).name == name, "unsafe_path", 20)
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
         check(stream.fileno(), 0o400)
-        require(os.fstat(stream.fileno()).st_size <= 4 * MIB, "snapshot_limit", 20)
-        return stream.read(4 * MIB + 1)
+        size = os.fstat(stream.fileno()).st_size
+        require(size <= 4 * MIB, "snapshot_limit", 20)
+        data = stream.read(size + 1)
+        require(len(data) == size, "input_changed", 20)
+        return data
 
 
 def move(fd, src, dst):
@@ -108,6 +111,7 @@ def verify(parent, token):
         require(digest(raw) == token, "input_changed", 20)
         m = strict(raw)
         owner = strict(get(fd, "owner.json"))
+        require(digest(encode(owner)) == m["owner_hash"], "snapshot_owner", 20)
         require(owner["series"] == m["series"] and owner["id"] == parent.name and
                 owner["version"] == m["version"] == 1, "stale_preview", 20)
         hashes = dict(m["snapshots"], **{"prompt.md": m["prompt_hash"]})

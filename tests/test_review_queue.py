@@ -93,7 +93,8 @@ def test_one_budget_congestion_and_anonymous_metrics(tmp_path, monkeypatch, caps
     assert all(set(json.loads(line)) == {"time", "event", "id"} for line in log.read_text().splitlines())
     assert not any(x in log.read_text() for x in ("secret", "private", "waiting"))
     assert metrics(log) == dict(
-        attempts=2, acquired=1, rate=0.5, wait_p90=0, overtakes=0, unsent=1, invalid=1, timeouts=1
+        attempts=2, acquired=1, rate=0.5, wait_p90=0, overtakes=0, unsent=1, invalid=1, timeouts=1,
+        stale=0, worktree_changed=0, snapshot_enabled=2, worktree_unknown=0,
     )
 
 
@@ -105,7 +106,7 @@ def test_anonymous_log_is_not_a_ticket_and_cannot_cancel(tmp_path):
 
     queue = Queue(tmp_path)
     ticket = queue.register("one", "head")
-    public = json.loads((tmp_path / "review-queue.jsonl").read_text())["id"]
+    public = json.loads((tmp_path / "review-queue.jsonl").read_text().splitlines()[0])["id"]
     assert public != ticket
     with pytest.raises(Stop):
         queue.close(public, "one")
@@ -426,3 +427,21 @@ def test_legacy_reservation_promoted_at_approval(tmp_path):
     assert q.claim(gate, "gate")
     q.close(gate, "gate")
     assert q.claim(ordinary, "spec")
+
+
+def test_snapshot_metrics_mixed_log(tmp_path):
+    import json
+    from review_run.review_queue import metrics
+
+    log = tmp_path / "events"
+    rows = {"old": ["wait_start", "stale"], "new": ["wait_start", "snapshot_enabled", "acquired",
+            "worktree_changed", "worktree_changed", "invalid", "invalid"],
+            "early": ["wait_start", "snapshot_enabled", "stale", "stale"],
+            "later": ["recovery_wait", "acquired", "worktree_changed"]}
+    log.write_text("".join(json.dumps(dict(id=key, time="2026-12-17T00:00:00+00:00", event=event)) + "\n"
+                           for key, actions in rows.items() for event in actions))
+    result = metrics(log)
+    assert result["attempts"] == 3 and result["snapshot_enabled"] == 2
+    assert result["worktree_unknown"] == 1
+    assert result["stale"] == result["unsent"] == 2
+    assert result["worktree_changed"] == result["invalid"] == 1

@@ -2117,3 +2117,171 @@ def test_snapshot_gc_commit_crash_real_contract(repo, cli, tmp_path, capsys, mon
     assert snapshots(repo, capsys)["removed"] == 1
     assert cli("recover")["validated_count"] == 1
     assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_snapshot_versions(repo, cli):
+    preview = cli("--preview")
+    state = json.loads((repo.review_dir / "state.json").read_bytes())
+    assert state["snapshot_version"] == 1
+    assert not (repo.review_dir / "series").exists()
+    assert (repo.review_dir / "snapshot-series").read_text() == state["uuid"]
+    # The legacy initializer accepts only lock and review-response.md without its marker.
+    assert {p.name for p in repo.review_dir.iterdir()} - {"lock", "review-response.md"}
+    repo.review_dir = repo.repo_root / ".workbench/legacy/gemini"
+    repo.review_dir.mkdir(parents=True)
+    marker = repo.review_dir / "series"
+    marker.write_text("legacy")
+    assert cli("--approve-input", preview["sha256"], rc=20)["error"] == "legacy_series"
+    assert cli("--preview", rc=20)["error"] == "legacy_series"
+    assert marker.read_text() == "legacy" and not (repo.review_dir / "state.json").exists()
+
+
+def test_snapshot_input_registration_branch(repo, cli, capsys, tmp_path):
+    from review_run.cli import main
+
+    head = git(repo.repo_root, "rev-parse", "HEAD")
+    assert main(["queue", "register", "--kind", "spec", "--repo", str(repo.repo_root),
+                 "--review-dir", str(repo.review_dir), "--expected-sha", head]) == 0
+    ticket = json.loads(capsys.readouterr().out)["ticket"]
+    git(repo.repo_root, "switch", "-qc", "same-commit")
+    assert cli("--preview", "--queue-ticket", ticket, rc=20)["error"] == "worktree_changed"
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("source", ["control", "catalog", "note"])
+def test_snapshot_metrics_stale_detail(repo, cli, tmp_path, canonical, source):
+    from review_run.review_queue import Queue, home, metrics
+
+    if source == "catalog":
+        pin_canonical(repo, canonical)
+    note = repo.review_dir / "review-response.md"
+    if source == "note":
+        note.write_text("response")
+    ticket = Queue(home()).register(str(repo.review_dir), git(repo.repo_root, "rev-parse", "HEAD"))
+    args, _ = ready(repo, cli, tmp_path, "--queue-ticket", ticket)
+    {"control": repo.packet_path, "catalog": canonical, "note": note}[source].write_text("tampered")
+    info = cli(*args, rc=20)
+    assert info["gemini"] == "stale"
+    assert json.loads(Path(info["failed_run"]).read_bytes())["detail"] == source + "_changed"
+    assert metrics(home() / "review-queue.jsonl")["stale"] == 1
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_gc_discard_waiting_ticket(repo, cli, capsys):
+    from review_run.review_queue import Queue, home
+
+    q = Queue(home())
+    key = q.register(str(repo.review_dir), git(repo.repo_root, "rev-parse", "HEAD"))
+    preview = cli("--preview", "--queue-ticket", key)
+    assert snapshots(repo, capsys, "--discard", preview["sha256"], rc=20)["removed"] == 0
+    q.close(key, str(repo.review_dir))
+    assert snapshots(repo, capsys)["removed"] == 1
+
+
+def test_snapshot_limit_concurrent_processes(repo, tmp_path):
+    script = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from review_run.snapshot import reserve
+from review_run.backends.gemini_web import Stop
+root = Path(sys.argv[1])
+cfg = SimpleNamespace(review_dir=root, repo_root=root)
+print("ready", flush=True)
+sys.stdin.readline()
+try:
+    print(reserve(cfg, sys.argv[2], root / 'home')['id'])
+except Stop as e:
+    print(e)
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(n)], env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for n in range(5)]
+    try:
+        for child in workers:
+            assert child.stdout.readline() == "ready\n"
+        for child in workers:
+            child.stdin.write("go\n")
+            child.stdin.flush()
+    finally:
+        results = [child.communicate()[0].strip() for child in workers]
+    assert all(child.returncode == 0 for child in workers)
+    assert results.count("snapshot_busy") == 1 and len(set(results)) == 5
+    assert len(json.loads((tmp_path / "home/snapshots.json").read_bytes())) == 4
+
+
+def test_snapshot_pin_control_during_seal(repo, cli, monkeypatch):
+    from review_run.backends import gemini_web as web
+
+    original = web.seal
+
+    def change(*args):
+        result = original(*args)
+        repo.packet_path.write_text("{}")
+        return result
+
+    monkeypatch.setattr(web, "seal", change)
+    assert cli("--preview", rc=20)["error"] == "control_changed"
+
+
+def test_snapshot_limit_change_count(repo, cli):
+    root = repo.repo_root
+    for n in range(513):
+        (root / f"old{n}").write_text("deleted\n")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "add")
+    base = git(root, "rev-parse", "HEAD")
+    for n in range(513):
+        (root / f"old{n}").unlink()
+        if n >= 510:
+            git(root, "commit", "-qam", "delete")
+            code_packet(repo)
+            packet = json.loads(repo.packet_path.read_text())
+            packet["range"] = base + ".." + git(root, "rev-parse", "HEAD")
+            repo.packet_path.write_text(json.dumps(packet))
+            repo.review_dir = root / ".workbench" / str(n) / "gemini"
+            info = cli("--preview", rc=20 if n == 512 else 0)
+            if n == 512:
+                assert info["error"] == "snapshot_limit"
+            else:
+                assert Path(info["files"][-1]["path"]).read_text().count("-deleted") == n + 1
+
+
+def test_snapshot_input_deleted_patch_name(repo, cli):
+    root = repo.repo_root
+    path = root / "diff.patch"
+    path.write_text("old")
+    git(root, "add", path.name)
+    git(root, "commit", "-qm", "old")
+    path.unlink()
+    git(root, "commit", "-qam", "removed")
+    code_packet(repo)
+    assert cli("--preview", rc=20)["error"] == "ambiguous_patch"
+
+
+def test_snapshot_pin_owner_changed(repo, cli, tmp_path):
+    args, manifest = ready(repo, cli, tmp_path)
+    owner = Path(manifest["prompt"]).parent.parent / "owner.json"
+    data = json.loads(owner.read_bytes())
+    owner.chmod(0o600)
+    owner.write_text(json.dumps(dict(data, created=0)))
+    owner.chmod(0o400)
+    assert cli(*args, rc=20)["gemini"] == "stale"
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_input_index_only_dirty(repo, cli):
+    root = repo.repo_root
+    doc = root / "doc.md"
+    original = doc.read_bytes()
+    doc.write_text("staged")
+    git(root, "add", "doc.md")
+    doc.write_bytes(original)
+    assert not git(root, "diff", "HEAD")
+    assert cli("--preview", rc=20)["error"] == "worktree_changed"
+
+
+def test_snapshot_limit_nested_control(repo, cli):
+    raw = repo.packet_path.read_text()[:-1]
+    repo.packet_path.write_text(raw + ',"extra":' + "[" * 1500 + "]" * 1500 + "}")
+    assert cli("--preview", rc=20)["error"] == "snapshot_limit"

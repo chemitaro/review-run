@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -26,17 +27,20 @@ def metrics(path, since=None, until=None):
     """Cohorts by registration. The historical log contains no post-answer outcomes."""
     waiting, admitted, elapsed = {}, set(), []
     counts = dict(attempts=0, acquired=0, overtakes=0, unsent=0, invalid=0, timeouts=0)
+    seen = {name: set() for name in ("snapshot_enabled", "worktree_changed", "stale", "unsent", "invalid")}
     for line in path.read_text().splitlines() if path.exists() else ():
         event = json.loads(line)
         key, action = event["id"], event["event"]
         at = datetime.fromisoformat(event["time"]).timestamp()
         if until is not None and at >= until:
             continue
-        if action == "wait_start" and (since is None or at >= since):
+        if action == "wait_start" and key not in admitted and (since is None or at >= since):
             waiting[key] = at
             admitted.add(key)
             counts["attempts"] += 1
         elif key in admitted:
+            if action in ("snapshot_enabled", "worktree_changed", "stale"):
+                seen[action].add(key)
             if action == "acquired" and key in waiting:
                 counts["overtakes"] += int(next(iter(waiting)) != key)
                 elapsed.append(max(0, at - waiting.pop(key)))
@@ -44,9 +48,13 @@ def metrics(path, since=None, until=None):
             elif action in ("gave_up", "cancelled", "owner_died"):
                 waiting.pop(key, None)
                 counts["timeouts"] += int(action == "gave_up")
-                counts["unsent"] += 1
+                seen["unsent"].add(key)
             elif action in ("not_sent", "stale", "invalid"):
-                counts["invalid" if action == "invalid" else "unsent"] += 1
+                waiting.pop(key, None)
+                seen["invalid" if action == "invalid" else "unsent"].add(key)
+    seen["worktree_changed"] &= seen["snapshot_enabled"]
+    counts.update({k: len(v) for k, v in seen.items()})
+    counts["worktree_unknown"] = len(admitted - seen["snapshot_enabled"])
     return dict(
         counts,
         rate=counts["acquired"] / counts["attempts"] if admitted else None,
@@ -145,6 +153,14 @@ def priority(item):
     return 0 if item.get("kind") == "quality-gate" else 1
 
 
+def registration_id(ticket, pin):
+    # The ticket is private. Bind the anonymous UUID to the clean registration
+    # without putting the branch, digest or a new field in the shared ledger.
+    raw = json.dumps(pin, sort_keys=True).encode()
+    tag = hmac.digest(ticket.encode(), raw, "sha256")
+    return str(uuid.UUID(bytes=tag[:16], version=4))
+
+
 class Queue:
     def __init__(self, directory, clock=time.time):
         self.home = Path(directory)
@@ -197,14 +213,14 @@ class Queue:
                 except OSError:
                     print("review queue: metrics unavailable", file=sys.stderr)
 
-    def register(self, series, head, *, kind=None, recovery=False, browser=None):
+    def register(self, series, head, *, kind=None, recovery=False, browser=None, pin=None):
         key = str(uuid.uuid4())
         limit = int(os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800"))
         require(limit > 0, "invalid_queue_timeout")
         with self.edit() as state:
             now = self.clock()
             item = state[key] = dict(
-                id=str(uuid.uuid4()),
+                id=registration_id(key, pin),
                 series=series,
                 kind=kind,
                 recovery=recovery,
@@ -218,6 +234,8 @@ class Queue:
                 self.event(item, "browser_wait")
             else:
                 self.event(item, "recovery_wait" if recovery else "wait_start")
+                if not recovery:
+                    self.event(item, "snapshot_enabled")
         return key
 
     @staticmethod
@@ -225,11 +243,13 @@ class Queue:
         require(key in state and state[key]["series"] == series, "wrong_series", 20)
         return state[key]
 
-    def bind_review(self, key, series, head, kind):
+    def bind_review(self, key, series, head, kind, *, pin=None):
         with self.edit() as state:
             item = self.lookup(state, key, series)
-            if item["phase"] != "waiting":
-                return
+            require(item["phase"] == "waiting", item.get("outcome", "not_waiting"), 20)
+            if pin is not None:
+                require(item["id"] in (registration_id(key, pin), registration_id(key, None)),
+                        "worktree_changed", 20)
             require(not item.get("browser") and not item.get("recovery"), "wrong_request", 20)
             require(item["head"] == head, "worktree_changed", 20)
             require(item.get("kind") in (None, kind), "wrong_kind", 20)
@@ -401,7 +421,7 @@ def command(args):
                     contract_dir=resolve_contract_dir(args.contract_dir),
                 )
             )
-            key = queue.register(path, pin["head"], kind=args.kind)
+            key = queue.register(path, pin["head"], kind=args.kind, pin=pin)
         else:
             key = args.ticket
             require(key, "ticket_required")

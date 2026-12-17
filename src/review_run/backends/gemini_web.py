@@ -22,7 +22,6 @@ from ..spec_loader import (
     binding_record,
     campaign_documents,
     packet_documents,
-    read_strict_json,
     worktree_head,
 )
 
@@ -214,7 +213,7 @@ def collect_documents(cfg, refs, head):
         require(blob is not None, "untracked_input", 64 if ref.sha256 else 20)
         oid, raw = blob
         text_only(raw, 64)
-        if not path.is_file() or path.read_bytes() != raw or ref.sha256 not in (None, digest(raw)):
+        if not path.is_file() or path.stat().st_size != len(raw) or path.read_bytes() != raw or ref.sha256 not in (None, digest(raw)):
             raise Stop("worktree_changed")
         docs.append(BoundDoc(ref, path, "sha256" if ref.sha256 else "commit",
                              raw, digest(raw), oid, ""))
@@ -233,11 +232,15 @@ def checked_review_dir(root, review_dir):
 
 def fingerprint(cfg):
     root = cfg.repo_root
+    # A staged change plus an inverse unstaged edit is invisible to diff HEAD.
+    require(not git(root, "status", "--porcelain=v1", "-z", "--untracked-files=normal",
+                    "--ignore-submodules=none"), "worktree_changed", 20)
     head = worktree_head(root)
     branch = git(root, "branch", "--show-current").decode().rstrip("\n")
     p = subprocess.run(
         [sys.executable, str(cfg.contract_dir / "worktree-digest.py"), "--repository", str(root)],
         capture_output=True,
+        env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1"),
     )
     try:
         obj = strict(p.stdout, True)
@@ -282,6 +285,35 @@ def bounded(path):
     return path
 
 
+def load_control(path, kind):
+    # Bound both input and object expansion before materializing a JSON tree.
+    with bounded(path).open("rb") as stream:
+        raw = stream.read(4 * 1024**2 + 1)
+    require(len(raw) <= 4 * 1024**2, "snapshot_limit", 20)
+    depth = nodes = 0
+    quoted = escaped = False
+    for char in raw:
+        if escaped:
+            escaped = False
+        elif quoted and char == 92:
+            escaped = True
+        elif char == 34:
+            quoted = not quoted
+        elif not quoted and char in b"[{,:":
+            depth += int(char in b"[{")
+            nodes += 1
+            require(depth <= 512 and nodes * 256 + len(raw) * 4 <= 32 * 1024**2, "snapshot_limit", 20)
+        elif not quoted and char in b"]}":
+            depth -= 1
+    try:
+        obj = strict(raw)
+    except RecursionError:
+        raise Stop("snapshot_limit") from None
+    except ValueError:
+        raise InputError("invalid control") from None
+    return LoadedInput(kind, path, raw, raw.decode(), obj, digest(raw))
+
+
 def collect(cfg, previous=()):
     from ..runner import load_active_perspectives, load_prompt_file
 
@@ -292,7 +324,7 @@ def collect(cfg, previous=()):
     required = [schema, method, contracts / "validate-review.py", contracts / "schema_subset.py"]
     require(all(p.is_file() for p in required), "contract_missing")
     try:
-        strict(schema.read_bytes())
+        strict(bounded(schema).read_bytes())
     except (ValueError, OSError):
         raise Stop("invalid_contract", 64) from None
     required.append(contracts / "worktree-digest.py")
@@ -300,8 +332,8 @@ def collect(cfg, previous=()):
     head = tree["head"]
     gate = cfg.kind == "quality-gate"
     require((cfg.packet_path is None) == gate and (cfg.campaign_path is not None) == gate)
-    source = read_strict_json(
-        bounded(control_file(root, cfg.campaign_path or cfg.packet_path)), "campaign" if gate else "packet"
+    source = load_control(
+        control_file(root, cfg.campaign_path or cfg.packet_path), "campaign" if gate else "packet"
     )
     obj = source.obj
     require(isinstance(obj.get("objective"), str) and obj["objective"].strip())
@@ -334,6 +366,7 @@ def collect(cfg, previous=()):
     target = {k: digest(v) for k, v in files.items()}
     ranges = []
     patches = set()
+    changed_names = set()
     changed = 0
     for i, start in enumerate(dict.fromkeys(x for x in (base, *previous) if x)):
         git(root, "merge-base", "--is-ancestor", start, head)
@@ -345,8 +378,11 @@ def collect(cfg, previous=()):
             "--no-color",
             "--no-renames",
         ]
-        changes = git(root, *flags, "--name-status", "-z", start, head, "--").decode().split("\0")[:-1]
+        raw_changes = git(root, *flags, "--name-status", "-z", start, head, "--")
+        require(raw_changes.count(b"\0") <= 2 * (512 - changed), "snapshot_limit", 20)
+        changes = raw_changes.decode().split("\0")[:-1]
         names = changes[1::2]
+        changed_names.update(names)
         changed += len(names)
         require(changed <= 512, "snapshot_limit", 20)
         for status, name in zip(changes[::2], names, strict=True):
@@ -359,14 +395,14 @@ def collect(cfg, previous=()):
                 if entry:
                     text_only(entry[1], 20)
             if blob:
-                require(path.is_file() and path.read_bytes() == blob[1], "worktree_changed", 20)
+                require(path.is_file() and path.stat().st_size == len(blob[1]) and path.read_bytes() == blob[1], "worktree_changed", 20)
                 files[name] = blob[1]
                 check_size(files)
             if start == base:
                 target[name] = digest(blob[1]) if blob else None
         label = f"diff-{i}.patch" if i else "diff.patch"
-        require(label not in files, "ambiguous_patch", 20)
-        files[label] = git(root, *flags, start, head, "--", *names) if names else b"Empty diff\n"
+        require(label not in files and label not in changed_names, "ambiguous_patch", 20)
+        files[label] = git(root, *flags, start, head, "--") if names else b"Empty diff\n"
         text_only(files[label], 20)
         require(not re.search(rb"^Binary files .* differ$", files[label], re.M), "unsafe_change", 20)
         check_size(files)
@@ -393,6 +429,7 @@ def collect(cfg, previous=()):
             require(isinstance(pid, str) and re.fullmatch("[a-z0-9-]+", pid))
             required.append(contracts / "perspectives" / f"{pid}.md")
     require(all(p.is_file() for p in required), "contract_missing")
+    require(sum(bounded(p).stat().st_size for p in required) <= 4 * 1024**2, "snapshot_limit", 20)
     instructions = method.read_text() + "\n" + schema.read_text()
     if gate:
         check = subprocess.run(
@@ -455,24 +492,24 @@ def preview(cfg, data, candidate, *, owner=None, snapshots=None):
     from .. import snapshot
 
     owner = owner or dict(version=1, series=secrets.token_hex(16), id=secrets.token_hex(16), created=time.time())
-    uid = owner["series"]
     parent = local(cfg.repo_root, cfg.review_dir / "previews" / owner["id"])
     with snapshot.building(parent, owner) as (fd, dest):
-        result = seal(cfg, data, candidate, parent / "input", dest, uid, snapshots or {})
+        result = seal(cfg, data, candidate, parent / "input", dest, owner, snapshots or {})
         require(fingerprint(cfg) == data.fixed["tree"], "worktree_changed", 20)
         if cfg.queue_ticket:
             from ..review_queue import Queue, home
             queue = Queue(home())
-            queue.bind_review(cfg.queue_ticket, str(cfg.review_dir), data.fixed["tree"]["head"], cfg.kind)
+            queue.bind_review(cfg.queue_ticket, str(cfg.review_dir), data.fixed["tree"]["head"], cfg.kind,
+                              pin=data.fixed["tree"])
             require(queue.status(cfg.queue_ticket, str(cfg.review_dir))["phase"] == "waiting", "stale", 20)
     with snapshot.folder(parent, mode=0o700) as fd:
-        snapshot.put(fd, "index.json", encode(dict(token=result["sha256"], generation=candidate.get("generation"),
+        snapshot.put(fd, "index.tmp", encode(dict(token=result["sha256"], generation=candidate.get("generation"),
                                                   ticket=cfg.queue_ticket)))
-        os.fsync(fd)
+        snapshot.move(fd, "index.tmp", "index.json")
     return result
 
 
-def seal(cfg, data, candidate, directory, fd, uid, snapshots):
+def seal(cfg, data, candidate, directory, fd, owner, snapshots):
     from ..snapshot import put, MIB
 
     total = 0
@@ -522,7 +559,7 @@ def seal(cfg, data, candidate, directory, fd, uid, snapshots):
     emit(prompt.name, body)
     manifest = directory / "manifest.json"
     raw = encode(
-        dict(version=1, series=uid, snapshots={k: digest(v) for k, v in snapshots.items()},
+        dict(version=1, series=owner["series"], owner_hash=digest(encode(owner)), snapshots={k: digest(v) for k, v in snapshots.items()},
              fixed=data.fixed, candidate=candidate, files=entries, prompt=str(prompt), prompt_hash=digest(body))
     )
     emit(manifest.name, raw)
