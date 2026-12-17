@@ -1,4 +1,4 @@
-"""One browser FIFO. Serialize only short transitions, never waiting or transport."""
+"""Shared browser leases. Serialize only short transitions, never waiting or transport."""
 
 import fcntl
 import hashlib
@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backends.gemini_web import require, strict
+from .backends.gemini_web import Stop, require, strict
 
 
 def home():
@@ -112,6 +112,24 @@ def reclaimable(home, item, now):
         return True
     # Old ledgers have only registration time. A missing record is never evidence of non-delivery.
     return now - item.get("launched", item["start"]) >= ORPHAN_LIMIT
+
+
+def limits(home):
+    path = home / "queue-limits.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return 1, None
+    except OSError:
+        raise Stop("invalid_queue_limits") from None
+    config = record_json(path.absolute())
+    values = config.get("slots"), config.get("starts_per_hour")
+    require(all(type(n) is int and 0 < n < 2**53 for n in values), "invalid_queue_limits", 20)
+    return values
+
+
+def occupied(state):
+    return sum(v["phase"] in ("held", "running") for v in state.values())
 
 
 class Queue:
@@ -211,13 +229,22 @@ class Queue:
             require(item.get("owner", self.owner) == self.owner, "not_owner", 20)
             item.update(owner=self.owner, pid=os.getpid())
             self.notify(item)
-            head = next(v for v in state.values() if v["phase"] != "done")
-            if head["phase"] == "running" and reclaimable(self.home, head, self.clock()):
-                self.end(head, "orphaned")
-            if next(k for k, v in state.items() if v["phase"] != "done") != key:
+            now = self.clock()
+            for other in state.values():
+                if other["phase"] == "running" and reclaimable(self.home, other, now):
+                    self.end(other, "orphaned")
+            slots, hourly = limits(self.home)
+            active = occupied(state)
+            available = slots - active
+            if hourly is not None:
+                # Include future timestamps after a clock rollback, even for released leases.
+                starts = sum("acquired_at" in v and v["acquired_at"] > now - 3600 for v in state.values())
+                available = min(available, hourly - starts)
+            waiting = [v for v in state.values() if v["phase"] == "waiting"]
+            if available <= 0 or item not in waiting[:available]:
                 return False
             self.event(item, "acquired")
-            item.update(phase="held")
+            item.update(phase="held", acquired_at=now, active=active + 1)
             return True
 
     def end(self, item, outcome):
@@ -317,7 +344,7 @@ def browser_lease(queue, request, kind):
 
 def command(args):
     from types import SimpleNamespace
-    from .backends.gemini_web import checked_review_dir, fingerprint, Stop
+    from .backends.gemini_web import checked_review_dir, fingerprint
     from .contracts import resolve_contract_dir
 
     try:

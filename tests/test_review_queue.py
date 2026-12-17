@@ -251,3 +251,99 @@ def test_legacy_orphan_yields_once_and_cannot_be_taken_over(tmp_path):
     events = [json.loads(line) for line in (tmp_path / "review-queue.jsonl").read_text().splitlines()]
     assert [e["event"] for e in events].count("orphaned") == 1
     assert [e["event"] for e in events].count("released") == 1
+
+
+def test_shared_limits_across_worktrees(tmp_path):
+    import os
+    import subprocess
+    from contextlib import ExitStack
+
+    script = """
+import sys
+from review_run.review_queue import Queue, home
+q = Queue(home(), clock=lambda: 100)
+series = sys.argv[1]
+ticket = q.register(series, 'sha')
+print('ready', flush=True)
+sys.stdin.readline()
+if q.claim(ticket, series):
+    print(q.status(ticket, series)['active'], flush=True)
+else:
+    print(0, flush=True)
+sys.stdin.readline()
+"""
+    for slots in (1, 3, 5, 10, 20, 21):
+        root = tmp_path / str(slots)
+        root.mkdir()
+        (root / "queue-limits.json").write_text(f'{{"slots":{slots},"starts_per_hour":100}}')
+        env = {**os.environ, "GEMINI_WEB_CLI_HOME": str(root),
+               "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        with ExitStack() as stack:
+            children = []
+            for i in range(slots + 1):
+                cwd = root / f"worktree-{i}"
+                cwd.mkdir()
+                children.append(stack.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", script, str(cwd)], cwd=cwd, env=env, text=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                )))
+            for child in children:
+                assert child.stdout.readline() == "ready\n"
+            for child in children:
+                print("claim", file=child.stdin, flush=True)
+            active = [int(child.stdout.readline()) for child in children]
+            assert sorted(active) == list(range(slots + 1))
+
+
+def test_sliding_hour_counts_released_future_and_closed_leases(tmp_path):
+    from review_run.review_queue import Queue
+
+    now = [100]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    path = tmp_path / "queue-limits.json"
+    path.write_text('{"slots":3,"starts_per_hour":2}')
+    first = q.register("one", "sha")
+    assert q.claim(first, "one")
+    q.finish(first, "one", "not_sent")
+    now[0] = 200
+    second = q.register("two", "sha")
+    assert q.claim(second, "two")
+    q.launch(second, "two", "request")
+    q.close(second, "two")
+    now[0] = 50
+    third = q.register("three", "sha")
+    assert not q.claim(third, "three")
+    q.close(third, "three")
+    now[0] = 3699
+    fourth = q.register("four", "sha")
+    assert not q.claim(fourth, "four")
+    now[0] += 1
+    path.write_text('{"slots":1,"starts_per_hour":2}')
+    assert not q.claim(fourth, "four")
+    path.write_text('{"slots":3,"starts_per_hour":2}')
+    assert q.claim(fourth, "four")
+    assert q.status(fourth, "four")["active"] == 2
+    assert q.status(first, "one")["acquired_at"] == 100
+
+
+def test_bad_limits_block_only_new_claims(tmp_path):
+    import pytest
+    from review_run.backends.gemini_web import Stop
+    from review_run.review_queue import Queue
+
+    queue = Queue(tmp_path, clock=lambda: 10)
+    first = queue.register("first", "sha")
+    assert queue.claim(first, "first")
+    path = tmp_path / "queue-limits.json"
+    path.write_text("{")
+    queue.finish(first, "first", "not_sent")
+    ticket = queue.register("next", "sha")
+    for raw in ("{", "{}", '{"slots":1,"slots":2,"starts_per_hour":1}',
+                '{"slots":true,"starts_per_hour":1}', '{"slots":1,"starts_per_hour":0}',
+                '{"slots":1.5,"starts_per_hour":2}', '{"slots":1,"starts_per_hour":9007199254740992}'):
+        path.write_text(raw)
+        with pytest.raises(Stop, match="invalid_queue_limits"):
+            queue.claim(ticket, "next")
+        assert queue.status(ticket, "next")["phase"] == "waiting"
+    path.unlink()
+    assert queue.claim(ticket, "next")
