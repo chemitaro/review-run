@@ -890,9 +890,13 @@ def queued_approval(cfg, series):
     require(series.state and not series.state["pending"], "recover_required", 20)
     queue = review_queue.Queue(review_queue.home())
     path = str(series.path)
-    key = cfg.queue_ticket or queue.register(path, cfg.expected_sha)
+    key = cfg.queue_ticket or queue.register(path, cfg.expected_sha, kind=cfg.kind)
     row = None
     try:
+        if cfg.queue_ticket:
+            head = web.worktree_head(cfg.repo_root)
+            require(head and cfg.expected_sha in (None, head), "worktree_changed", 20)
+            queue.bind_review(key, path, head, cfg.kind)
         item = queue.wait(key, path)
         row = prepare(cfg, series, key)
         require(not item["head"] or item["head"] == row["head"], "worktree_changed", 20)
@@ -943,7 +947,7 @@ def execute(cfg):
 
 def reserve_recovery(queue, series, row, item):
     # Reaping returned only the browser slot. The original series and its no-resend
-    # obligation survive. Recover at the back of the FIFO and never reopen a gate.
+    # obligation survive. Recover in the direct-use class and never reopen a gate.
     path = str(series.path)
     require(item["request"] == row["req"], "wrong_request", 20)
     key = queue.register(path, row["head"], recovery=True)

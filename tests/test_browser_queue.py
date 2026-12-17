@@ -1,4 +1,4 @@
-"""The public browser protocol runs outside Git and shares the review FIFO."""
+"""The public browser protocol runs outside Git and shares the review queue."""
 
 import json
 import os
@@ -12,9 +12,18 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from review_run.review_queue import Queue, metrics
 
 
-def browser(home, request="private", kind="task"):
+def browser(home, request="private", kind="task", *, fixed_clock=False):
+    command = ["-m", "review_run.cli"]
+    if fixed_clock:
+        command = ["-c", """
+from functools import partial
+from review_run import review_queue
+from review_run.cli import main
+review_queue.Queue = partial(review_queue.Queue, clock=lambda: 100)
+raise SystemExit(main())
+"""]
     return subprocess.Popen(
-        [sys.executable, "-m", "review_run.cli", "queue", "browser",
+        [sys.executable, *command, "queue", "browser",
          "--request-id", request, "--kind", kind],
         cwd=home, env={**os.environ, "GEMINI_WEB_CLI_HOME": str(home),
                        "PYTHONPATH": str(Path(__file__).parents[1] / "src")},
@@ -33,7 +42,9 @@ def test_browser_serializes_with_reviews_until_release(tmp_path):
     queue = Queue(tmp_path)
     with browser(tmp_path) as child:
         try:
-            assert ready(child) == {"browser": 1, "lease": "owned"}
+            reply = ready(child)
+            assert type(reply["wait_ms"]) is int and reply["wait_ms"] >= 0
+            assert reply == {"browser": 1, "lease": "owned", "wait_ms": reply["wait_ms"], "active": 1}
             key = queue.register("review", "sha")
             assert not queue.claim(key, "review")
         finally:
@@ -46,18 +57,24 @@ def test_browser_serializes_with_reviews_until_release(tmp_path):
 
 
 def test_review_child_borrows_only_its_request_and_never_releases_review(tmp_path):
-    queue = Queue(tmp_path)
+    now = [100]
+    queue = Queue(tmp_path, clock=lambda: now[0])
     key = queue.register("review", "sha")
+    now[0] += 3
     assert queue.claim(key, "review")
     queue.launch(key, "review", "private")
     with queue.edit() as state:
         state[key]["transport_pid"] = os.getpid()
     with browser(tmp_path) as child:
         try:
-            assert ready(child) == {"browser": 1, "lease": "borrowed"}
+            assert ready(child) == {"browser": 1, "lease": "borrowed", "wait_ms": 3000, "active": 1}
         finally:
             child.communicate("release\n", timeout=5)
     assert child.returncode == 0
+    with browser(tmp_path, kind="chat") as child:
+        out, _ = child.communicate(timeout=5)
+        assert child.returncode == 20
+        assert json.loads(out)["error"] == "wrong_request"
     with browser(tmp_path, "other") as child:
         out, _ = child.communicate(timeout=5)
         assert child.returncode == 20
@@ -113,3 +130,32 @@ sys.stdin.readline()
         finally:
             client.communicate(timeout=5)
     assert queue.claim(key, "review")
+
+
+def test_review_marker_cannot_acquire_or_authorize_a_lease(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_WEB_CLI_REVIEW", "1")
+    with browser(tmp_path) as child:
+        out, _ = child.communicate(timeout=5)
+        assert child.returncode == 20
+        assert json.loads(out)["error"] == "wrong_request"
+    assert not (tmp_path / "review-owners.json").exists()
+
+
+def test_owned_release_leaves_other_lease_running_and_spends_a_start(tmp_path):
+    queue = Queue(tmp_path, clock=lambda: 100)
+    (tmp_path / "queue-limits.json").write_text('{"slots":2,"starts_per_hour":2}')
+    first = queue.register("review", "sha")
+    assert queue.claim(first, "review")
+    queue.launch(first, "review", "first")
+    with browser(tmp_path, kind="deep-research", fixed_clock=True) as child:
+        try:
+            reply = ready(child)
+            assert reply["lease"] == "owned" and reply["active"] == 2
+        finally:
+            child.communicate("release\n", timeout=5)
+    assert child.returncode == 0
+    assert queue.status(first, "review")["phase"] == "running"
+    next_ticket = queue.register("gate", "sha", kind="quality-gate")
+    assert not queue.claim(next_ticket, "gate")
+    events = (tmp_path / "review-queue.jsonl").read_text()
+    assert events.count('"released"') == 1 and events.count('"acquired"') == 2

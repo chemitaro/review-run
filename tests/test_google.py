@@ -1641,9 +1641,14 @@ def test_google_real_contract_stalled_yields_before_process_exit_and_never_resen
 
     args, manifest = ready(repo, cli, tmp_path, fail=True)
     control = tmp_path / "control"
+    queue = Queue(home())
+    (home() / "queue-limits.json").write_text('{"slots":2,"starts_per_hour":4}')
+    live = queue.register("live", "sha")
+    assert queue.claim(live, "live")
+    queue.launch(live, "live", "live-request")
     control.write_text(json.dumps(failure(7, "STALLED", "sent")))
     result = cli(*args, rc=20)
-    queue = Queue(home())
+    assert queue.status(live, "live")["phase"] == "running"
     assert queue.status(result["ticket"], str(repo.review_dir))["outcome"] == "stalled"
     key = queue.register("next", "sha")
     assert queue.claim(key, "next")
@@ -1655,3 +1660,53 @@ def test_google_real_contract_stalled_yields_before_process_exit_and_never_resen
     assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
         "run", "status", "recover"
     ]
+    assert queue.status(live, "live")["phase"] == "running"
+    assert (home() / "review-queue.jsonl").read_text().count('"acquired"') == 4
+    assert json.loads((tmp_path / "queue-env").read_text().splitlines()[-1])[2] == "2"
+
+
+def test_ticket_kind_and_head_checked_before_admission(repo, cli, tmp_path, capsys):
+    from review_run.cli import main
+    from review_run.review_queue import Queue, home
+
+    head = git(repo.repo_root, "rev-parse", "HEAD")
+    assert main(["queue", "register", "--kind", "quality-gate", "--repo", str(repo.repo_root),
+                 "--review-dir", str(repo.review_dir), "--expected-sha", head]) == 0
+    ticket = json.loads(capsys.readouterr().out)["ticket"]
+    q = Queue(home())
+    series = str(repo.review_dir)
+    for key in (ticket, q.register(series, "obsolete")):
+        args, _ = ready(repo, cli, tmp_path, "--queue-ticket", key)
+        assert cli(*args, rc=20)["gemini"] == "stale"
+        assert "acquired_at" not in q.status(key, series)
+    key = q.register(series, head)
+    args, _ = ready(repo, cli, tmp_path, "--queue-ticket", key)
+    assert cli(*args, "--expected-sha", "0" * 40, rc=20)["gemini"] == "stale"
+    assert "acquired_at" not in q.status(key, series)
+    assert not (tmp_path / "calls").exists()
+
+
+def test_review_child_measurements_and_takeover(repo, cli, tmp_path, monkeypatch):
+    from review_run import review_queue as rq
+
+    clock = [100]
+    queue_type = rq.Queue
+    monkeypatch.setattr(rq, "Queue", lambda root: queue_type(root, clock=lambda: clock[0]))
+    queue = rq.Queue(rq.home())
+    (rq.home() / "queue-limits.json").write_text('{"slots":2,"starts_per_hour":2}')
+    first = queue.register("other", "sha")
+    assert queue.claim(first, "other")
+    key = queue.register(str(repo.review_dir), git(repo.repo_root, "rev-parse", "HEAD"))
+    args, _ = ready(repo, cli, tmp_path, "--queue-ticket", key)
+    clock[0] += 3
+    control = tmp_path / "control"
+    control.write_text(json.dumps(dict(failure(8, "RATE_LIMITED", "sent"), warning="test")))
+    assert cli(*args, rc=20)["recoverable"]
+    queue.finish(first, "other", "not_sent")
+    control.write_text("{}")
+    cli("recover")
+    assert [json.loads(line) for line in (tmp_path / "queue-env").read_text().splitlines()] == [
+        ["1", "3000", "2"], [None, None, None], ["1", "0", "1"],
+    ]
+    assert queue.status(key, str(repo.review_dir))["active"] == 2
+    assert (rq.home() / "review-queue.jsonl").read_text().count('"acquired"') == 2
