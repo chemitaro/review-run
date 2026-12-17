@@ -441,10 +441,10 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
     )
     if ticket:
         row["queue_ticket"] = ticket
-    canonical_evidence(row, save=True)
     state["rounds"].append(row)
     state["pending"] = n
     series.save()
+    canonical_evidence(row, save=True)
     return row
 
 
@@ -1041,7 +1041,7 @@ def execute(cfg):
         if cfg.approve_input is not None:
             require(re.fullmatch("[0-9a-f]{64}", cfg.approve_input))
             approved = True
-        with locked(cfg.review_dir) as series:
+        with managed(cfg.repo_root, cfg.review_dir) as series:
             if cfg.preview:
                 return 0, prepare(cfg, series)
             if approved:
@@ -1082,7 +1082,7 @@ def recover_command(args):
         root = Path(args.repo).expanduser().resolve()
         path = web.checked_review_dir(root, Path(args.review_dir).expanduser().absolute())
         require(path.is_dir(), "no_reservation")
-        with locked(path) as series:
+        with managed(root, path) as series:
             require(series.state and series.state["rounds"], "no_reservation")
             identity = series.state["identity"]
             require(identity["review_dir"] == str(path) and identity["repo"] == str(root), "different_series")
@@ -1112,5 +1112,158 @@ def recover_command(args):
                 result = advance(cfg, series, abandon=args.abandon, reason=args.reason)
                 return queued_result(queue, series, row, result)
             return advance(cfg, series, abandon=args.abandon, reason=args.reason)
+    except ERROR_TYPES as exc:
+        return error_result(exc)
+
+
+def queue_terminal(series, row):
+    if "queue_ticket" not in row:
+        return
+    require(row["home"] == str(review_queue.home()), "wrong_home", 20)
+    q = review_queue.Queue(row["home"])
+    key = row["queue_ticket"]
+    path = str(series.path)
+    with q.edit(blocking=False, only=key) as state:
+        item = q.lookup(state, key, path).copy()
+    require(item.get("request") == row["req"] or
+            (row["phase"] == "not_sent" and "request" not in item), "wrong_request", 20)
+    if item["phase"] == "running" and row["phase"] == "committed":
+        require(review_queue.exited(item["pid"]), "owner_active", 20)
+        cfg = SimpleNamespace(kind=series.state["identity"]["kind"], review_dir=series.path)
+        artifacts(cfg, row, latest=series.state["latest"] == row["n"])
+        with q.edit(blocking=False, only=key) as state:
+            current = q.lookup(state, key, path)
+            require(current == item, "queue_changed", 20)
+            current.update(owner=q.owner, pid=os.getpid(), handover_active=review_queue.occupied(state))
+            q.end(current, "committed")
+    else:
+        require(item["phase"] == "done", "recover_required", 20)
+
+
+def reclaim(series, entry, discard):
+    state = series.state
+    key = entry["id"]
+    require(re.fullmatch("[a-f0-9]{32}", key) and entry["series"] == state["uuid"], "snapshot_owner", 20)
+    parent = series.path / "previews" / key
+    owner = {k: v for k, v in entry.items() if k not in ("bytes", "token")}
+    owner["state"] = "building"
+    token = entry.get("token")
+    rows = [r for r in state["rounds"] if directory(r).parent == parent or r["token"] == token]
+    require(len(rows) <= 1, "snapshot_conflict", 20)
+    if rows:
+        row = rows[0]
+        require(directory(row).parent == parent and row["token"] == token and
+                digest(encode(row["manifest"])) == token, "snapshot_conflict", 20)
+        require(row["phase"] in ("committed", "not_sent", "invalid", "abandoned"), "recover_required", 20)
+        require(not row.get("late") or row.get("ack_late"), "ack_late_required", 20)
+        queue_terminal(series, row)
+    if entry["state"] == "building":
+        require(not rows, "snapshot_conflict", 20)
+        if not os.path.lexists(parent):
+            return
+    else:
+        require(entry["state"] == "sealed" and token, "snapshot_conflict", 20)
+        with snapshot.folder(parent, mode=0o700) as fd:
+            index = strict(snapshot.get(fd, "index.json"))
+            names = os.listdir(fd)
+        require(index["token"] == token, "snapshot_conflict", 20)
+        if rows:
+            require(index["generation"] == row["generation"] and index["ticket"] == row["ticket"],
+                    "snapshot_conflict", 20)
+        if not rows:
+            ticket = index["ticket"]
+            if ticket:
+                q = review_queue.Queue(review_queue.home())
+                with q.edit(blocking=False, only=ticket) as queue:
+                    item = q.lookup(queue, ticket, str(series.path))
+                    require(item["phase"] in ("waiting", "done"), "ticket_active", 20)
+                    expired = item["phase"] == "done"
+            else:
+                expired = time.time() >= entry["created"] + 86400
+            require(discard == token or expired or index["generation"] != digest(encode(state)),
+                    "awaiting_approval", 20)
+        if "input" in names:
+            m = snapshot.verify(parent, token)
+            require(m["series"] == state["uuid"] and index["generation"] == m["candidate"]["generation"]
+                    and index["ticket"] == m["candidate"]["ticket"], "snapshot_conflict", 20)
+    snapshot.remove_input(parent, owner, partial=entry["state"] == "building")
+
+
+def collect_garbage(root, series, *, discard=None, ack=None):
+    state = series.state
+    path = str(series.path)
+    home = review_queue.home()
+    with snapshot.allocations(home) as entries:
+        targets = []
+        for k, e in entries.items():
+            if e["review_dir"] == path:
+                require(e["id"] == k, "snapshot_conflict", 20)
+                targets.append(e.copy())
+    if state:
+        require(state["identity"]["repo"] == str(root) and state["identity"]["review_dir"] == path,
+                "different_series", 20)
+    if discard:
+        require(state and any(e.get("token") == discard for e in targets)
+                and not any(r["token"] == discard for r in state["rounds"]), "cannot_discard", 20)
+    if ack:
+        row = next((r for r in state["rounds"] if r["req"] == ack), None) if state else None
+        require(row and row["phase"] in ("invalid", "abandoned") and row.get("late"),
+                "not_late", 20)
+        row["ack_late"] = True
+        series.save()
+    pending = []
+    removed = 0
+    for entry in targets:
+        key = entry["id"]
+        try:
+            require(entry["repo"] == str(root), "snapshot_owner", 20)
+            if not state:
+                require(entry["state"] == "building" and re.fullmatch("[a-f0-9]{32}", key)
+                        and not os.path.lexists(series.path / "previews" / key), "snapshot_owner", 20)
+            else:
+                reclaim(series, entry, discard)
+            with snapshot.allocations(home) as entries:
+                require(entries.get(key) == entry, "snapshot_conflict", 20)
+                del entries[key]
+            removed += 1
+        except ERROR_TYPES as exc:
+            pending.append(dict(id=key, reason=str(exc) if isinstance(exc, Stop) else "snapshot_io"))
+    if state and not state["pending"]:
+        answered = next((r["n"] for r in reversed(state["rounds"]) if r.get("answer_hash")), None)
+        for row in state["rounds"]:
+            if row["n"] not in (answered, state["latest"]):
+                try:
+                    canonical_evidence(row, discard=True)
+                except ERROR_TYPES:
+                    pending.append(dict(id=row["req"], reason="canonical_evidence"))
+    return dict(removed=removed, pending=pending)
+
+
+@contextmanager
+def managed(root, path):
+    with locked(path) as series:
+        collect_garbage(root, series)
+        yield series
+        try:
+            collect_garbage(root, series)
+        except ERROR_TYPES:
+            # A durable verdict survives cleanup failure. The allocation remains visible to gc.
+            pass
+
+
+def snapshot_command(args):
+    try:
+        if args.action == "list":
+            require(not (args.review_dir or args.ack_late or args.discard), "invalid_arguments")
+            with snapshot.allocations(review_queue.home()) as entries:
+                return 0, dict(snapshots=[{k: e[k] for k in ("id", "repo", "review_dir", "created", "state")}
+                                          for e in entries.values()])
+        require(args.review_dir and args.discard != "" and args.ack_late != "", "review_dir_required")
+        root = Path(args.repo).expanduser().resolve()
+        path = web.checked_review_dir(root, Path(args.review_dir).expanduser().absolute())
+        require(path.is_dir(), "no_series", 20)
+        with locked(path) as series:
+            result = collect_garbage(root, series, discard=args.discard, ack=args.ack_late)
+            return (20 if result["pending"] else 0), result
     except ERROR_TYPES as exc:
         return error_result(exc)

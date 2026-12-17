@@ -64,7 +64,8 @@ def get(fd, name):
     require(Path(name).name == name, "unsafe_path", 20)
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
         check(stream.fileno(), 0o400)
-        return stream.read()
+        require(os.fstat(stream.fileno()).st_size <= 4 * MIB, "snapshot_limit", 20)
+        return stream.read(4 * MIB + 1)
 
 
 def move(fd, src, dst):
@@ -186,6 +187,7 @@ def remove_input(parent, owner, *, partial=False):
             return
         require(len(names) == 1, "snapshot_contents", 20)
         name = names.pop()
+        require(partial or name != "building", "snapshot_conflict", 20)
         with folder(name, fd) as src:
             mode = stat.S_IMODE(os.fstat(src).st_mode)
             require(mode == 0o500 or (mode == 0o700 and name != "input"), "snapshot_permissions", 20)

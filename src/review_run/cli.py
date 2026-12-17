@@ -121,6 +121,14 @@ def build_parser() -> argparse.ArgumentParser:
     queue.add_argument("--since", help="ISO 8601 cohort start (inclusive)")
     queue.add_argument("--until", help="ISO 8601 observation end (exclusive)")
 
+    snapshot = sub.add_parser("snapshot", help="List Gemini snapshots or reclaim one review series.")
+    snapshot.add_argument("action", choices=("list", "gc"))
+    snapshot.add_argument("--repo", default=".")
+    snapshot.add_argument("--review-dir")
+    action = snapshot.add_mutually_exclusive_group()
+    action.add_argument("--ack-late", metavar="REQ", help="Confirm late findings have been checked")
+    action.add_argument("--discard", metavar="TOKEN", help="Withdraw an unreserved preview")
+
     recover = sub.add_parser("recover", help="Check a Google reservation and recover without resending.")
     recover.add_argument("--repo", default=".")
     recover.add_argument("--review-dir", required=True, help="Original .workbench/.../gemini review directory")
@@ -354,6 +362,11 @@ def cmd_pin(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.subcmd == "snapshot":
+        from .google import snapshot_command
+        rc, info = snapshot_command(args)
+        print(json.dumps(info, ensure_ascii=False))
+        return rc
     if args.subcmd == "queue":
         from .review_queue import command
         rc, info = command(args)

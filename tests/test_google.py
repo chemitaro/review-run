@@ -993,6 +993,7 @@ def test_google_real_contract_node(repo, tmp_path, monkeypatch):
 
 def test_google_real_contract_snapshot(repo, cli, tmp_path):
     args, m = ready(repo, cli, tmp_path)
+    prompt = Path(m["prompt"]).read_text()
     info = cli(*args)
     doc = info["spec_bindings"][0]
     assert doc["delivery"] == "snapshot" and doc["snapshot_path"] == m["files"][0]["path"]
@@ -1000,7 +1001,7 @@ def test_google_real_contract_snapshot(repo, cli, tmp_path):
     assert info["attempts"][0]["backend"] == "gemini-web"
     assert info["attempts"][0]["effort"] is None
     assert "answer" not in info["attempts"][0]
-    prompt = Path(m["prompt"]).read_text()
+    assert not Path(m["prompt"]).exists()
     assert "doc.md" in prompt and '"role":"spec"' in prompt and info["output_path"] in prompt
 
 
@@ -1979,3 +1980,140 @@ def test_snapshot_recover_corrupt_input_real_contract(repo, cli, tmp_path):
     assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
         "run", "status", "recover"
     ]
+
+
+def snapshots(repo, capsys, *args, rc=0):
+    from review_run.cli import main
+
+    target = ["gc", "--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir)]
+    result = main(["snapshot", *(["list"] if args == ("list",) else [*target, *args])])
+    info = json.loads(capsys.readouterr().out)
+    assert result == rc, info
+    return info
+
+
+def test_snapshot_gc_terminal_real_contract(repo, cli, tmp_path, capsys):
+    args, manifest = ready(repo, cli, tmp_path)
+    info = cli(*args)
+    assert not Path(manifest["prompt"]).parent.exists()
+    assert Path(info["evidence_path"]).is_file()
+    assert cli("recover")["validated_count"] == 1
+    assert snapshots(repo, capsys)["removed"] == 0
+    assert snapshots(repo, capsys, "list")["snapshots"] == []
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_snapshot_gc_discard_and_busy(repo, cli, capsys, tmp_path):
+    from review_run.google import locked
+
+    first = cli("--preview")
+    second = cli("--preview")
+    assert len(snapshots(repo, capsys, "list")["snapshots"]) == 2
+    with locked(repo.review_dir):
+        assert snapshots(repo, capsys, rc=20)["error"] == "series_busy"
+    result = snapshots(repo, capsys, "--discard", first["sha256"], rc=20)
+    assert result["removed"] == 1 and result["pending"][0]["reason"] == "awaiting_approval"
+    assert not Path(first["prompt"]).exists() and Path(second["prompt"]).exists()
+    assert snapshots(repo, capsys, "--discard", second["sha256"])["removed"] == 1
+    cli("--approve-input", second["sha256"], rc=20)
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_gc_late_real_contract(repo, cli, capsys, tmp_path):
+    from review_run.review_queue import Queue, home
+
+    args, manifest = ready(repo, cli, tmp_path)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(7, "DEADLINE_EXCEEDED", "sent")))
+    info = cli(*args, rc=20)
+    Queue(home()).close(info["ticket"], str(repo.review_dir))
+    assert snapshots(repo, capsys, rc=20)["pending"][0]["reason"] == "recover_required"
+    assert snapshots(repo, capsys, "--discard", args[1], rc=20)["error"] == "cannot_discard"
+    control.write_text("{}")
+    late = cli("recover", rc=20)
+    assert late["late"] and late["follow_up"] == []
+    assert snapshots(repo, capsys, rc=20)["pending"][0]["reason"] == "ack_late_required"
+    assert Path(manifest["prompt"]).exists()
+    assert snapshots(repo, capsys, "--ack-late", late["request_id"])["removed"] == 1
+    assert not Path(manifest["prompt"]).exists()
+    assert cli("recover", rc=20)["late"]
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_snapshot_gc_resume_unlink(repo, cli, capsys, tmp_path, monkeypatch):
+    args, manifest = ready(repo, cli, tmp_path)
+    unlink = os.unlink
+
+    def fail(name, **kwargs):
+        if name == "prompt.md":
+            raise PermissionError
+        return unlink(name, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "unlink", fail)
+        assert cli(*args)["validated"]
+    assert (Path(manifest["prompt"]).parent.parent / "deleting").exists()
+    assert snapshots(repo, capsys)["removed"] == 1
+    assert snapshots(repo, capsys)["removed"] == 0
+
+
+@pytest.mark.parametrize("case", ["unknown", "link"])
+def test_snapshot_gc_unsafe(repo, cli, capsys, tmp_path, case):
+    preview = cli("--preview")
+    folder = Path(preview["prompt"]).parent
+    folder.chmod(0o700)
+    other = tmp_path / "other"
+    other.write_text("keep")
+    if case == "unknown":
+        (folder / "read-999.txt").touch()
+    else:
+        (folder / "prompt.md").unlink()
+        (folder / "prompt.md").symlink_to(other)
+    folder.chmod(0o500)
+    assert snapshots(repo, capsys, "--discard", preview["sha256"], rc=20)["removed"] == 0
+    assert folder.exists() and other.read_text() == "keep"
+
+
+def test_snapshot_gc_series_isolation(repo, cli, capsys, tmp_path):
+    first = cli("--preview")
+    original = repo.review_dir
+    repo.review_dir = repo.repo_root / ".workbench/other/gemini"
+    second = cli("--preview")
+    repo.review_dir = original
+    assert snapshots(repo, capsys, "--discard", first["sha256"])["removed"] == 1
+    assert Path(second["prompt"]).is_file()
+    assert len(snapshots(repo, capsys, "list")["snapshots"]) == 1
+
+
+def test_snapshot_gc_expiry_and_crash(repo, cli, capsys, monkeypatch):
+    from review_run import snapshot, review_queue
+    import time
+
+    preview = cli("--preview")
+    state = json.loads((repo.review_dir / "state.json").read_bytes())
+    snapshot.reserve(repo, state["uuid"], review_queue.home())
+    assert snapshots(repo, capsys, rc=20)["removed"] == 1
+    created = snapshots(repo, capsys, "list")["snapshots"][0]["created"]
+    monkeypatch.setattr(time, "time", lambda: created + 86400)
+    assert snapshots(repo, capsys)["removed"] == 1
+    assert not Path(preview["prompt"]).exists()
+
+
+def test_snapshot_gc_commit_crash_real_contract(repo, cli, tmp_path, capsys, monkeypatch):
+    from review_run import review_queue
+
+    args, manifest = ready(repo, cli, tmp_path)
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(review_queue.Queue, "end", stop)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    assert Path(manifest["prompt"]).exists()
+    assert snapshots(repo, capsys, rc=20)["pending"][0]["reason"] == "owner_active"
+    monkeypatch.setattr(review_queue, "exited", lambda pid: True)
+    assert snapshots(repo, capsys)["removed"] == 1
+    assert cli("recover")["validated_count"] == 1
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1

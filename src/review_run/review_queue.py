@@ -160,15 +160,17 @@ class Queue:
         )
 
     @contextmanager
-    def edit(self):
+    def edit(self, *, blocking=True, only=None):
         path = self.home / "review-owners.json"
         fd = os.open(self.home / "review-owners.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             state = json.loads(path.read_bytes()) if path.exists() else {}
             before = json.dumps(state)
             self.events = []
             for key, item in state.items():
+                if only is not None and key != only:
+                    continue
                 if item["phase"] not in ("waiting", "held"):
                     continue
                 if exited(item.get("pid")):
