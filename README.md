@@ -22,7 +22,7 @@ review-run が取得のたびに `$GEMINI_WEB_CLI_HOME/queue-limits.json` を読
 - `slots` は取得済み・実行中の合計です。ゲートを閉じた実行中の依頼も数えます。縮小時は自然に空くまで待ち、実行中の処理を中断しません。
 - `starts_per_hour` は直近3600秒の枠の取得件数です。ちょうど3600秒前の取得は除き、時計逆行時は未来の取得も数えます。クリック時刻には適用しません。未送信で解放しても件数は戻りません。dry-run、Deep Research、回収の新規取得も数え、借用や同じ枠の引継ぎでは加算しません。
 - 優先順は新規の quality-gate、新規の spec・code、直接利用・回収です。各列内で準備済みの依頼を登録順に通します。同時数と開始数の残りの小さい方を候補数とし、未準備の予約にも1件ずつ場所を残します。例えば空きが2件なら先頭2件が未準備の間は3件目を通しません。空きが3件なら3件目が先に取得できます。上位の到着が続くと下位は期限切れになり得ます。
-- `queue register --kind` には `quality-gate`、`spec`、`code` を指定できます。省略時は通常レビューとして並び、承認時に種類を確定します。予約時と異なる種類や HEAD では取得前に取消となります。
+- `queue register --kind` には `quality-gate`、`spec`、`code` を指定できます。省略時は通常レビューとして並び、preview 時に種類を確定します。登録から封印までに種類、HEAD、branch、作業状態が変わると準備できません。使わない予約は cancel します。
 
 #### 移行と切り戻し
 
@@ -46,7 +46,7 @@ review-run queue cancel --review-dir "$dir" --ticket "$ticket"
 ```
 
 - 登録時に `REVIEW_RUN_GEMINI_WAIT_SECONDS`（正の整数、既定1800）を読みます。承認待機・gate・status は300秒以上の待機を初めて観測すると `congested` を標準エラーと履歴に通知します。期限は再計算しません。gate の JSON の gemini が queue_timeout なら未着を記録して通常担当で判定します。合否担当の不在では合格できません。Task 自体の60分期限は別です。
-- 承認時に順番と両上限を満たして取得し、準備時の入力・HEAD・差分を再検証します。stale は未送信です。起動前なら取消で離脱します。登録だけで承認しないときは必ず cancel します。取り残された登録は期限で失効します。待機・取得プロセスの死亡を検出すると次に譲ります。
+- 承認時に順番と両上限を満たして取得し、承認済みの写しと固定コミット、制御資料を再検証します。stale は未送信です。起動前なら取消で離脱します。登録だけで承認しないときは必ず cancel します。取り残された登録は期限で失効します。待機・取得プロセスの死亡を検出すると次に譲ります。
 - CLI 起動後は gate 終了や対象の変化があっても止めません。不明時は同じ系列の recover だけを行います。遅着は終了20で `late`、`follow_up`（P0/P1の0始まり添字と重大度）が系列の state.json と失敗記録に残ります。元の回答を確認して呼び出し元にIssue候補を報告し、ゲートを開き直しません。所有台帳 review-owners.json を編集・削除しません。処理中の所有者が終了しても年齢だけで引き継ぎません。
 - 観測は `review-run queue metrics --since 2026-12-16T00:00:00+09:00 --until 2026-12-16T14:54:00+09:00`。UTC時刻・匿名UUIDv4・事象だけの review-queue.jsonl を登録時刻で集計し、上限時刻は除外します。基準は42/55、取得までの秒数のP90（nearest rank）は約240秒、先着が待機中に別の予約が取得した回数は1。旧履歴の未送信は断念だけ、回答後無効は未記録です。新履歴の unsent は取消・期限切れ・死亡・stale・確定した未送信、invalid は回答後無効を含みます。`overtakes` は登録順と異なる取得の回数で、優先通過や未準備者より先の取得も含みます。履歴は所有権を証明しません。
 
@@ -65,13 +65,36 @@ review-run queue cancel --review-dir "$dir" --ticket "$ticket"
 - 所有者の終了を確認し、同じ要求 ID の記録が終了済みで lock も無ければ、その場で予約を `orphaned` として解放します。記録が無い、壊れている、終了を確認できない場合は起動から1,800秒経過後に同じ生存確認を行い、活動中の証拠がなければ解放します。旧台帳は登録時刻が起点です。通常の待ち期限の設定はこの上限に影響しません。
 - 自動回収の対象はブラウザの枠です。元の系列と送信記録を保持し、未送信扱いや再送はしません。元のディレクトリで下記の `review-run recover` を使うと、同じ要求 ID のまま 直接利用と同じ列の末尾に回収用の予約を取り、遅着した回答の P0/P1 候補を記録します。閉じたゲートは再開しません。回収用の予約は `recovery_wait` として記録し、レビューの取得率の母数から除きます。
 
+### 固定入力と回収（0.6.0）
+
+spec・code・quality-gate とも、成功した preview の HEAD が判定対象です。承認を待つ間や送信後に作成者が編集、ステージ、未追跡追加、削除、commit、branch 切替をしても、元の SHA に対する結果が返ります。新しい HEAD の合否には使えません。新しい回では再 pin します。spec は documents、code は documents と `axis: both` の range、gate は campaign を使います。作業差分や spec の range は指定できません。
+
+作成前に元の対象、旧差分、削除・改名前の内容を確認します。機械検査は秘密名、秘密鍵の開始行、API キー、token、password、secret 等への値の代入を拒否します。テスト用の値も対象です。実データの有無や同一利用者の操作を機械的に保証できません。隔離が必要な資料は扱いません。承認前には manifest、prompt、全写しを全文確認します。Desktop Commander の読み先は `previews/<id>/input/` の files にある path だけです。source や repository は識別用です。元の repo、固定コミット、Git 管理外の review-dir、正本 catalog、packet、campaign、回答メモ、契約、記録先は維持します。
+
+配布は識別行などを含め1組16 MiB、単一4 MiB、一覧256件、変更パス延べ512件までです。系列4組、共有ホーム32組、同時作成は全体で4件までです。1組20 MiB を確保し同一ボリュームに1 GiB を残します。snapshot_busy や snapshot_space なら list と gc で確認し、snapshot_limit なら対象範囲を見直します。snapshot_io なら書き込み先を確認します。未承認分は予約取消・失効、世代更新、または24時間で回収対象になります。確認中に失効した場合は再準備します。
+
+```sh
+review-run snapshot list
+review-run snapshot gc --repo . --review-dir "$review_dir"
+# 未送信・未予約を確認して取り下げる場合のみ
+review-run snapshot gc --repo . --review-dir "$review_dir" --discard "$token"
+# 遅着した元回答と follow_up を照合し、候補がない場合も確認後に実行
+review-run snapshot gc --repo . --review-dir "$review_dir" --ack-late "$request_id"
+```
+
+run と recover の開始・終了時にも回収します。取消後や系列撤去前には gc を実行し、removed と pending を確認します。残件ゼロは0、保留・異常は20、使い方の誤りは64です。処理中や送信不明なら削除せず、元の要求を recover します。リンクや未知の項目、権限異常は統括へ返します。回収後の snapshot_path は配布時の履歴です。evidence_path、結果、正本の再比較に必要な本文は別に保存します。
+
+切替前に全 worktree と直接利用の受付を止め、旧版で予約・実行・未確定を排出します。旧版の pending は同じ版・同じホームで recover します。未解決なら移行を止めます。旧版の series と新版の snapshot-series は相互利用できません。台帳・要求・ログは移動も編集もせず、review-run、gemini-web-cli #58 互換確認、agents の順に揃えて新しい review-dir で開始します。切り戻しも受付停止・排出・遅着確認後、list と各 gc で残件ゼロを確認し、agents、review-run の順に戻します。
+
+導入前後の UTC 各24時間を `queue metrics --since <ISO> --until <ISO>` で比較します。attempts、acquired、wait_p90、stale、invalid、worktree_changed と運用担当の通信側 stats を並べ、未完件数、並列設定、種別を添えます。stale の詳細は系列の failed-runs、起動後の理由は state と照合します。snapshot_enabled は新形式の登録数、worktree_unknown は旧形式などの欠測数です。worktree_changed は新形式のみで、同一予約・同一理由を1回数えます。旧ログの欠測はゼロとみなさず、要求単位で補います。作成者の変更だけによる失効の目標は0件です。
+
 ### 準備と送信
 
 本人の PC で gemini-web-cli の iss-00043 対応版（PR #44 の 95c8467 以降、turn v2、チップ・回答ハッシュ・送信前のモデル選択記録に対応）を使います。旧記録に選択の証拠がない場合、新規回収で selected が null の回答は採用できません。専用 Chrome Beta、日本語 UI、同じアカウントで browser status、doctor --kind task、ログインと Desktop Commander 連携を確認します。認証や承認は本人が行い、処理中は他の操作をしません。既定は PATH の Node 24 以上と `/Volumes/990p2t/workspace/tools/gemini-web-cli/src/main.ts` です。GEMINI_WEB_CLI_NODE、GEMINI_WEB_CLI_REPO または単一実行ファイルの --gemini-cmd で指定できます。GEMINI_WEB_CLI_HOME（既定 ~/.gemini-web-cli）と対応版は回収完了まで維持します。既定の操作間隔1秒、Task の期限60分を使います。
 
 清浄な Git repo の直下で、Git が無視する .workbench を用意します。packet・campaign・回答メモは repo 内、文書と authority は原則として HEAD の通常ファイルに限ります。下記の SpecDock 正本だけ例外があります。spec と code は packet_version 2、documents、objective が必要です。code の range は祖先と今回の HEAD をともに40桁で記した `base..head`、quality-gate は campaign の base_sha と authority_paths を使います。この例外以外の外部資料、親参照、リンク、秘密名、binary、非 UTF-8 を含むと依頼できません。改名元や削除も対象です。
 
-spec と code の packet では、`repository` に Git 作業ツリーのルートの絶対パス、`worktree` に状態 `"clean"` を指定します（0.4.1 以降）。従来の `worktree` 省略とルートの絶対パス指定も使えます。Gemini は実際の作業ツリーに変更がある場合や、指定された状態やパスが一致しない場合は送信しません。
+spec と code の packet では、`repository` に Git 作業ツリーのルートの絶対パス、`worktree` に状態 `"clean"` を指定します（0.4.1 以降）。従来の `worktree` 省略とルートの絶対パス指定も使えます。preview 時に作業ツリーに変更がある場合や、指定された状態やパスが一致しない場合は準備できません。
 
 ```sh
 review_dir=.workbench/spec-review/demo/gemini
@@ -82,7 +105,7 @@ review-run run --repo . --kind spec --review-dir "$review_dir" --packet .workben
 code は --kind code と専用の packet、quality-gate は --kind quality-gate と --packet の代わりに --campaign .workbench/campaign.json を使います。目的・checkpoint ごとに独立した末尾 gemini の空のディレクトリを指定します。--slug の場合は通常のディレクトリの下に gemini/ が付きます。--output には同じ review-dir 直下の未使用の .json を指定できます。
 
 1. preview の終了0は準備完了（validated=false）です。表示された manifest、prompt、写しを全件読みます。差分、削除、過去の義務、設定、fixture、メモも含め、秘密、顧客情報、許可のない個人情報、他のレビューの情報がないことを確認します。判断できなければ停止します。
-2. 同じコマンドの --preview だけを `--approve-input <表示されたsha256>` に置き換えます。入力や引数が変われば再準備します。結果は0が合格、10が検証済み不合格、20が未取得です。最新の検証済み結果は latest.meta.json に対応します。途中の単独ファイルは使いません。
+2. 同じコマンドの --preview だけを `--approve-input <表示されたsha256>` に置き換えます。制御資料や引数を変える場合は再準備します。結果は0が合格、10が検証済み不合格、20が未取得です。最新の検証済み結果は latest.meta.json に対応します。途中の単独ファイルは使いません。
 3. 再評価は変更を commit し、再 pin 後、準備と承認の両方に --resume を付けます。任意の明示 ID は使えず、直近の回答の会話だけを最大3問まで継続できます。review-response.md を review-dir に置くか --response-note で指定します。自動検出は --no-response-note で止まります。新しい会話に移る場合は --resume を外します。読取不備で20でも回答済みの位置は進み、最後の0/10の義務は新会話にも引き継ぎます。通常2回と回復判断の管理は呼出し側が担います。
 
 ### SpecDock の正本を含める（0.3.3 以降）

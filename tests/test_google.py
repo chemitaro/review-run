@@ -104,6 +104,7 @@ def repo(tmp_path, monkeypatch):
     from test_prior_obligations_real_contract import setup_review
 
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
     layout = setup_review(tmp_path)
     root = tmp_path / "repo"
     (root / ".gitignore").write_text(".workbench/\n")
@@ -119,7 +120,6 @@ def repo(tmp_path, monkeypatch):
                 objective="review",
                 private="omit-me",
                 documents=[dict(role="spec", path="doc.md")],
-                range=git(root, "rev-parse", "HEAD~") + ".." + git(root, "rev-parse", "HEAD"),
             )
         )
     )
@@ -131,6 +131,8 @@ def test_google_input(repo, kind):
     from review_run.backends.gemini_web import Stop, approve, collect, preview
 
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     if kind == "quality-gate":
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
         repo.packet_path = None
@@ -139,6 +141,7 @@ def test_google_input(repo, kind):
     result = preview(repo, data, {"n": 1})
     m = approve(repo, collect(repo), {"n": 1}, result["sha256"])
     assert "omit-me" not in Path(m["prompt"]).read_text()
+    Path(m["files"][-1]["path"]).chmod(0o600)
     Path(m["files"][-1]["path"]).write_text("changed")
     with pytest.raises(Stop):
         approve(repo, collect(repo), {"n": 1}, result["sha256"])
@@ -147,7 +150,7 @@ def test_google_input(repo, kind):
 @pytest.mark.parametrize(
     "name,body", [("id_RSA2", b"text"), ("a", b"a\0b"), ("b", b"\xff"), ("a.SECRET", b"text"), ("test.PEM", b"x")]
 )
-def test_google_input_removed(repo, name, body):
+def test_google_snapshot_input_removed(repo, name, body):
     from review_run.backends.gemini_web import Stop, collect
 
     root = repo.repo_root
@@ -165,7 +168,7 @@ def test_google_input_removed(repo, name, body):
 
 
 @pytest.mark.parametrize("path", ["../repo/doc.md", "doc.link", "/etc/hosts", "missing.key"])
-def test_google_input_paths(repo, path):
+def test_google_snapshot_input_paths(repo, path):
     from review_run.backends.gemini_web import Stop, collect
 
     (repo.repo_root / ".workbench/doc.link").symlink_to(repo.repo_root / "doc.md")
@@ -193,6 +196,8 @@ def test_google_prior(repo, kind, tmp_path):
     from review_run.google import prior
 
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     gate = kind == "quality-gate"
     if gate:
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
@@ -496,6 +501,8 @@ def test_google_answer_dispositions(repo, fake, kind):
     from review_run.google import Stop, validate
 
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     row = reserve(repo, fake)
     obj = payload(repo, row["manifest"], True)
     finding = obj["result"]["findings"][0]
@@ -523,7 +530,7 @@ def test_google_answer_dispositions(repo, fake, kind):
 
 
 @pytest.mark.parametrize("point", ["answered", "result", "meta", "check", "latest"])
-def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
+def test_google_snapshot_recover_publish(repo, fake, tmp_path, monkeypatch, point):
     from review_run import google
 
     monkeypatch.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "u1"))
@@ -555,6 +562,7 @@ def test_google_publish(repo, fake, tmp_path, monkeypatch, point):
         mp.setattr(os, "replace", swap)
         with google.locked(repo.review_dir) as series, pytest.raises(KeyboardInterrupt):
             google.advance(repo, series, start=True)
+    (repo.repo_root / "doc.md").write_text("moved")
     for _ in range(2):
         with google.locked(repo.review_dir) as series:
             assert google.advance(repo, series)[0] == 0
@@ -579,6 +587,7 @@ def test_google_publish_guard(repo, fake, tmp_path, monkeypatch, mode):
         elif mode == "collision":
             Path(row["outputs"][1]).write_text("keep")
         elif mode == "changed":
+            Path(row["manifest"]["prompt"]).chmod(0o600)
             Path(row["manifest"]["prompt"]).write_text("other")
         else:
 
@@ -598,13 +607,14 @@ def test_google_publish_guard(repo, fake, tmp_path, monkeypatch, mode):
     monkeypatch.setattr(google.web, "invoke", alter)
     with google.locked(repo.review_dir) as series:
         rc, info = google.advance(repo, series, start=True)
+        if mode in ("dirty", "invalid", "missing"):
+            assert rc == 0 and info["reviewed_sha"] == row["head"]
+            return
         assert rc == 20 and not (repo.review_dir / "latest.meta.json").exists()
         if mode == "collision":
             assert Path(row["outputs"][1]).read_text() == "keep"
         else:
-            assert info["error"] == (
-                "worktree_digest_unavailable" if mode in ("invalid", "missing") else "worktree_changed"
-            )
+            assert info["error"] == "worktree_changed"
             assert not series.state["count"]
 
 
@@ -679,6 +689,8 @@ def cli(repo, fake, monkeypatch, tmp_path, capsys):
 @pytest.mark.parametrize("custom", [False, True])
 def test_google_real_contract(repo, cli, tmp_path, kind, custom):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     if kind == "quality-gate":
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
         repo.packet_path = None
@@ -714,7 +726,7 @@ def test_google_real_contract(repo, cli, tmp_path, kind, custom):
 
 @pytest.mark.parametrize("recovered", [True, False])
 def test_google_real_contract_missing_reads(repo, cli, tmp_path, recovered):
-    repo.kind = "code"
+    code_packet(repo)
     preview = cli("--preview")
     manifest = json.loads(Path(preview["manifest"]).read_text())
     obj = payload(repo, manifest)
@@ -753,6 +765,8 @@ def ready(repo, cli, tmp_path, *args, fail=False):
 @pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
 def test_google_real_contract_skill_inputs(repo, cli, tmp_path, kind):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     output = repo.review_dir / ("attempt-01.json" if kind == "quality-gate" else f"{kind}-1.json")
     if kind == "quality-gate":
         # The additional reviewer receives the v3 campaign alone, without the primary packet.
@@ -906,6 +920,8 @@ def test_google_real_contract_guard(repo, cli, tmp_path):
 @pytest.mark.parametrize("kind", ["quality-gate", "spec", "code"])
 def test_google_real_contract_prior(repo, cli, tmp_path, kind):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     if kind == "quality-gate":
         repo.campaign_path = repo.packet_path.with_name("campaign.json")
         repo.packet_path = None
@@ -977,6 +993,7 @@ def test_google_real_contract_node(repo, tmp_path, monkeypatch):
 
 def test_google_real_contract_snapshot(repo, cli, tmp_path):
     args, m = ready(repo, cli, tmp_path)
+    prompt = Path(m["prompt"]).read_text()
     info = cli(*args)
     doc = info["spec_bindings"][0]
     assert doc["delivery"] == "snapshot" and doc["snapshot_path"] == m["files"][0]["path"]
@@ -984,7 +1001,7 @@ def test_google_real_contract_snapshot(repo, cli, tmp_path):
     assert info["attempts"][0]["backend"] == "gemini-web"
     assert info["attempts"][0]["effort"] is None
     assert "answer" not in info["attempts"][0]
-    prompt = Path(m["prompt"]).read_text()
+    assert not Path(m["prompt"]).exists()
     assert "doc.md" in prompt and '"role":"spec"' in prompt and info["output_path"] in prompt
 
 
@@ -1095,7 +1112,7 @@ def test_google_input_ignore(repo):
 def test_google_input_collision(repo):
     from review_run.backends.gemini_web import collect, Stop
 
-    repo.kind = "code"
+    code_packet(repo)
     repo.response_note = repo.repo_root / "diff.patch"
     repo.response_note.write_text("note")
     git(repo.repo_root, "add", "diff.patch")
@@ -1218,6 +1235,7 @@ def test_google_real_contract_reject_publishing(repo, cli, tmp_path, monkeypatch
             cli(*args)
     dirty = repo.repo_root / "untracked"
     dirty.touch()
+    Path(m["prompt"]).chmod(0o600)
     if point == "collision":
         latest.write_text("foreign")
         assert cli("recover", rc=20)["recoverable"]
@@ -1257,7 +1275,9 @@ def test_google_real_contract_dependency(repo, cli, tmp_path, monkeypatch, depen
         assert not (tmp_path / "calls").exists()
     else:
         assert cli("recover", rc=20)["error"] == "worktree_changed"
-        assert len((tmp_path / "calls").read_text().splitlines()) == 1
+        assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+            "run", "status", "recover"
+        ]
 
 
 def test_google_existing_slug(repo, cli, tmp_path, monkeypatch):
@@ -1315,6 +1335,8 @@ def pin_canonical(repo, doc):
 @pytest.mark.parametrize("kind", ["spec", "quality-gate"])
 def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
     repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
     pin_canonical(repo, canonical)
     preview = cli("--preview")
     manifest = json.loads(Path(preview["manifest"]).read_bytes())
@@ -1332,7 +1354,7 @@ def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
 
 
 @pytest.mark.parametrize("resume", [True, False])
-def test_google_real_contract_canonical_compare(repo, cli, canonical, tmp_path, resume):
+def test_google_snapshot_recover_real_contract_canonical_compare(repo, cli, canonical, tmp_path, resume):
     pin_canonical(repo, canonical)
     args, first = ready(repo, cli, tmp_path)
     cli(*args)
@@ -1348,7 +1370,11 @@ def test_google_real_contract_canonical_compare(repo, cli, canonical, tmp_path, 
     repo.packet_path.write_text(json.dumps(packet))
     args, third = ready(repo, cli, tmp_path)
     assert "新版" in Path(third["files"][-1]["path"]).read_text()
-    Path(second["files"][1]["path"]).write_text("tampered")
+    evidence = Path(second["prompt"]).parent.parent / "canonical-1.txt"
+    assert "新版" in evidence.read_text()
+    evidence.chmod(0o600)
+    evidence.write_text("tampered")
+    evidence.chmod(0o400)
     cli(*args, rc=20)
     assert len((tmp_path / "sends").read_text().splitlines()) == 2
 
@@ -1377,7 +1403,9 @@ def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, 
         assert not (tmp_path / "calls").exists()
     else:
         assert cli("recover", rc=20)["error"] == "worktree_changed"
-        assert len((tmp_path / "calls").read_text().splitlines()) == 1
+        assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+            "run", "status", "recover"
+        ]
     assert not (repo.review_dir / "latest.meta.json").exists()
 
 
@@ -1400,7 +1428,7 @@ def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, 
         "branch",
     ],
 )
-def test_google_real_contract_canonical_rejected(repo, cli, canonical, tmp_path, case):
+def test_google_real_contract_snapshot_input_canonical_rejected(repo, cli, canonical, tmp_path, case):
     catalog = canonical.parents[1]
     doc = canonical
     if case.endswith(".md") or case == "untracked":
@@ -1419,7 +1447,7 @@ def test_google_real_contract_canonical_rejected(repo, cli, canonical, tmp_path,
     elif case == "branch":
         git(catalog, "branch", "-m", "other")
     elif case == "code":
-        repo.kind = "code"
+        code_packet(repo)
     if case.endswith(".md") or case in ("binary", "nonutf8", "symlink"):
         git(catalog, "add", "-f", str(doc))
         git(catalog, "commit", "-qm", "fixture")
@@ -1470,7 +1498,7 @@ def test_google_input_canonical_control_files(repo, canonical, source):
         collect(repo)
 
 
-def test_direct_approval_joins_fifo_and_rechecks_after_wait(repo, cli, tmp_path, monkeypatch):
+def test_snapshot_pin_direct_approval_joins_fifo_and_rechecks_after_wait(repo, cli, tmp_path, monkeypatch):
     from review_run import review_queue as rq
 
     args, _ = ready(repo, cli, tmp_path)
@@ -1481,9 +1509,9 @@ def test_direct_approval_joins_fifo_and_rechecks_after_wait(repo, cli, tmp_path,
         (repo.repo_root / "doc.md").write_text("changed while waiting")
         front.finish(key, "other", "not_sent")
     monkeypatch.setattr(rq.time, "sleep", release)
-    info = cli(*args, rc=20)
-    assert info["gemini"] == "stale"
-    assert not (tmp_path / "calls").exists()
+    info = cli(*args)
+    assert info["gemini"] == "committed"
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
     assert rq.metrics(rq.home() / "review-queue.jsonl")["acquired"] == 2
 
 
@@ -1523,6 +1551,10 @@ def test_late_p1_is_recorded_outside_gate(repo, cli, tmp_path, monkeypatch, chan
             (repo.repo_root / "other.txt").write_text("change")
         return obs
     monkeypatch.setattr(google.web, "invoke", after_launch)
+    if change == "dirty":
+        assert cli(*args, rc=10)["validated"]
+        assert len((tmp_path / "sends").read_text().splitlines()) == 1
+        return
     info = cli(*args, rc=20)
     assert info["late"] and info["sent"] == "unknown"
     assert info["follow_up"] == [{"index": 0, "severity": "P1"}]
@@ -1561,8 +1593,8 @@ def test_interrupt_then_changed_head_still_recovers_without_resending(repo, cli,
         with pytest.raises(KeyboardInterrupt):
             cli(*args)
     git(repo.repo_root, "commit", "--allow-empty", "-qm", "moved")
-    info = cli("recover", rc=20)
-    assert info["late"] and info["follow_up"] == [{"index": 0, "severity": "P1"}]
+    info = cli("recover", rc=10)
+    assert info["reviewed_sha"] == git(repo.repo_root, "rev-parse", "HEAD~")
     assert not info["recoverable"]
     assert len((tmp_path / "sends").read_text().splitlines()) == 1
 
@@ -1676,8 +1708,7 @@ def test_ticket_kind_and_head_checked_before_admission(repo, cli, tmp_path, caps
     q = Queue(home())
     series = str(repo.review_dir)
     for key in (ticket, q.register(series, "obsolete")):
-        args, _ = ready(repo, cli, tmp_path, "--queue-ticket", key)
-        assert cli(*args, rc=20)["gemini"] == "stale"
+        assert cli("--preview", "--queue-ticket", key, rc=20)["error"] in ("wrong_kind", "worktree_changed")
         assert "acquired_at" not in q.status(key, series)
     key = q.register(series, head)
     args, _ = ready(repo, cli, tmp_path, "--queue-ticket", key)
@@ -1710,3 +1741,547 @@ def test_review_child_measurements_and_takeover(repo, cli, tmp_path, monkeypatch
     ]
     assert queue.status(key, str(repo.review_dir))["active"] == 2
     assert (rq.home() / "review-queue.jsonl").read_text().count('"acquired"') == 2
+
+
+@pytest.mark.parametrize("value", ["API_KEY='sample-value'", '"access_token": "sample-value"',
+                                    "-----BEGIN OPENSSH PRIVATE KEY-----"])
+def test_snapshot_input_deleted_secret(repo, cli, tmp_path, value):
+    root = repo.repo_root
+    path = root / "removed.txt"
+    path.write_text(value)
+    git(root, "add", path.name)
+    git(root, "commit", "-qm", "old")
+    path.unlink()
+    git(root, "commit", "-qam", "delete")
+    code_packet(repo)
+    info = cli("--preview", rc=20)
+    assert info["error"] == "unsafe_input" and value not in str(info)
+    assert not (tmp_path / "calls").exists()
+
+
+def code_packet(repo):
+    repo.kind = "code"
+    packet = json.loads(repo.packet_path.read_text())
+    packet.update(axis="both", range=git(repo.repo_root, "rev-parse", "HEAD~") + ".."
+                  + git(repo.repo_root, "rev-parse", "HEAD"))
+    repo.packet_path.write_text(json.dumps(packet))
+
+
+@pytest.mark.parametrize("case", ["range", "axis", "alias", "dirty", "during", "note", "objective"])
+def test_snapshot_input_scope(repo, cli, tmp_path, monkeypatch, case):
+    from review_run.backends import gemini_web as web
+
+    if case == "axis":
+        code_packet(repo)
+    packet = json.loads(repo.packet_path.read_text())
+    if case == "alias":
+        packet["documents"].append(dict(role="decision", path="./doc.md"))
+    elif case == "range":
+        packet["range"] = "working-tree"
+    elif case == "axis":
+        packet["axis"] = "security"
+    elif case == "dirty":
+        (repo.repo_root / "other").touch()
+    elif case == "during":
+        original = web.collect
+
+        def collect(*args):
+            data = original(*args)
+            (repo.repo_root / "other").touch()
+            return data
+
+        monkeypatch.setattr(web, "collect", collect)
+    elif case == "objective":
+        packet["objective"] = "password=example"
+    repo.packet_path.write_text(json.dumps(packet))
+    args = ["--response-note", str(repo.repo_root / "doc.md")] if case == "note" else []
+    cli("--preview", *args, rc=64 if case == "alias" else 20)
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_snapshot_input_sealed(repo, cli, kind):
+    import hashlib
+
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    elif kind == "quality-gate":
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+    result = cli("--preview")
+    path = Path(result["manifest"])
+    assert path.parent.name == "input"
+    assert path.parent.stat().st_mode & 0o777 == 0o500
+    assert path.parent.parent.stat().st_mode & 0o777 == 0o700
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == result["sha256"]
+    manifest = json.loads(path.read_bytes())
+    assert manifest["version"] == 1 and manifest["series"] in manifest["candidate"]["req"]
+    for file in path.parent.iterdir():
+        assert file.stat().st_mode & 0o777 == 0o400 and file.stat().st_nlink == 1
+    assert (path.parent / "campaign.json").exists() == (kind == "quality-gate")
+    assert all(Path(f["path"]).parent == path.parent for f in manifest["files"])
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_snapshot_limit_file(repo, cli, delta):
+    doc = repo.repo_root / "doc.md"
+    doc.write_bytes(b"a" * (4 * 1024**2 - 66 + delta))
+    git(repo.repo_root, "commit", "-qam", "size")
+    info = cli("--preview", rc=20 if delta > 0 else 0)
+    if delta > 0:
+        assert info["error"] == "snapshot_limit"
+    else:
+        assert Path(info["files"][0]["path"]).stat().st_size == 4 * 1024**2 + delta
+
+
+def test_snapshot_limit_slots(repo, cli, tmp_path):
+    for _ in range(4):
+        cli("--preview")
+    assert cli("--preview", rc=20)["error"] == "snapshot_busy"
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_snapshot_limit_space(repo, cli, monkeypatch, delta):
+    import shutil
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=1044 * 1024**2 + delta))
+    result = cli("--preview", rc=20 if delta < 0 else 0)
+    if delta < 0:
+        assert result["error"] == "snapshot_space"
+
+
+def test_snapshot_limit_enospc(repo, cli, tmp_path, monkeypatch):
+    import errno
+    from review_run import snapshot
+
+    put = snapshot.put
+
+    def full(fd, name, raw):
+        put(fd, name, raw)
+        if name == "prompt.md":
+            raise OSError(errno.ENOSPC, "full")
+
+    monkeypatch.setattr(snapshot, "put", full)
+    assert cli("--preview", rc=20)["error"] == "snapshot_io"
+    assert not list(repo.review_dir.rglob("read-*.txt"))
+    assert not json.loads((tmp_path / "u1/snapshots.json").read_bytes())
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_limit_parallel(repo, tmp_path):
+    from review_run import snapshot
+    from review_run.backends.gemini_web import Stop
+
+    home = tmp_path / "u1"
+    for n in range(4):
+        snapshot.reserve(repo, str(n), home)
+    with pytest.raises(Stop, match="snapshot_busy"):
+        snapshot.reserve(repo, "fifth", home)
+    for n in range(4, 32):
+        with snapshot.allocations(home) as entries:
+            for row in entries.values():
+                row["state"] = "sealed"
+        snapshot.reserve(repo, str(n), home)
+    with pytest.raises(Stop, match="snapshot_busy"):
+        snapshot.reserve(repo, "last", home)
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_snapshot_limit_aggregate(delta):
+    from review_run.backends.gemini_web import check_size, Stop
+
+    part = b"x" * (4 * 1024**2)
+    files = dict.fromkeys(range(3), part)
+    files[3] = b"y" * (len(part) + delta)
+    if delta > 0:
+        with pytest.raises(Stop, match="snapshot_limit"):
+            check_size(files)
+        with pytest.raises(Stop, match="snapshot_limit"):
+            check_size(dict.fromkeys(range(257), b"x"))
+    else:
+        check_size(files)
+        check_size(dict.fromkeys(range(256 + delta), b"x"))
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+@pytest.mark.parametrize("ticket", [False, True])
+def test_snapshot_pin_real_contract(repo, cli, tmp_path, kind, ticket):
+    from review_run.review_queue import Queue, home
+    from hashlib import sha256
+
+    root = repo.repo_root
+    head = git(root, "rev-parse", "HEAD")
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    elif kind == "quality-gate":
+        repo.campaign_path = repo.packet_path.with_name("campaign.json")
+        repo.packet_path = None
+        campaign = json.loads(repo.campaign_path.read_bytes())
+        doc = root / "doc.md"
+        campaign["authority_paths"] = [dict(path=str(doc), sha256=sha256(doc.read_bytes()).hexdigest())]
+        repo.campaign_path.write_text(json.dumps(campaign))
+    options = ["--expected-sha", head]
+    if ticket:
+        options += ["--queue-ticket", Queue(home()).register(str(repo.review_dir), head, kind=kind)]
+    args, manifest = ready(repo, cli, tmp_path, *options, fail=ticket)
+    git(root, "switch", "-qc", "moved")
+    (root / "doc.md").unlink()
+    git(root, "commit", "-qam", "move")
+    (root / "staged").touch()
+    git(root, "add", "staged")
+    info = cli(*args, rc=10 if ticket else 0)
+    assert info["reviewed_sha"] == head
+    for path in manifest["candidate"]["outputs"] + [repo.review_dir / "latest.meta.json"]:
+        assert json.loads(Path(path).read_bytes())["reviewed_sha"] == head
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("case", ["mode", "content", "link", "unknown", "note", "control", "index"])
+def test_snapshot_pin_substitution(repo, cli, tmp_path, case):
+    args, m = ready(repo, cli, tmp_path)
+    path = Path(m["files"][0]["path"])
+    if case in ("mode", "content"):
+        path.chmod(0o600)
+        if case == "content":
+            path.write_text("tampered")
+            path.chmod(0o400)
+    elif case == "link":
+        os.link(path, tmp_path / "other")
+    elif case == "unknown":
+        path.parent.chmod(0o700)
+        (path.parent / "extra").touch()
+        path.parent.chmod(0o500)
+    elif case == "note":
+        (repo.review_dir / "review-response.md").touch()
+    elif case == "control":
+        repo.packet_path.write_text("{}")
+    else:
+        (path.parent.parent / "index.json").unlink()
+    assert cli(*args, rc=20)["gemini"] == "stale"
+    assert not (tmp_path / "calls").exists()
+    assert not (repo.review_dir / "latest.meta.json").exists()
+
+
+def test_snapshot_recover_corrupt_input_real_contract(repo, cli, tmp_path):
+    args, manifest = ready(repo, cli, tmp_path, fail=True)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(10, "ANSWER_EXTRACTION_FAILED", "sent")))
+    assert cli(*args, rc=20)["recoverable"]
+    Path(manifest["prompt"]).chmod(0o600)
+    control.write_text("{}")
+    info = cli("recover", rc=20)
+    assert info["phase"] == "invalid" and info["late"]
+    assert info["follow_up"] == [{"index": 0, "severity": "P1"}]
+    assert not (repo.review_dir / "latest.meta.json").exists()
+    assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
+        "run", "status", "recover"
+    ]
+
+
+def snapshots(repo, capsys, *args, rc=0):
+    from review_run.cli import main
+
+    target = ["gc", "--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir)]
+    result = main(["snapshot", *(["list"] if args == ("list",) else [*target, *args])])
+    info = json.loads(capsys.readouterr().out)
+    assert result == rc, info
+    return info
+
+
+def test_snapshot_gc_terminal_real_contract(repo, cli, tmp_path, capsys):
+    args, manifest = ready(repo, cli, tmp_path)
+    info = cli(*args)
+    assert not Path(manifest["prompt"]).parent.exists()
+    assert Path(info["evidence_path"]).is_file()
+    assert cli("recover")["validated_count"] == 1
+    assert snapshots(repo, capsys)["removed"] == 0
+    assert snapshots(repo, capsys, "list")["snapshots"] == []
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_snapshot_gc_discard_and_busy(repo, cli, capsys, tmp_path):
+    from review_run.google import locked
+
+    first = cli("--preview")
+    second = cli("--preview")
+    assert len(snapshots(repo, capsys, "list")["snapshots"]) == 2
+    with locked(repo.review_dir):
+        assert snapshots(repo, capsys, rc=20)["error"] == "series_busy"
+    result = snapshots(repo, capsys, "--discard", first["sha256"], rc=20)
+    assert result["removed"] == 1 and result["pending"][0]["reason"] == "awaiting_approval"
+    assert not Path(first["prompt"]).exists() and Path(second["prompt"]).exists()
+    assert snapshots(repo, capsys, "--discard", second["sha256"])["removed"] == 1
+    cli("--approve-input", second["sha256"], rc=20)
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_gc_late_real_contract(repo, cli, capsys, tmp_path):
+    from review_run.review_queue import Queue, home
+
+    args, manifest = ready(repo, cli, tmp_path)
+    control = tmp_path / "control"
+    control.write_text(json.dumps(failure(7, "DEADLINE_EXCEEDED", "sent")))
+    info = cli(*args, rc=20)
+    Queue(home()).close(info["ticket"], str(repo.review_dir))
+    assert snapshots(repo, capsys, rc=20)["pending"][0]["reason"] == "recover_required"
+    assert snapshots(repo, capsys, "--discard", args[1], rc=20)["error"] == "cannot_discard"
+    control.write_text("{}")
+    late = cli("recover", rc=20)
+    assert late["late"] and late["follow_up"] == []
+    assert snapshots(repo, capsys, rc=20)["pending"][0]["reason"] == "ack_late_required"
+    assert Path(manifest["prompt"]).exists()
+    assert snapshots(repo, capsys, "--ack-late", late["request_id"])["removed"] == 1
+    assert not Path(manifest["prompt"]).exists()
+    assert cli("recover", rc=20)["late"]
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_snapshot_gc_resume_unlink(repo, cli, capsys, tmp_path, monkeypatch):
+    args, manifest = ready(repo, cli, tmp_path)
+    unlink = os.unlink
+
+    def fail(name, **kwargs):
+        if name == "prompt.md":
+            raise PermissionError
+        return unlink(name, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "unlink", fail)
+        assert cli(*args)["validated"]
+    assert (Path(manifest["prompt"]).parent.parent / "deleting").exists()
+    assert snapshots(repo, capsys)["removed"] == 1
+    assert snapshots(repo, capsys)["removed"] == 0
+
+
+@pytest.mark.parametrize("case", ["unknown", "link"])
+def test_snapshot_gc_unsafe(repo, cli, capsys, tmp_path, case):
+    preview = cli("--preview")
+    folder = Path(preview["prompt"]).parent
+    folder.chmod(0o700)
+    other = tmp_path / "other"
+    other.write_text("keep")
+    if case == "unknown":
+        (folder / "read-999.txt").touch()
+    else:
+        (folder / "prompt.md").unlink()
+        (folder / "prompt.md").symlink_to(other)
+    folder.chmod(0o500)
+    assert snapshots(repo, capsys, "--discard", preview["sha256"], rc=20)["removed"] == 0
+    assert folder.exists() and other.read_text() == "keep"
+
+
+def test_snapshot_gc_series_isolation(repo, cli, capsys, tmp_path):
+    first = cli("--preview")
+    original = repo.review_dir
+    repo.review_dir = repo.repo_root / ".workbench/other/gemini"
+    second = cli("--preview")
+    repo.review_dir = original
+    assert snapshots(repo, capsys, "--discard", first["sha256"])["removed"] == 1
+    assert Path(second["prompt"]).is_file()
+    assert len(snapshots(repo, capsys, "list")["snapshots"]) == 1
+
+
+def test_snapshot_gc_expiry_and_crash(repo, cli, capsys, monkeypatch):
+    from review_run import snapshot, review_queue
+    import time
+
+    preview = cli("--preview")
+    state = json.loads((repo.review_dir / "state.json").read_bytes())
+    snapshot.reserve(repo, state["uuid"], review_queue.home())
+    assert snapshots(repo, capsys, rc=20)["removed"] == 1
+    created = snapshots(repo, capsys, "list")["snapshots"][0]["created"]
+    monkeypatch.setattr(time, "time", lambda: created + 86400)
+    assert snapshots(repo, capsys)["removed"] == 1
+    assert not Path(preview["prompt"]).exists()
+
+
+def test_snapshot_gc_commit_crash_real_contract(repo, cli, tmp_path, capsys, monkeypatch):
+    from review_run import review_queue
+
+    args, manifest = ready(repo, cli, tmp_path)
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(review_queue.Queue, "end", stop)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    assert Path(manifest["prompt"]).exists()
+    assert snapshots(repo, capsys, rc=20)["pending"][0]["reason"] == "owner_active"
+    monkeypatch.setattr(review_queue, "exited", lambda pid: True)
+    assert snapshots(repo, capsys)["removed"] == 1
+    assert cli("recover")["validated_count"] == 1
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_snapshot_versions(repo, cli):
+    preview = cli("--preview")
+    state = json.loads((repo.review_dir / "state.json").read_bytes())
+    assert state["snapshot_version"] == 1
+    assert not (repo.review_dir / "series").exists()
+    assert (repo.review_dir / "snapshot-series").read_text() == state["uuid"]
+    # The legacy initializer accepts only lock and review-response.md without its marker.
+    assert {p.name for p in repo.review_dir.iterdir()} - {"lock", "review-response.md"}
+    repo.review_dir = repo.repo_root / ".workbench/legacy/gemini"
+    repo.review_dir.mkdir(parents=True)
+    marker = repo.review_dir / "series"
+    marker.write_text("legacy")
+    assert cli("--approve-input", preview["sha256"], rc=20)["error"] == "legacy_series"
+    assert cli("--preview", rc=20)["error"] == "legacy_series"
+    assert marker.read_text() == "legacy" and not (repo.review_dir / "state.json").exists()
+
+
+def test_snapshot_input_registration_branch(repo, cli, capsys, tmp_path):
+    from review_run.cli import main
+
+    head = git(repo.repo_root, "rev-parse", "HEAD")
+    assert main(["queue", "register", "--kind", "spec", "--repo", str(repo.repo_root),
+                 "--review-dir", str(repo.review_dir), "--expected-sha", head]) == 0
+    ticket = json.loads(capsys.readouterr().out)["ticket"]
+    git(repo.repo_root, "switch", "-qc", "same-commit")
+    assert cli("--preview", "--queue-ticket", ticket, rc=20)["error"] == "worktree_changed"
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("source", ["control", "catalog", "note"])
+def test_snapshot_metrics_stale_detail(repo, cli, tmp_path, canonical, source):
+    from review_run.review_queue import Queue, home, metrics
+
+    if source == "catalog":
+        pin_canonical(repo, canonical)
+    note = repo.review_dir / "review-response.md"
+    if source == "note":
+        note.write_text("response")
+    ticket = Queue(home()).register(str(repo.review_dir), git(repo.repo_root, "rev-parse", "HEAD"))
+    args, _ = ready(repo, cli, tmp_path, "--queue-ticket", ticket)
+    {"control": repo.packet_path, "catalog": canonical, "note": note}[source].write_text("tampered")
+    info = cli(*args, rc=20)
+    assert info["gemini"] == "stale"
+    assert json.loads(Path(info["failed_run"]).read_bytes())["detail"] == source + "_changed"
+    assert metrics(home() / "review-queue.jsonl")["stale"] == 1
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_gc_discard_waiting_ticket(repo, cli, capsys):
+    from review_run.review_queue import Queue, home
+
+    q = Queue(home())
+    key = q.register(str(repo.review_dir), git(repo.repo_root, "rev-parse", "HEAD"))
+    preview = cli("--preview", "--queue-ticket", key)
+    assert snapshots(repo, capsys, "--discard", preview["sha256"], rc=20)["removed"] == 0
+    q.close(key, str(repo.review_dir))
+    assert snapshots(repo, capsys)["removed"] == 1
+
+
+def test_snapshot_limit_concurrent_processes(repo, tmp_path):
+    script = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from review_run.snapshot import reserve
+from review_run.backends.gemini_web import Stop
+root = Path(sys.argv[1])
+cfg = SimpleNamespace(review_dir=root, repo_root=root)
+print("ready", flush=True)
+sys.stdin.readline()
+try:
+    print(reserve(cfg, sys.argv[2], root / 'home')['id'])
+except Stop as e:
+    print(e)
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(n)], env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for n in range(5)]
+    try:
+        for child in workers:
+            assert child.stdout.readline() == "ready\n"
+        for child in workers:
+            child.stdin.write("go\n")
+            child.stdin.flush()
+    finally:
+        results = [child.communicate()[0].strip() for child in workers]
+    assert all(child.returncode == 0 for child in workers)
+    assert results.count("snapshot_busy") == 1 and len(set(results)) == 5
+    assert len(json.loads((tmp_path / "home/snapshots.json").read_bytes())) == 4
+
+
+def test_snapshot_pin_control_during_seal(repo, cli, monkeypatch):
+    from review_run.backends import gemini_web as web
+
+    original = web.seal
+
+    def change(*args):
+        result = original(*args)
+        repo.packet_path.write_text("{}")
+        return result
+
+    monkeypatch.setattr(web, "seal", change)
+    assert cli("--preview", rc=20)["error"] == "control_changed"
+
+
+def test_snapshot_limit_change_count(repo, cli):
+    root = repo.repo_root
+    for n in range(513):
+        (root / f"old{n}").write_text("deleted\n")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "add")
+    base = git(root, "rev-parse", "HEAD")
+    for n in range(513):
+        (root / f"old{n}").unlink()
+        if n >= 510:
+            git(root, "commit", "-qam", "delete")
+            code_packet(repo)
+            packet = json.loads(repo.packet_path.read_text())
+            packet["range"] = base + ".." + git(root, "rev-parse", "HEAD")
+            repo.packet_path.write_text(json.dumps(packet))
+            repo.review_dir = root / ".workbench" / str(n) / "gemini"
+            info = cli("--preview", rc=20 if n == 512 else 0)
+            if n == 512:
+                assert info["error"] == "snapshot_limit"
+            else:
+                assert Path(info["files"][-1]["path"]).read_text().count("-deleted") == n + 1
+
+
+def test_snapshot_input_deleted_patch_name(repo, cli):
+    root = repo.repo_root
+    path = root / "diff.patch"
+    path.write_text("old")
+    git(root, "add", path.name)
+    git(root, "commit", "-qm", "old")
+    path.unlink()
+    git(root, "commit", "-qam", "removed")
+    code_packet(repo)
+    assert cli("--preview", rc=20)["error"] == "ambiguous_patch"
+
+
+def test_snapshot_pin_owner_changed(repo, cli, tmp_path):
+    args, manifest = ready(repo, cli, tmp_path)
+    owner = Path(manifest["prompt"]).parent.parent / "owner.json"
+    data = json.loads(owner.read_bytes())
+    owner.chmod(0o600)
+    owner.write_text(json.dumps(dict(data, created=0)))
+    owner.chmod(0o400)
+    assert cli(*args, rc=20)["gemini"] == "stale"
+    assert not (tmp_path / "calls").exists()
+
+
+def test_snapshot_input_index_only_dirty(repo, cli):
+    root = repo.repo_root
+    doc = root / "doc.md"
+    original = doc.read_bytes()
+    doc.write_text("staged")
+    git(root, "add", "doc.md")
+    doc.write_bytes(original)
+    assert not git(root, "diff", "HEAD")
+    assert cli("--preview", rc=20)["error"] == "worktree_changed"
+
+
+def test_snapshot_limit_nested_control(repo, cli):
+    raw = repo.packet_path.read_text()[:-1]
+    repo.packet_path.write_text(raw + ',"extra":' + "[" * 1500 + "]" * 1500 + "}")
+    assert cli("--preview", rc=20)["error"] == "snapshot_limit"
