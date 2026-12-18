@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any, NoReturn
 from uuid import uuid4
 
-from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
+from .circuit import (
+    DEFAULT_RECHECK_SECONDS, close_circuit, is_circuit_open, is_quota_exhausted_error, record_api_credit, trip_circuit,
+)
 from .config import DEFAULT_API_BACKEND, resolve_secret_value
 from .contracts import (
     PriorObligationsError, fetch_prior_obligations, get_worktree_digest, method_path_for, run_validate_review,
@@ -32,6 +34,7 @@ from .spec_loader import (
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PI_EXTENSION_PATH = PACKAGE_ROOT / "pi_extensions" / "readonly_git.ts"
+PI_THINKING_EXTENSION_PATH = PACKAGE_ROOT / "pi_extensions" / "anthropic_thinking.ts"
 
 
 @dataclass
@@ -72,6 +75,7 @@ class RunConfig:
     gemini_cmd: str | None = None
     google_arguments: str | None = None
     queue_ticket: str | None = None
+    circuit_recheck_seconds: float = DEFAULT_RECHECK_SECONDS
 
 
 @dataclass(frozen=True)
@@ -102,8 +106,8 @@ class InvokeResult:
     detail: str = ""
 
 
-def classify_failure(stderr: str, stdout: str) -> str:
-    if is_quota_exhausted_error(stderr + "\n" + stdout):
+def classify_failure(stderr: str, stdout: str, billing_tier: str) -> str:
+    if is_quota_exhausted_error(stderr + "\n" + stdout, billing_tier):
         return "quota_exhausted"
     if "json-schema" in stderr.lower():
         return "schema_rejected"
@@ -117,6 +121,9 @@ ANSI_ESCAPE = re.compile(
 )
 
 
+URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
 def sanitize_detail(text: str, secrets: list[str]) -> str:
     for secret in secrets:
         text = text.replace(secret, "***")
@@ -125,6 +132,8 @@ def sanitize_detail(text: str, secrets: list[str]) -> str:
         clean = "".join(ch for ch in line if ch.isprintable()).strip()
         for secret in secrets:
             clean = clean.replace(secret, "***")
+        # Provider limit messages link to account pages whose URLs can carry key or organization IDs.
+        clean = URL_PATTERN.sub("<url>", clean)
         if clean:
             return clean[:200]
     return ""
@@ -601,7 +610,7 @@ def _invoke_anthropic(
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
-            reason_code=classify_failure(proc.stderr, proc.stdout), cli_exit_code=proc.returncode, detail=combined_err,
+            reason_code=classify_failure(proc.stderr, proc.stdout, candidate.billing_tier), cli_exit_code=proc.returncode, detail=combined_err,
         )
 
     wrapper = _extract_json_object(proc.stdout)
@@ -670,7 +679,7 @@ def _invoke_openai(
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
-            reason_code=classify_failure(proc.stderr, proc.stdout), cli_exit_code=proc.returncode, detail=combined_err,
+            reason_code=classify_failure(proc.stderr, proc.stdout, candidate.billing_tier), cli_exit_code=proc.returncode, detail=combined_err,
         )
 
     payload = _extract_json_object(raw_out)
@@ -688,7 +697,9 @@ def _invoke_openai(
     )
 
 
-def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -> dict[str, str]:
+def build_pi_env(
+    cfg: RunConfig, provider: str, api_key: str, agent_dir: Path, effort: str | None = None,
+) -> dict[str, str]:
     # Pi gives this OAuth token precedence over ANTHROPIC_API_KEY.
     credential_names = {
         "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY",
@@ -706,6 +717,9 @@ def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -
         "REVIEW_RUN_PI_REPO_ROOT": str(cfg.repo_root.resolve()),
         f"{provider.upper()}_API_KEY": api_key,
     })
+    if effort:
+        # Read by anthropic_thinking.ts, which sends Claude 5 models adaptive thinking at this effort.
+        env["REVIEW_RUN_PI_EFFORT"] = effort
     return env
 
 
@@ -754,6 +768,16 @@ def pi_home(cfg: RunConfig, provider: str) -> Path:
     return cfg.review_dir / ".review-home" / f"pi-{provider}"
 
 
+def with_pi_output_schema(prompt: str, schema_text: str, expected_sha: str) -> str:
+    """Pi cannot enforce an output schema, so its prompt carries the contract schema itself."""
+    return (
+        f"{prompt.rstrip()}\n\n## 出力の JSON Schema\n\n"
+        "最後の応答は、次の JSON Schema に合う JSON の object だけにしてください。"
+        f"`reviewed_sha` には実行対象の expected_sha `{expected_sha}` を入れてください。\n\n"
+        f"```json\n{schema_text if schema_text.endswith(chr(10)) else schema_text + chr(10)}```\n"
+    )
+
+
 def _invoke_pi(
     cfg: RunConfig, candidate: Candidate, api_key: str, prompt: str, session_file: Path | None,
 ) -> InvokeResult:
@@ -771,7 +795,8 @@ def _invoke_pi(
         cmd = [
             cfg.pi_cmd, "-p", "--mode", "json",
             "--provider", candidate.provider, "--model", candidate.model, "--thinking", candidate.effort,
-            "--tools", "read,grep,find,ls,git_readonly", "--no-extensions", "-e", str(PI_EXTENSION_PATH),
+            "--tools", "read,grep,find,ls,git_readonly", "--no-extensions",
+            "-e", str(PI_EXTENSION_PATH), "-e", str(PI_THINKING_EXTENSION_PATH),
             "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--offline",
             "--session-dir", str(sessions), "--append-system-prompt",
             system_prompt.replace("{repo_root}", str(cfg.repo_root.resolve())),
@@ -780,7 +805,9 @@ def _invoke_pi(
             cmd.extend(["--session", str(session_file)])
         with tempfile.TemporaryDirectory(prefix="review-run-pi-agent-") as agent_dir:
             proc = subprocess.run(
-                cmd, input=prompt, cwd=workspace, env=build_pi_env(cfg, candidate.provider, api_key, Path(agent_dir)),
+                cmd, input=prompt, cwd=workspace, env=build_pi_env(
+                    cfg, candidate.provider, api_key, Path(agent_dir), candidate.effort,
+                ),
                 capture_output=True, encoding="utf-8", errors="replace", check=False,
             )
     except (OSError, RuntimeError) as exc:
@@ -789,8 +816,14 @@ def _invoke_pi(
     final = run.final
     error_text = final.get("errorMessage") if final is not None else None
     error_text = error_text if isinstance(error_text, str) else ""
-    if proc.returncode or (final is not None and final.get("stopReason") in ("error", "aborted")):
-        reason = "quota_exhausted" if is_quota_exhausted_error(proc.stderr + "\n" + error_text) else "cli_failed"
+    stop_reason = final.get("stopReason") if final is not None else None
+    if not proc.returncode and stop_reason == "error":
+        # Pi reports a provider error response as a normal exit; its stderr may hold unrelated warnings.
+        reason = "quota_exhausted" if is_quota_exhausted_error(error_text) else "api_error"
+        return InvokeResult(reason_code=reason, cli_exit_code=0, detail=error_text)
+    if proc.returncode or stop_reason == "aborted":
+        evidence = error_text if final is not None else proc.stderr
+        reason = "quota_exhausted" if is_quota_exhausted_error(evidence) else "cli_failed"
         return InvokeResult(reason_code=reason, cli_exit_code=proc.returncode, detail=error_text or proc.stderr)
     if final is None:
         return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail="no final assistant message")
@@ -930,10 +963,30 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
             elif tier == "api_credit":
                 if not api_keys[provider]:
                     reason = "missing_api_key"
-                elif is_circuit_open(provider)[0]:
+                elif is_circuit_open(provider, recheck_seconds=cfg.circuit_recheck_seconds)[0]:
                     reason = "circuit_open"
             candidates.append(Candidate(provider, tier, model, efforts[provider], backend_for(cfg, provider, tier), reason))
     return candidates
+
+
+def api_credit_fallback(chosen: Candidate, attempts: list[dict[str, Any]], cfg: RunConfig) -> dict[str, Any] | None:
+    """Show that a subscription run did not use API credit, and why, without any raw provider text."""
+    if chosen.billing_tier != "subscription":
+        return None
+    unused = [
+        {key: row[key] for key in ("provider", "outcome", "reason_code")}
+        for row in attempts
+        if row["billing_tier"] == "api_credit"
+        and (row["outcome"] == "failed" or row["reason_code"] in ("circuit_open", "missing_api_key"))
+    ]
+    if not unused:
+        return None
+    circuit = {}
+    for provider in dict.fromkeys(row["provider"] for row in unused):
+        is_open, info = is_circuit_open(provider, recheck_seconds=cfg.circuit_recheck_seconds)
+        if is_open:
+            circuit[provider] = {"next_check_at": info["next_check_at"]}
+    return {"to": f"{chosen.provider}/subscription", "attempts": unused, "circuit": circuit}
 
 
 def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
@@ -969,7 +1022,8 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
     try:
         schema_text = json.dumps(to_anthropic_output_schema(load_contract_schema(schema_file)))
-    except RuntimeError as exc:
+        contract_schema_text = schema_file.read_text(encoding="utf-8")
+    except (OSError, RuntimeError) as exc:
         return 64, {"ok": False, "error": str(exc)}
 
     latest_path = cfg.review_dir / "latest.meta.json"
@@ -1147,11 +1201,16 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             elif candidate.backend == "codex":
                 result = _invoke_openai(cfg, candidate, api_keys[provider], prompt, resume_sid)
             else:
-                result = _invoke_pi(cfg, candidate, api_keys[provider], prompt, pi_session)
+                result = _invoke_pi(
+                    cfg, candidate, api_keys[provider],
+                    with_pi_output_schema(prompt, contract_schema_text, expected_sha), pi_session,
+                )
             attempts.append(candidate.record(
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,
             ))
+            if tier == "api_credit":
+                record_api_credit(provider, attempts[-1])
             if result.reason_code:
                 detail = sanitize_detail(result.detail, secrets)
                 diagnostic = f"review-run: attempt {provider}/{tier} failed ({result.reason_code})"
@@ -1166,6 +1225,8 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
         if result.payload is not None:
             payload = result.payload
             chosen = candidate
+            if tier == "api_credit":
+                close_circuit(provider)
             resumed_used = can_resume
             if candidate != primary or (wanted_resume and not resumed_used):
                 fallback_reason = next(
@@ -1175,7 +1236,7 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             continue
 
         if tier == "api_credit" and result.reason_code == "quota_exhausted":
-            trip_circuit(provider, result.reason_code)
+            trip_circuit(provider, result.reason_code, recheck_seconds=cfg.circuit_recheck_seconds)
             continue
 
     if payload is None or chosen is None:
@@ -1191,6 +1252,15 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             f"{chosen.provider}/{chosen.billing_tier} ({fallback_reason})",
             file=sys.stderr,
         )
+    credit_fallback = api_credit_fallback(chosen, attempts, cfg)
+    if credit_fallback is not None:
+        skipped_credit = ", ".join(
+            f"{row['provider']}/api_credit {row['reason_code']}" for row in credit_fallback["attempts"]
+        )
+        print(
+            f"review-run: WARNING: API credit not used: {skipped_credit}; ran on {credit_fallback['to']}",
+            file=sys.stderr,
+        )
     route_summary = {
         "provider": chosen.provider,
         "backend": chosen.backend,
@@ -1200,6 +1270,7 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
         "fallback": fallback_reason is not None,
         "fallback_reason": fallback_reason,
         "attempts": attempts,
+        "api_credit_fallback": credit_fallback,
         "resumed": resumed_used,
     }
 

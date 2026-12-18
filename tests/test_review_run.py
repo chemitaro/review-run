@@ -52,6 +52,10 @@ if mode == "quota_fail_api" and rec["has_api_key"]:
     sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
     sys.exit(1)
 
+if mode == "generic_quota":
+    sys.stderr.write("Error: quota exceeded\\n")
+    sys.exit(1)
+
 if mode.lower() == "credit_balance_exhausted" and rec["has_api_key"]:
     sys.stderr.write("Error: 429 " + json.dumps({{"code": mode}}) + "\\n")
     sys.exit(1)
@@ -450,6 +454,7 @@ def test_status_resolves_settings_without_legacy_circuit_reason(tmp_path, capsys
     monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path))
     (tmp_path / "circuit-anthropic.json").write_text(
         json.dumps({"month": datetime.now(timezone.utc).strftime("%Y-%m"), "open": True,
+                    "tripped_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "reason": "legacy secret"}),
         encoding="utf-8",
     )
@@ -622,6 +627,52 @@ def test_credit_balance_opens_provider_circuit(tmp_path, capsys, monkeypatch, pr
     assert json.loads((state / f"circuit-{provider}.json").read_text(encoding="utf-8"))["open"] is True
 
 
+@pytest.mark.parametrize("text", [
+    "Your API key has REACHED its configured spend limit.", "Error code: Insufficient_Quota",
+    "You EXCEEDED YOUR CURRENT QUOTA, please check your plan", "billing_hard_limit_reached",
+    "Billing Hard Limit has been reached", "CREDIT_BALANCE_EXHAUSTED",
+    "Your Credit Balance Is Too Low to access the API",
+    "You have reached your specified API usage limits.",
+    "You have Reached Your Specified Workspace API Usage Limits.",
+])
+def test_quota_patterns_match_known_limit_messages(text):
+    from review_run.circuit import is_quota_exhausted_error
+    assert is_quota_exhausted_error(text)
+
+
+@pytest.mark.parametrize("text", [
+    "quota exceeded", "Payment Required", "status 402", "HTTP 402", "out of credits",
+    "429 rate limit reached", "",
+])
+def test_quota_patterns_ignore_generic_words(text):
+    from review_run.circuit import is_quota_exhausted_error
+    assert not is_quota_exhausted_error(text)
+
+
+def test_generic_quota_words_keep_the_subscription_classification(tmp_path, capsys, monkeypatch):
+    # 0.7.0's generic words still mark a subscription failure as exhausted; only API credit uses R1's narrow list.
+    make_fake_contracts(tmp_path)
+    state = tmp_path / "state"
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(state))
+    monkeypatch.setenv("REVIEW_RUN_ANTHROPIC_API_KEY", "mock-key")
+    (tmp_path / "mode.txt").write_text("generic_quota", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--provider", "anthropic", "--model", "test") == 20
+    attempts = json.loads(capsys.readouterr().out)["attempts"]
+    assert [(row["billing_tier"], row["reason_code"]) for row in attempts] == [
+        ("api_credit", "cli_failed"), ("subscription", "quota_exhausted"),
+    ]
+    assert not (state / "circuit-anthropic.json").exists()
+
+
+def test_failure_detail_hides_urls_and_keys():
+    from review_run.runner import sanitize_detail
+    detail = sanitize_detail(
+        "limit reached sample-key see https://platform.example.invalid/org-abc?x=1 and http://h.invalid/p now",
+        ["sample-key"],
+    )
+    assert detail == "limit reached *** see <url> and <url> now"
+
+
 def test_quota_fallback_is_visible_in_stdout_stderr_and_meta(tmp_path, capsys, monkeypatch):
     make_fake_contracts(tmp_path)
     monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))
@@ -645,6 +696,7 @@ def test_quota_fallback_is_visible_in_stdout_stderr_and_meta(tmp_path, capsys, m
         assert [row["outcome"] for row in data["attempts"]] == ["failed", "succeeded"]
     assert [line for line in second.err.splitlines() if "WARNING" in line] == [
         "review-run: WARNING: fallback anthropic/api_credit -> anthropic/subscription (quota_exhausted)",
+        "review-run: WARNING: API credit not used: anthropic/api_credit quota_exhausted; ran on anthropic/subscription",
     ]
 
     assert run_mock_review(tmp_path, *args) == 0
@@ -1574,9 +1626,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.7.0"
+    assert capsys.readouterr().out.strip() == "review-run 0.8.0"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.7.0"
+    assert metadata["project"]["version"] == "0.8.0"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
@@ -1615,8 +1667,20 @@ def test_release_help_explains_pi_api_backend(capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     for text in ("api_backend", "--pi-cmd", "git_readonly", "Git 2.45", "credit_balance_exhausted", "attempts"):
         assert text in help_text
+    for text in ("circuit_recheck_hours", "api_error", "api_credit_fallback", "anthropic_thinking.ts", "last_api_credit",
+                 "output JSON Schema"):
+        assert text in help_text
+    assert "monthly" not in help_text
     example = tomllib.loads((SRC_DIR.parent / "config.example.toml").read_text(encoding="utf-8"))
     assert example["providers"]["openai"]["api_backend"] == "pi"
+    assert example["defaults"]["circuit_recheck_hours"] == 6
+    readme = (SRC_DIR.parent / "README.md").read_text(encoding="utf-8")
+    for text in ("reached its configured spend limit", "reached your specified workspace api usage limits",
+                 "`api_error`", "`circuit_recheck_hours`", "`next_check_at`", "`tripped_at`", "`api_credit_fallback`",
+                 "`last_api_credit`", "`<url>`", "anthropic_thinking.ts", "`REVIEW_RUN_PI_EFFORT`",
+                 "## 出力の JSON Schema"):
+        assert text in readme
+    assert "月次" not in readme and "月が替わるまで" not in readme
 
 
 def test_release_readme_explains_spec_inputs_and_outputs():

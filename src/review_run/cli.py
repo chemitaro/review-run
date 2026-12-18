@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import __version__
-from .circuit import is_circuit_open, reset_circuit
+from .circuit import is_circuit_open, last_api_credit, reset_circuit
 from .config import DEFAULT_API_BACKEND, load_user_config, resolve_secret_value
 from .contracts import resolve_contract_dir
 from .pin import pin_documents
@@ -50,8 +50,15 @@ API-credit backend
   the selected API key via its environment. The available tools are read, grep, find,
   ls, and git_readonly. git_readonly requires Git 2.45 or later and disallows lazy fetching.
   Review summaries and metadata record backend for the selected route and for attempts.
-  Recognized quota errors, including credit_balance_exhausted, open the monthly circuit
-  for that provider and advance to the next candidate.
+  Only provider spend-limit or credit-balance messages, such as credit_balance_exhausted or
+  "reached its configured spend limit", count as quota_exhausted. They open the circuit for
+  that provider and advance to the next candidate. The circuit skips that provider's API
+  credit until [defaults].circuit_recheck_hours (default 6) have passed; the next run then
+  tries again, closing it on success and reopening it on exhaustion. A Pi error response
+  that is not exhaustion is api_error. When a subscription run did not use API credit,
+  the summary and metadata show api_credit_fallback and stderr has one WARNING line.
+  Pi also loads anthropic_thinking.ts, which sends Claude 5 models adaptive thinking.
+  Pi prompts end with the full output JSON Schema of the contract and ask for reviewed_sha.
 
 Exit codes (aligned with validate-review.py):
   0   Local Google preview (validated=false), review passed, or an unvalidated result was written with --no-validate
@@ -93,10 +100,11 @@ Examples:
   # quality-gate always passes the prior obligations, on every route, with or without --with-prior.
   review-run run --kind spec --repo . --slug iss-123 --packet packet.json --with-prior
 
-  # Check API key availability, config paths, circuit-breaker state, and latest review round
+  # Check API key availability, config paths, circuit-breaker state (next_check_at),
+  # the last API-credit attempt (last_api_credit), and latest review round
   review-run status --repo . --kind spec --slug iss-123
 
-  # Reset monthly quota circuit breaker after credits refresh
+  # Clear the quota circuit breaker now, for example after raising a provider spend limit
   review-run reset-circuit
 """
 
@@ -212,6 +220,11 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def circuit_view(info: dict) -> dict:
+    # The stored reason and legacy fields stay out of status.
+    return {key: info.get(key) for key in ("provider", "open", "tripped_at", "next_check_at")}
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     try:
         ucfg = load_user_config(
@@ -223,17 +236,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 64
     anth_env = args.anthropic_key_env or ucfg.anthropic_key_env
     oai_env = args.openai_key_env or ucfg.openai_key_env
-    anth_open, anth_info = is_circuit_open("anthropic")
-    oai_open, oai_info = is_circuit_open("openai")
+    recheck_seconds = ucfg.circuit_recheck_hours * 3600
+    anth_open, anth_info = is_circuit_open("anthropic", recheck_seconds=recheck_seconds)
+    oai_open, oai_info = is_circuit_open("openai", recheck_seconds=recheck_seconds)
     out = {
         "ok": True,
+        "circuit_recheck_hours": ucfg.circuit_recheck_hours,
         "config_path": str(ucfg.config_path) if ucfg.config_path else None,
         "env_file": str(ucfg.env_file) if ucfg.env_file else None,
         "anthropic": {
             "api_key_set": bool(resolve_secret_value(anth_env, ucfg.env_file)),
             "api_key_env": anth_env,
             "circuit_open": anth_open,
-            "circuit_info": {key: value for key, value in anth_info.items() if key != "reason"} if anth_open else None,
+            "circuit_info": circuit_view(anth_info) if anth_open else None,
+            "last_api_credit": last_api_credit("anthropic"),
             "model": ucfg.provider_models.get("anthropic"),
             "effort": ucfg.provider_efforts.get("anthropic", ucfg.effort),
             "billing": ucfg.provider_billing.get("anthropic", "auto"),
@@ -243,7 +259,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             "api_key_set": bool(resolve_secret_value(oai_env, ucfg.env_file)),
             "api_key_env": oai_env,
             "circuit_open": oai_open,
-            "circuit_info": {key: value for key, value in oai_info.items() if key != "reason"} if oai_open else None,
+            "circuit_info": circuit_view(oai_info) if oai_open else None,
+            "last_api_credit": last_api_credit("openai"),
             "model": ucfg.provider_models.get("openai"),
             "effort": ucfg.provider_efforts.get("openai", ucfg.effort),
             "billing": ucfg.provider_billing.get("openai", "auto"),
@@ -330,6 +347,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         provider_efforts=ucfg.provider_efforts,
         provider_billing=ucfg.provider_billing,
         provider_api_backends=ucfg.provider_api_backends,
+        circuit_recheck_seconds=ucfg.circuit_recheck_hours * 3600,
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,
