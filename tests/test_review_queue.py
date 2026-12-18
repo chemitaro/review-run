@@ -445,3 +445,95 @@ def test_snapshot_metrics_mixed_log(tmp_path):
     assert result["worktree_unknown"] == 1
     assert result["stale"] == result["unsent"] == 2
     assert result["worktree_changed"] == result["invalid"] == 1
+
+
+def test_hold_admission_keeps_order_and_budget(tmp_path, monkeypatch):
+    from review_run.review_queue import Queue
+
+    monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "4000")
+    now = [0]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    parked = q.register("s", "sha")
+    first = q.register("s", "sha", kind="spec")
+    assert not q.claim(first, "s")
+    marker = tmp_path / "queue-hold"
+    marker.touch()
+    (tmp_path / "queue-limits.json").write_text('{"slots":2,"starts_per_hour":2}')
+    code = q.register("s", "sha", kind="code")
+    gate = q.register("s", "sha", kind="quality-gate")
+    for key in (gate, code, first):
+        assert not q.claim(key, "s")
+        item = q.status(key, "s")
+        assert item["ready"] and item["phase"] == "waiting"
+        assert "acquired_at" not in item and item["deadline"] == 4000
+    assert "acquired" not in (tmp_path / "review-queue.jsonl").read_text()
+    marker.unlink()
+    assert not q.claim(first, "s")
+    assert q.claim(gate, "s")
+    assert not q.claim(first, "s")
+    q.finish(gate, "s", "committed")
+    assert not q.claim(first, "s")
+    q.close(parked, "s")
+    assert not q.claim(code, "s")
+    assert q.claim(first, "s")
+    q.finish(first, "s", "committed")
+    now[0] = 3599
+    assert not q.claim(code, "s")
+    now[0] = 3600
+    marker.touch()
+    assert not q.claim(code, "s")
+    marker.unlink()
+    assert q.claim(code, "s")
+
+
+def test_hold_admission_expiry_during_claim(tmp_path, monkeypatch):
+    from review_run import review_queue as rq
+
+    now = [0]
+    q = rq.Queue(tmp_path, clock=lambda: now[0])
+    key = q.register("s", "sha")
+    deadline = q.status(key, "s")["deadline"]
+
+    def read_limits(home):
+        now[0] = deadline
+        return 1, None
+
+    monkeypatch.setattr(rq, "limits", read_limits)
+    assert not q.claim(key, "s")
+    assert q.gate(key, "s")["gemini"] == "queue_timeout"
+    assert "acquired" not in (tmp_path / "review-queue.jsonl").read_text()
+
+
+def test_hold_admission_lock_order(tmp_path):
+    import subprocess
+    from contextlib import contextmanager
+    from review_run.review_queue import Queue
+
+    script = """
+import sys
+from review_run.review_queue import Queue
+q = Queue(sys.argv[1])
+try:
+    with q.locked(blocking=False):
+        raise AssertionError("claim and hold must share the lock")
+except BlockingIOError:
+    print("blocked", flush=True)
+with q.locked():
+    (q.home / "queue-hold").touch()
+"""
+    class RacingQueue(Queue):
+        @contextmanager
+        def locked(self, **kwargs):
+            with super().locked(**kwargs):
+                child = subprocess.Popen([sys.executable, "-c", script, str(tmp_path)],
+                                         cwd=Path(__file__).parents[1] / "src", stdout=subprocess.PIPE)
+                assert child.stdout.readline() == b"blocked\n"
+                yield
+            assert child.wait(timeout=10) == 0
+
+    q = Queue(tmp_path)
+    key = q.register("s", "sha")
+    assert RacingQueue(tmp_path).claim(key, "s")
+    assert q.status(key, "s")["phase"] == "held"
+    q.close(key, "s")
+    assert not q.claim(q.register("s", "sha"), "s")

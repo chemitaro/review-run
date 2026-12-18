@@ -176,11 +176,26 @@ class Queue:
         )
 
     @contextmanager
-    def edit(self, *, blocking=True, only=None):
-        path = self.home / "review-owners.json"
+    def locked(self, *, blocking=True):
         fd = os.open(self.home / "review-owners.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            yield
+
+    def held_back(self):
+        """Read the marker under the owner lock, independently of the ledger."""
+        try:
+            info = (self.home / "queue-hold").lstat()
+        except FileNotFoundError:
+            return False
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0,
+                "invalid_queue_hold", 20)
+        return True
+
+    @contextmanager
+    def edit(self, *, blocking=True, only=None):
+        path = self.home / "review-owners.json"
+        with self.locked(blocking=blocking):
             state = json.loads(path.read_bytes()) if path.exists() else {}
             before = json.dumps(state)
             self.events = []
@@ -281,6 +296,8 @@ class Queue:
                 if other["phase"] == "running" and reclaimable(self.home, other, now):
                     self.end(other, "orphaned")
             slots, hourly = limits(self.home)
+            if self.held_back():
+                return False
             active = occupied(state)
             available = slots - active
             if hourly is not None:
@@ -295,6 +312,10 @@ class Queue:
             waiting.sort(key=priority)
             candidate = next((v for v in waiting[:available] if v.get("ready")), None)
             if candidate is not item:
+                return False
+            now = self.clock()
+            if now >= item["deadline"]:
+                self.end(item, "queue_timeout")
                 return False
             self.event(item, "acquired")
             item.update(phase="held", acquired_at=now, active=active + 1)

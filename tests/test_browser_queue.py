@@ -159,3 +159,16 @@ def test_owned_release_leaves_other_lease_running_and_spends_a_start(tmp_path):
     assert not queue.claim(next_ticket, "gate")
     events = (tmp_path / "review-queue.jsonl").read_text()
     assert events.count('"released"') == 1 and events.count('"acquired"') == 2
+
+
+def test_hold_admission_disconnect_without_lease(tmp_path):
+    (tmp_path / "queue-hold").touch()
+    (tmp_path / "queue-limits.json").write_text('{"slots":3,"starts_per_hour":5}')
+    for kind in ("task", "chat", "deep-research"):
+        with browser(tmp_path, kind=kind) as child:
+            out, _ = child.communicate(timeout=10)
+            assert child.returncode == 20
+            assert json.loads(out) == {"error": "disconnected"}
+    items = json.loads((tmp_path / "review-owners.json").read_text()).values()
+    assert len(items) == 3
+    assert all(i["outcome"] == "cancelled" and "acquired_at" not in i for i in items)
