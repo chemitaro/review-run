@@ -117,6 +117,9 @@ ANSI_ESCAPE = re.compile(
 )
 
 
+URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
 def sanitize_detail(text: str, secrets: list[str]) -> str:
     for secret in secrets:
         text = text.replace(secret, "***")
@@ -125,6 +128,8 @@ def sanitize_detail(text: str, secrets: list[str]) -> str:
         clean = "".join(ch for ch in line if ch.isprintable()).strip()
         for secret in secrets:
             clean = clean.replace(secret, "***")
+        # Provider limit messages link to account pages whose URLs can carry key or organization IDs.
+        clean = URL_PATTERN.sub("<url>", clean)
         if clean:
             return clean[:200]
     return ""
@@ -789,8 +794,14 @@ def _invoke_pi(
     final = run.final
     error_text = final.get("errorMessage") if final is not None else None
     error_text = error_text if isinstance(error_text, str) else ""
-    if proc.returncode or (final is not None and final.get("stopReason") in ("error", "aborted")):
-        reason = "quota_exhausted" if is_quota_exhausted_error(proc.stderr + "\n" + error_text) else "cli_failed"
+    stop_reason = final.get("stopReason") if final is not None else None
+    if not proc.returncode and stop_reason == "error":
+        # Pi reports a provider error response as a normal exit; its stderr may hold unrelated warnings.
+        reason = "quota_exhausted" if is_quota_exhausted_error(error_text) else "api_error"
+        return InvokeResult(reason_code=reason, cli_exit_code=0, detail=error_text)
+    if proc.returncode or stop_reason == "aborted":
+        evidence = error_text if final is not None else proc.stderr
+        reason = "quota_exhausted" if is_quota_exhausted_error(evidence) else "cli_failed"
         return InvokeResult(reason_code=reason, cli_exit_code=proc.returncode, detail=error_text or proc.stderr)
     if final is None:
         return InvokeResult(reason_code="invalid_output", cli_exit_code=0, detail="no final assistant message")

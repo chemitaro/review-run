@@ -622,6 +622,37 @@ def test_credit_balance_opens_provider_circuit(tmp_path, capsys, monkeypatch, pr
     assert json.loads((state / f"circuit-{provider}.json").read_text(encoding="utf-8"))["open"] is True
 
 
+@pytest.mark.parametrize("text", [
+    "Your API key has REACHED its configured spend limit.", "Error code: Insufficient_Quota",
+    "You EXCEEDED YOUR CURRENT QUOTA, please check your plan", "billing_hard_limit_reached",
+    "Billing Hard Limit has been reached", "CREDIT_BALANCE_EXHAUSTED",
+    "Your Credit Balance Is Too Low to access the API",
+    "You have reached your specified API usage limits.",
+    "You have Reached Your Specified Workspace API Usage Limits.",
+])
+def test_quota_patterns_match_known_limit_messages(text):
+    from review_run.circuit import is_quota_exhausted_error
+    assert is_quota_exhausted_error(text)
+
+
+@pytest.mark.parametrize("text", [
+    "quota exceeded", "Payment Required", "status 402", "HTTP 402", "out of credits",
+    "429 rate limit reached", "",
+])
+def test_quota_patterns_ignore_generic_words(text):
+    from review_run.circuit import is_quota_exhausted_error
+    assert not is_quota_exhausted_error(text)
+
+
+def test_failure_detail_hides_urls_and_keys():
+    from review_run.runner import sanitize_detail
+    detail = sanitize_detail(
+        "limit reached sample-key see https://platform.example.invalid/org-abc?x=1 and http://h.invalid/p now",
+        ["sample-key"],
+    )
+    assert detail == "limit reached *** see <url> and <url> now"
+
+
 def test_quota_fallback_is_visible_in_stdout_stderr_and_meta(tmp_path, capsys, monkeypatch):
     make_fake_contracts(tmp_path)
     monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path / "state"))

@@ -81,6 +81,13 @@ if mode in ("quota-assistant", "quota-code-omitted"):
     if mode == "quota-assistant":
         quota += " (credit_balance_exhausted)"
     message.update(stopReason="error", errorMessage=quota, content=[])
+if mode == "spend-limit":
+    message.update(stopReason="error", content=[], errorMessage=(
+        "Your API key has reached its configured spend limit. "
+        "Update your limit at https://platform.example.invalid/settings/org-fixture0000/limits"))
+if mode == "stderr-quota-error":
+    print("Warning: credit balance is too low", file=sys.stderr)
+    message.update(stopReason="error", content=[], errorMessage="500 internal error")
 if mode == "no-assistant":
     sys.exit(0)
 if mode in ("error", "aborted"):
@@ -207,7 +214,7 @@ def test_pi_output_uses_last_assistant_result_and_totals_usage(tmp_path, monkeyp
 
 @pytest.mark.parametrize(("mode", "reason", "exit_code"), [
     ("missing", "cli_launch_failed", None), ("nonzero", "cli_failed", 4),
-    ("error", "cli_failed", 0), ("aborted", "cli_failed", 0),
+    ("error", "api_error", 0), ("aborted", "cli_failed", 0), ("stderr-quota-error", "api_error", 0),
     ("no-assistant", "invalid_output", 0), ("no-json", "invalid_output", 0),
     ("wrong-model", "model_mismatch", 0), ("wrong-provider", "model_mismatch", 0),
 ])
@@ -288,13 +295,33 @@ def test_pi_credit_exhausted_fallback_and_monthly_retry(tmp_path, monkeypatch, c
     assert len(pi_calls(tmp_path)) == 2
 
 
-def test_pi_credit_exhausted_fallback_without_recognizable_code_keeps_circuit_closed(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", ["quota-code-omitted", "stderr-quota-error"])
+def test_pi_api_error_without_recognizable_message_keeps_circuit_closed(tmp_path, monkeypatch, capsys, mode):
     pi = prepare_pi(tmp_path, monkeypatch)
-    (tmp_path / "pi-mode.txt").write_text("quota-code-omitted", encoding="utf-8")
+    (tmp_path / "pi-mode.txt").write_text(mode, encoding="utf-8")
     assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
     summary = json.loads(capsys.readouterr().out)
-    assert (summary["backend"], summary["fallback_reason"]) == ("codex", "cli_failed")
+    assert (summary["backend"], summary["fallback_reason"]) == ("codex", "api_error")
     assert not (tmp_path / "state" / "circuit-openai.json").exists()
+
+
+def test_pi_spend_limit_opens_circuit_and_hides_the_url(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("spend-limit", encoding="utf-8")
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert [
+        (attempt["backend"], attempt["billing_tier"], attempt["outcome"], attempt["reason_code"])
+        for attempt in summary["attempts"]
+    ] == [("pi", "api_credit", "failed", "quota_exhausted"), ("codex", "subscription", "succeeded", None)]
+    assert summary["attempts"][0]["cli_exit_code"] == 0
+    breaker = (tmp_path / "state" / "circuit-openai.json").read_text()
+    assert json.loads(breaker)["open"] is True
+    assert "reached its configured spend limit" in captured.err
+    evidence = captured.out + captured.err + breaker + Path(summary["meta_path"]).read_text()
+    assert "https://" not in evidence and "org-fixture0000" not in evidence and "example.invalid" not in evidence
 
 
 def save_pi_session(root, pi, capsys):

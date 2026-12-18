@@ -8,17 +8,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Only the provider's own spend-limit and credit-balance messages count; generic words such as
+# "payment required" or "402" can appear in warnings or review text and are not used.
 QUOTA_PATTERNS = (
-    "credit_balance_exhausted",
+    # OpenAI
+    "reached its configured spend limit",
     "insufficient_quota",
-    "credit balance is too low",
     "exceeded your current quota",
-    "quota exceeded",
+    "billing_hard_limit_reached",
     "billing hard limit",
-    "out of credits",
-    "payment required",
-    "status 402",
-    "http 402",
+    "credit_balance_exhausted",
+    # Anthropic
+    "credit balance is too low",
+    "reached your specified api usage limits",
+    "reached your specified workspace api usage limits",
 )
 
 
