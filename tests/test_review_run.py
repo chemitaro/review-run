@@ -1648,7 +1648,8 @@ def test_release_help_explains_pi_api_backend(capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     for text in ("api_backend", "--pi-cmd", "git_readonly", "Git 2.45", "credit_balance_exhausted", "attempts"):
         assert text in help_text
-    for text in ("circuit_recheck_hours", "api_error", "api_credit_fallback", "anthropic_thinking.ts", "last_api_credit"):
+    for text in ("circuit_recheck_hours", "api_error", "api_credit_fallback", "anthropic_thinking.ts", "last_api_credit",
+                 "output JSON Schema"):
         assert text in help_text
     assert "monthly" not in help_text
     example = tomllib.loads((SRC_DIR.parent / "config.example.toml").read_text(encoding="utf-8"))
@@ -1657,7 +1658,8 @@ def test_release_help_explains_pi_api_backend(capsys):
     readme = (SRC_DIR.parent / "README.md").read_text(encoding="utf-8")
     for text in ("reached its configured spend limit", "reached your specified workspace api usage limits",
                  "`api_error`", "`circuit_recheck_hours`", "`next_check_at`", "`tripped_at`", "`api_credit_fallback`",
-                 "`last_api_credit`", "`<url>`", "anthropic_thinking.ts", "`REVIEW_RUN_PI_EFFORT`"):
+                 "`last_api_credit`", "`<url>`", "anthropic_thinking.ts", "`REVIEW_RUN_PI_EFFORT`",
+                 "## 出力の JSON Schema"):
         assert text in readme
     assert "月次" not in readme and "月が替わるまで" not in readme
 

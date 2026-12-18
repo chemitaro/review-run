@@ -58,6 +58,7 @@ API-credit backend
   that is not exhaustion is api_error. When a subscription run did not use API credit,
   the summary and metadata show api_credit_fallback and stderr has one WARNING line.
   Pi also loads anthropic_thinking.ts, which sends Claude 5 models adaptive thinking.
+  Pi prompts end with the full output JSON Schema of the contract and ask for reviewed_sha.
 
 Exit codes (aligned with validate-review.py):
   0   Local Google preview (validated=false), review passed, or an unvalidated result was written with --no-validate

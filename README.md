@@ -341,6 +341,7 @@ Pi を使う場合は `npm install -g @mariozechner/pi-coding-agent` で導入�
    同梱の拡張は `readonly_git.ts`（`git_readonly` の道具）と `anthropic_thinking.ts` の2つです。`anthropic_thinking.ts` は、Anthropic の Claude 5 系以降のモデル（`claude-<名前>-<主版>` の主版が5以上）への要求で、Pi 0.73.1 が送る `thinking.type: "enabled"`（`--thinking off` では `"disabled"`）を `{type: "adaptive"}` に書き換え、`output_config.effort` に review-run の effort を入れます（`off`・`minimal` は `low`）。Claude 5 系はこの2つを 400 で拒むためです。Pi が既に `adaptive` を送る要求、Claude 4 系以前、Anthropic 以外の要求は変えません。effort は環境変数 `REVIEW_RUN_PI_EFFORT` で拡張に渡します。
 2. `git_readonly` は `status`・`diff`・`show`・`log`・`rev-parse`・`ls-files`・`merge-base`・`branch --show-current` とサブコマンドごとの許可リスト内の引数だけを実行します。シェルを介さず、出力は 64 KiB、実行は 15 秒までです。`GIT_NO_LAZY_FETCH=1` で部分クローンの自動取得を止めるため、Git 2.45 以上が必要です。古い Git では他の読み取り道具を使えます。
 3. 実行前後で作業ツリーの digest を照合します。変化した場合は exit 20 で結果を拒みます。
+4. Pi には出力の schema を強制する手段がないため、Pi へ渡すプロンプト（白紙と `--resume` の継続の両方）の末尾に「## 出力の JSON Schema」の節を足し、その kind の契約の出力の JSON Schema の全文と、最後の応答をこの schema に合う JSON の object だけにし `reviewed_sha` に実行対象の expected_sha を入れる指示を書きます。公式 CLI（`claude`・`codex`）の経路のプロンプトは変えません。
 
 Pi の作業ディレクトリは review-dir 配下の専用ディレクトリです。`PI_CODING_AGENT_DIR` は試行ごとの一時ディレクトリに設定し、試行後に削除します。Pi に渡す認証は選んだプロバイダーの `OPENAI_API_KEY` または `ANTHROPIC_API_KEY` です。レビュー対象の `.pi/` や利用者の Pi の OAuth 設定は読み込みません。
 

@@ -768,6 +768,16 @@ def pi_home(cfg: RunConfig, provider: str) -> Path:
     return cfg.review_dir / ".review-home" / f"pi-{provider}"
 
 
+def with_pi_output_schema(prompt: str, schema_text: str, expected_sha: str) -> str:
+    """Pi cannot enforce an output schema, so its prompt carries the contract schema itself."""
+    return (
+        f"{prompt.rstrip()}\n\n## 出力の JSON Schema\n\n"
+        "最後の応答は、次の JSON Schema に合う JSON の object だけにしてください。"
+        f"`reviewed_sha` には実行対象の expected_sha `{expected_sha}` を入れてください。\n\n"
+        f"```json\n{schema_text if schema_text.endswith(chr(10)) else schema_text + chr(10)}```\n"
+    )
+
+
 def _invoke_pi(
     cfg: RunConfig, candidate: Candidate, api_key: str, prompt: str, session_file: Path | None,
 ) -> InvokeResult:
@@ -1012,7 +1022,8 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
     schema_file = schema_path_for(cfg.contract_dir, cfg.kind)
     try:
         schema_text = json.dumps(to_anthropic_output_schema(load_contract_schema(schema_file)))
-    except RuntimeError as exc:
+        contract_schema_text = schema_file.read_text(encoding="utf-8")
+    except (OSError, RuntimeError) as exc:
         return 64, {"ok": False, "error": str(exc)}
 
     latest_path = cfg.review_dir / "latest.meta.json"
@@ -1190,7 +1201,10 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             elif candidate.backend == "codex":
                 result = _invoke_openai(cfg, candidate, api_keys[provider], prompt, resume_sid)
             else:
-                result = _invoke_pi(cfg, candidate, api_keys[provider], prompt, pi_session)
+                result = _invoke_pi(
+                    cfg, candidate, api_keys[provider],
+                    with_pi_output_schema(prompt, contract_schema_text, expected_sha), pi_session,
+                )
             attempts.append(candidate.record(
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,

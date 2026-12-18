@@ -31,6 +31,7 @@ circuit_recheck_hours = 6
 # Summaries and metadata record backend. Only provider spend-limit or credit-balance messages
 # (for example credit_balance_exhausted) open the circuit, which is rechecked after circuit_recheck_hours.
 # Pi also loads anthropic_thinking.ts, which sends Claude 5 models adaptive thinking with the effort.
+# Pi prompts also carry the contract's full output JSON Schema, since Pi cannot enforce it.
 [providers.anthropic]
 model = "claude-opus-5-5"
 effort = "medium"

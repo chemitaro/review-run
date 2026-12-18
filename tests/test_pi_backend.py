@@ -658,3 +658,32 @@ def test_pi_receives_the_candidate_effort(tmp_path, monkeypatch, capsys):
     call, = pi_calls(tmp_path)
     assert call["args"][call["args"].index("--thinking") + 1] == "xhigh"
     assert call["pi_effort"] == "xhigh"
+
+
+PROMPT_SCHEMA = (
+    '{\n  "type": "object",\n  "required": ["reviewed_sha", "findings"],\n'
+    '  "properties": {"reviewed_sha": {"type": "string"}, "findings": {"type": "array"}}\n}\n'
+)
+
+
+def test_pi_prompt_schema_is_added_to_fresh_and_resumed_pi_prompts_only(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "contracts" / "schemas" / "spec-review.schema.json").write_text(PROMPT_SCHEMA, encoding="utf-8")
+    meta, _ = save_pi_session(tmp_path, pi, capsys)
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--resume") == 0
+    assert json.loads(capsys.readouterr().out)["resumed"]
+    head = meta["reviewed_sha"]
+    for call in pi_calls(tmp_path):
+        prompt = call["prompt_full"]
+        section = prompt[prompt.index("## 出力の JSON Schema"):]
+        assert f"```json\n{PROMPT_SCHEMA}```" in section
+        assert "reviewed_sha" in section and head in section
+        assert prompt.rstrip().endswith("```")
+
+    for extra in (["--billing", "sub-only"], ["--provider", "anthropic", "--model", "fixture-model", "--billing", "sub-only"]):
+        assert run_mock_review(tmp_path, "--pi-cmd", str(pi), *extra) == 0
+        capsys.readouterr()
+    official = [codex_calls(tmp_path)[-1]["prompt_full"],
+                json.loads((tmp_path / "calls.jsonl").read_text().splitlines()[-1])["prompt_full"]]
+    for prompt in official:
+        assert "## 出力の JSON Schema" not in prompt and PROMPT_SCHEMA not in prompt
