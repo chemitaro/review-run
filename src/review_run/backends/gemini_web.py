@@ -78,8 +78,7 @@ def git(root, *args):
 
 
 SECRET = (
-    ".env",
-    ".env.*",
+    ".env*",
     "*.pem",
     "*.key",
     "*.p12",

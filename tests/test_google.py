@@ -2649,9 +2649,6 @@ def test_sensitive_inspection_order(repo, canonical, monkeypatch, kind):
                  else ("quoted", "env"))
 ])
 def test_sensitive_no_disclosure(repo, cli, fake, tmp_path, capsys, location, form):
-    from review_run.backends.gemini_web import Stop, collect
-    from review_run.cli import main
-
     root = repo.repo_root
     marker = "FakeOnly987Unique"
     value = "fake-context " + "token" + "='" + marker + "'"
@@ -2688,16 +2685,25 @@ def test_sensitive_no_disclosure(repo, cli, fake, tmp_path, capsys, location, fo
         git(root, "commit", "-qam", "change")
         code_packet(repo)
 
+    check_rejected_preview(repo, fake, tmp_path, capsys, marker, "unsafe_input", 20)
+
+
+def check_rejected_preview(repo, fake, tmp_path, capsys, marker, reason, code):
+    from review_run.backends.gemini_web import Stop, collect
+    from review_run.cli import main
+
     with pytest.raises(Stop) as error:
         collect(repo)
-    assert (str(error.value), error.value.code) == ("unsafe_input", 20)
+    assert (str(error.value), error.value.code) == (reason, code)
     source_arg = (["--packet", str(repo.packet_path)] if repo.packet_path
                   else ["--campaign", str(repo.campaign_path)])
-    assert main(["run", "--repo", str(root), "--review-dir", str(repo.review_dir),
+    if repo.response_note:
+        source_arg.extend(["--response-note", str(repo.response_note)])
+    assert main(["run", "--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir),
                  "--kind", repo.kind, "--provider", "google", "--model", "neon",
-                 "--gemini-cmd", str(fake), *source_arg, "--preview"]) == 20
+                 "--gemini-cmd", str(fake), *source_arg, "--preview"]) == code
     output = capsys.readouterr()
-    assert json.loads(output.out)["error"] == "unsafe_input"
+    assert json.loads(output.out)["error"] == reason
     diagnostics = [(output.out + output.err).encode()]
     diagnostics.extend(p.read_bytes() for p in repo.review_dir.rglob("*")
                        if p.is_file() and p.name != "review-response.md")
@@ -2715,3 +2721,121 @@ def test_sensitive_error_priority():
         with pytest.raises(Stop) as error:
             text_only(raw, 64)
         assert (str(error.value), error.value.code) == ("unsafe_input", expected)
+
+
+def test_env_previous_only(repo, monkeypatch):
+    from review_run.backends import gemini_web as web
+
+    root = repo.repo_root
+    path = root / ".envrc"
+    path.write_text("DB_USER=example")
+    git(root, "add", path.name)
+    git(root, "commit", "-qm", "previous")
+    previous = git(root, "rev-parse", "HEAD")
+    path.unlink()
+    git(root, "commit", "-qam", "remove")
+    original = web.read_git_blob
+
+    def read(root, head, name):
+        assert name != path.name
+        return original(root, head, name)
+
+    monkeypatch.setattr(web, "read_git_blob", read)
+    with pytest.raises(web.Stop) as error:
+        web.collect(repo, [previous])
+    assert (str(error.value), error.value.code) == ("unsafe_path", 20)
+
+
+@pytest.mark.parametrize("name,change", [
+    (".env", "add"), ("dir/.ENV.dev", "modify"), (".env.example", "delete"),
+    (".envlocal", "rename"), (".environment/file", "add"), (".envrc", "empty"),
+    (".envrc", "gate"), ("x.env", "add"),
+])
+def test_env_diff(repo, cli, fake, tmp_path, capsys, monkeypatch, name, change):
+    from review_run.backends import gemini_web as web
+
+    root = repo.repo_root
+    path = root / name
+    path.parent.mkdir(exist_ok=True)
+    if change in ("modify", "delete", "rename"):
+        path.write_text("DB_USER=example")
+        git(root, "add", name)
+        git(root, "commit", "-qm", "old")
+    if change == "delete":
+        path.unlink()
+    elif change == "rename":
+        path.rename(root / "ordinary")
+    else:
+        path.write_text("" if change == "empty" else "DB_USER=example\nfake-context")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", change)
+    if change == "gate":
+        repo.kind = "quality-gate"
+        repo.campaign_path, repo.packet_path = repo.packet_path.with_name("campaign.json"), None
+    else:
+        code_packet(repo)
+    if name == "x.env":
+        assert Path(cli("--preview")["manifest"]).is_file()
+        return
+    original = web.read_git_blob
+
+    def read(root, head, candidate):
+        assert candidate != name
+        return original(root, head, candidate)
+
+    monkeypatch.setattr(web, "read_git_blob", read)
+    check_rejected_preview(repo, fake, tmp_path, capsys, "example", "unsafe_path", 20)
+
+
+@pytest.mark.parametrize("location", ["documents", "authority_paths", "packet", "campaign", "note"])
+def test_env_preview_inputs(repo, cli, fake, tmp_path, capsys, location):
+    if location in ("authority_paths", "campaign"):
+        repo.kind = "quality-gate"
+        repo.campaign_path, repo.packet_path = repo.packet_path.with_name("campaign.json"), None
+    source = repo.packet_path or repo.campaign_path
+    obj = json.loads(source.read_bytes())
+    value = "DB_USER=example"
+    if location in ("documents", "authority_paths"):
+        root = repo.repo_root
+        (root / ".envrc").write_text(value)
+        git(root, "add", ".envrc")
+        git(root, "commit", "-qm", "document")
+        obj[location] = [dict(role="spec", path=".envrc")] if location == "documents" else [".envrc"]
+        source.write_text(json.dumps(obj))
+    elif location == "note":
+        repo.response_note = source.with_name(".envrc")
+        repo.response_note.write_text(value)
+    else:
+        path = source.with_name(".envrc")
+        path.write_text(json.dumps(dict(obj, objective=value)))
+        if location == "packet":
+            repo.packet_path = path
+        else:
+            repo.campaign_path = path
+    check_rejected_preview(repo, fake, tmp_path, capsys, "example", "unsafe_path", 64)
+
+
+def test_env_canonical(repo, canonical, cli, fake, tmp_path, capsys):
+    doc = canonical.parent / ".envlocal" / canonical.name
+    doc.parent.mkdir()
+    doc.write_text("DB_USER=example")
+    git(canonical.parent, "add", ".")
+    git(canonical.parent, "commit", "-qm", "document")
+    pin_canonical(repo, doc)
+    check_rejected_preview(repo, fake, tmp_path, capsys, "example", "unsafe_path", 64)
+
+
+@pytest.mark.parametrize("control", ["packet", "note"])
+def test_env_approval_rechecks_control_path(repo, control):
+    from review_run.backends.gemini_web import Stop, collect
+    from review_run.google import check_controls
+
+    repo.response_note = repo.packet_path.with_name("note.md")
+    repo.response_note.write_text("DB_USER=example")
+    fixed = collect(repo).fixed
+    binding = fixed["response_note"] if control == "note" else fixed["bindings"]["spec_binding_source"]
+    path = Path(binding["path"])
+    binding["path"] = str(path.rename(path.with_name(".envrc")))
+    with pytest.raises(Stop) as error:
+        check_controls(repo, fixed, False)
+    assert (str(error.value), error.value.code) == ("unsafe_path", 20)
