@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -111,6 +112,31 @@ def close_circuit(provider: str) -> bool:
     except FileNotFoundError:
         return False
     return True
+
+
+def api_credit_file(provider: str) -> Path:
+    return state_dir() / f"api-credit-{provider}.json"
+
+
+def record_api_credit(provider: str, record: dict[str, Any], now: datetime | None = None) -> None:
+    """Keep the last API-credit attempt for status; only the classification, never raw output."""
+    t = now or datetime.now(timezone.utc)
+    try:
+        _write_atomic(api_credit_file(provider), {
+            "provider": provider,
+            "at": t.isoformat(timespec="seconds"),
+            **{key: record.get(key) for key in ("outcome", "reason_code", "backend", "model")},
+        })
+    except OSError as exc:
+        print(f"review-run: could not record the API credit attempt for {provider}: {exc}", file=sys.stderr)
+
+
+def last_api_credit(provider: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(api_credit_file(provider).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def reset_circuit(provider: str | None = None) -> list[str]:

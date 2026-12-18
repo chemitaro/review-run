@@ -677,6 +677,7 @@ def test_quota_fallback_is_visible_in_stdout_stderr_and_meta(tmp_path, capsys, m
         assert [row["outcome"] for row in data["attempts"]] == ["failed", "succeeded"]
     assert [line for line in second.err.splitlines() if "WARNING" in line] == [
         "review-run: WARNING: fallback anthropic/api_credit -> anthropic/subscription (quota_exhausted)",
+        "review-run: WARNING: API credit not used: anthropic/api_credit quota_exhausted; ran on anthropic/subscription",
     ]
 
     assert run_mock_review(tmp_path, *args) == 0

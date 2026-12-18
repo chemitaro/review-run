@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import __version__
-from .circuit import is_circuit_open, reset_circuit
+from .circuit import is_circuit_open, last_api_credit, reset_circuit
 from .config import DEFAULT_API_BACKEND, load_user_config, resolve_secret_value
 from .contracts import resolve_contract_dir
 from .pin import pin_documents
@@ -212,6 +212,11 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def circuit_view(info: dict) -> dict:
+    # The stored reason and legacy fields stay out of status.
+    return {key: info.get(key) for key in ("provider", "open", "tripped_at", "next_check_at")}
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     try:
         ucfg = load_user_config(
@@ -235,7 +240,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             "api_key_set": bool(resolve_secret_value(anth_env, ucfg.env_file)),
             "api_key_env": anth_env,
             "circuit_open": anth_open,
-            "circuit_info": {key: value for key, value in anth_info.items() if key != "reason"} if anth_open else None,
+            "circuit_info": circuit_view(anth_info) if anth_open else None,
+            "last_api_credit": last_api_credit("anthropic"),
             "model": ucfg.provider_models.get("anthropic"),
             "effort": ucfg.provider_efforts.get("anthropic", ucfg.effort),
             "billing": ucfg.provider_billing.get("anthropic", "auto"),
@@ -245,7 +251,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             "api_key_set": bool(resolve_secret_value(oai_env, ucfg.env_file)),
             "api_key_env": oai_env,
             "circuit_open": oai_open,
-            "circuit_info": {key: value for key, value in oai_info.items() if key != "reason"} if oai_open else None,
+            "circuit_info": circuit_view(oai_info) if oai_open else None,
+            "last_api_credit": last_api_credit("openai"),
             "model": ucfg.provider_models.get("openai"),
             "effort": ucfg.provider_efforts.get("openai", ucfg.effort),
             "billing": ucfg.provider_billing.get("openai", "auto"),

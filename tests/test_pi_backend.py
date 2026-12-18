@@ -543,3 +543,106 @@ def test_pi_digest_rejects_result_without_advancing_latest(tmp_path, monkeypatch
     assert tracked.read_text() == "changed during Pi review"
     assert latest.read_bytes() == accepted
     assert not latest.with_name("round-2.check.json").exists()
+
+
+def test_pi_api_credit_fallback_is_shown_in_summary_meta_and_stderr(tmp_path, monkeypatch, capsys, clock):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    mode_file = tmp_path / "pi-mode.txt"
+    mode_file.write_text("spend-limit", encoding="utf-8")
+    circuit = {"openai": {"next_check_at": "2026-02-01T04:00:00+00:00"}}
+
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    meta = json.loads(Path(summary["meta_path"]).read_text())
+    expected = {
+        "to": "openai/subscription",
+        "attempts": [{"provider": "openai", "outcome": "failed", "reason_code": "quota_exhausted"}],
+        "circuit": circuit,
+    }
+    assert summary["api_credit_fallback"] == meta["api_credit_fallback"] == expected
+    assert [line for line in captured.err.splitlines() if "API credit not used" in line] == [
+        "review-run: WARNING: API credit not used: openai/api_credit quota_exhausted; ran on openai/subscription",
+    ]
+
+    # Skipped because the circuit is open.
+    mode_file.write_text("ok", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["api_credit_fallback"] == {
+        "to": "openai/subscription",
+        "attempts": [{"provider": "openai", "outcome": "skipped", "reason_code": "circuit_open"}],
+        "circuit": circuit,
+    }
+    assert "review-run: WARNING: API credit not used: openai/api_credit circuit_open; ran on openai/subscription" in (
+        captured.err.splitlines())
+
+    # API credit succeeds after the interval, and subscription-only runs never tried it.
+    clock.value += timedelta(hours=6)
+    for extra in ([], ["--billing", "sub-only"]):
+        assert run_mock_review(tmp_path, "--pi-cmd", str(pi), *extra) == 0
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert summary["api_credit_fallback"] is None
+        assert json.loads(Path(summary["meta_path"]).read_text())["api_credit_fallback"] is None
+        assert "API credit not used" not in captured.err
+
+
+def test_pi_api_credit_fallback_is_absent_when_every_candidate_fails(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    (tmp_path / "pi-mode.txt").write_text("spend-limit", encoding="utf-8")
+    (tmp_path / "codex-mode.txt").write_text("resume-stale", encoding="utf-8")
+    (tmp_path / "mock-codex").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 20
+    captured = capsys.readouterr()
+    assert "api_credit_fallback" not in json.loads(captured.out)
+    assert "API credit not used" not in captured.err
+
+
+def test_pi_last_api_credit_is_shown_in_status_without_raw_text(tmp_path, monkeypatch, capsys, clock):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    status_args = ["status", "--config", str(tmp_path / "config.toml"), "--env-file", str(tmp_path / ".env")]
+    assert main(status_args) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["openai"]["last_api_credit"] is None and status["openai"]["circuit_info"] is None
+
+    (tmp_path / "pi-mode.txt").write_text("spend-limit", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    run_output = capsys.readouterr()
+    summary = json.loads(run_output.out)
+    assert main(status_args) == 0
+    status_text = capsys.readouterr().out
+    status = json.loads(status_text)
+    assert status["openai"]["last_api_credit"] == {
+        "provider": "openai", "at": "2026-01-31T22:00:00+00:00", "outcome": "failed",
+        "reason_code": "quota_exhausted", "backend": "pi", "model": "fixture-model",
+    }
+    assert status["openai"]["circuit_info"] == {
+        "provider": "openai", "open": True, "tripped_at": "2026-01-31T22:00:00+00:00",
+        "next_check_at": "2026-02-01T04:00:00+00:00",
+    }
+    assert status["anthropic"]["last_api_credit"] is None
+
+    state_files = "".join(path.read_text() for path in (tmp_path / "state").iterdir())
+    evidence = status_text + run_output.out + Path(summary["meta_path"]).read_text() + state_files
+    for raw in ("spend limit", "https://", "example.invalid", "org-fixture0000", TEST_API_KEY):
+        assert raw not in evidence
+
+    # Each later API-credit attempt replaces the record; a skipped attempt does not.
+    clock.value += timedelta(hours=1)
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    capsys.readouterr()
+    assert main(status_args) == 0
+    assert json.loads(capsys.readouterr().out)["openai"]["last_api_credit"]["at"] == "2026-01-31T22:00:00+00:00"
+    clock.value += timedelta(hours=6)
+    (tmp_path / "pi-mode.txt").write_text("ok", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    capsys.readouterr()
+    assert main(status_args) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["openai"]["last_api_credit"] == {
+        "provider": "openai", "at": "2026-02-01T05:00:00+00:00", "outcome": "succeeded",
+        "reason_code": None, "backend": "pi", "model": "fixture-model",
+    }
+    assert status["openai"]["circuit_open"] is False and status["openai"]["circuit_info"] is None

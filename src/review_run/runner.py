@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any, NoReturn
 from uuid import uuid4
 
-from .circuit import DEFAULT_RECHECK_SECONDS, close_circuit, is_circuit_open, is_quota_exhausted_error, trip_circuit
+from .circuit import (
+    DEFAULT_RECHECK_SECONDS, close_circuit, is_circuit_open, is_quota_exhausted_error, record_api_credit, trip_circuit,
+)
 from .config import DEFAULT_API_BACKEND, resolve_secret_value
 from .contracts import (
     PriorObligationsError, fetch_prior_obligations, get_worktree_digest, method_path_for, run_validate_review,
@@ -948,6 +950,26 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
     return candidates
 
 
+def api_credit_fallback(chosen: Candidate, attempts: list[dict[str, Any]], cfg: RunConfig) -> dict[str, Any] | None:
+    """Show that a subscription run did not use API credit, and why, without any raw provider text."""
+    if chosen.billing_tier != "subscription":
+        return None
+    unused = [
+        {key: row[key] for key in ("provider", "outcome", "reason_code")}
+        for row in attempts
+        if row["billing_tier"] == "api_credit"
+        and (row["outcome"] == "failed" or row["reason_code"] in ("circuit_open", "missing_api_key"))
+    ]
+    if not unused:
+        return None
+    circuit = {}
+    for provider in dict.fromkeys(row["provider"] for row in unused):
+        is_open, info = is_circuit_open(provider, recheck_seconds=cfg.circuit_recheck_seconds)
+        if is_open:
+            circuit[provider] = {"next_check_at": info["next_check_at"]}
+    return {"to": f"{chosen.provider}/subscription", "attempts": unused, "circuit": circuit}
+
+
 def execute_review(cfg: RunConfig) -> tuple[int, dict[str, Any]]:
     # The stack owns the prior snapshot directory, so every return path removes it.
     with ExitStack() as stack:
@@ -1164,6 +1186,8 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
                 mode, "succeeded" if result.payload is not None else "failed",
                 result.reason_code, result.cli_exit_code,
             ))
+            if tier == "api_credit":
+                record_api_credit(provider, attempts[-1])
             if result.reason_code:
                 detail = sanitize_detail(result.detail, secrets)
                 diagnostic = f"review-run: attempt {provider}/{tier} failed ({result.reason_code})"
@@ -1205,6 +1229,15 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             f"{chosen.provider}/{chosen.billing_tier} ({fallback_reason})",
             file=sys.stderr,
         )
+    credit_fallback = api_credit_fallback(chosen, attempts, cfg)
+    if credit_fallback is not None:
+        skipped_credit = ", ".join(
+            f"{row['provider']}/api_credit {row['reason_code']}" for row in credit_fallback["attempts"]
+        )
+        print(
+            f"review-run: WARNING: API credit not used: {skipped_credit}; ran on {credit_fallback['to']}",
+            file=sys.stderr,
+        )
     route_summary = {
         "provider": chosen.provider,
         "backend": chosen.backend,
@@ -1214,6 +1247,7 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
         "fallback": fallback_reason is not None,
         "fallback_reason": fallback_reason,
         "attempts": attempts,
+        "api_credit_fallback": credit_fallback,
         "resumed": resumed_used,
     }
 
