@@ -192,6 +192,18 @@ class Queue:
                 "invalid_queue_hold", 20)
         return True
 
+    def control(self, action):
+        marker = self.home / "queue-hold"
+        with self.locked():
+            hold = self.held_back()
+            if action == "hold" and not hold:
+                os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+                hold = True
+            elif action == "release-hold" and hold:
+                marker.unlink()
+                hold = False
+            return dict(hold=hold)
+
     @contextmanager
     def edit(self, *, blocking=True, only=None):
         path = self.home / "review-owners.json"
@@ -276,11 +288,13 @@ class Queue:
             self.event(item, "congested")
             item["notified"] = True
 
-    def status(self, key, series):
+    def status(self, key, series, *, include_hold=False):
         with self.edit() as state:
             item = self.lookup(state, key, series)
             if item["phase"] == "waiting":
                 self.notify(item)
+            if include_hold:
+                return dict(item, hold=self.held_back())
             return item.copy()
 
     def claim(self, key, series, *, recovery=None):
@@ -432,13 +446,20 @@ def command(args):
     from .contracts import resolve_contract_dir
 
     try:
+        if args.action in ("hold", "release-hold") or (
+            args.action == "status" and args.review_dir is None and args.ticket is None
+        ):
+            options = (args.repo, args.review_dir, args.ticket, args.expected_sha, args.contract_dir,
+                       args.kind, args.request_id, args.since, args.until)
+            require(all(value is None for value in options), "unexpected_queue_arguments")
+            return 0, Queue(home()).control(args.action)
         if args.action == "browser":
             return browser_lease(Queue(home()), args.request_id, args.kind)
         if args.action == "metrics":
             bounds = [datetime.fromisoformat(v).timestamp() if v else None for v in (args.since, args.until)]
             return 0, metrics(home() / "review-queue.jsonl", *bounds)
         require(args.review_dir, "review_dir_required")
-        root = Path(args.repo).expanduser().resolve()
+        root = Path(args.repo or ".").expanduser().resolve()
         path = str(checked_review_dir(root, Path(args.review_dir).expanduser().absolute()))
         queue = Queue(home())
         if args.action == "register":
@@ -460,7 +481,10 @@ def command(args):
         elif args.action == "cancel":
             info = queue.close(key, path)
         else:
-            info = queue.report(queue.status(key, path))
+            item = queue.status(key, path, include_hold=args.action == "status")
+            info = queue.report(item)
+            if args.action == "status":
+                info["hold"] = item["hold"]
         return 0, dict(info, ticket=key)
     except Stop as exc:
         return exc.code, dict(error=str(exc))
