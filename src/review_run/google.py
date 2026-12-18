@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -974,7 +975,14 @@ def error_result(exc, approved=False):
         and reason not in ("invalid_resume", "different_series", "preview_or_approval_required")
     ):
         code = 20
-    return code, dict(ok=False, validated=False, error=reason, exit_code=code)
+    info = dict(ok=False, validated=False, error=reason, exit_code=code)
+    if isinstance(exc, Stop) and exc.diagnostic:
+        info["diagnostic"] = exc.diagnostic
+        try:
+            print(encode(exc.diagnostic).decode(), file=sys.stderr, flush=True)
+        except Exception:
+            pass  # A broken diagnostic stream must not change the rejection.
+    return code, info
 
 
 ERROR_TYPES = (
@@ -1030,7 +1038,8 @@ def queued_approval(cfg, series):
             root.mkdir(exist_ok=True)
             failure = root / f"stale-{uuid.uuid4().hex}.json"
             write(failure, encode(dict(reason="stale", detail=info["error"], token=cfg.approve_input,
-                                       ticket=key, time=time.time())))
+                                       ticket=key, time=time.time(),
+                                       **({"diagnostic": info["diagnostic"]} if "diagnostic" in info else {}))))
             info["failed_run"] = str(failure)
         return rc, dict(info, ticket=key, gemini=result["gemini"])
     return queued_result(queue, series, row, advance(cfg, series, start=True))

@@ -27,9 +27,12 @@ from ..spec_loader import (
 
 
 class Stop(Exception):
-    def __init__(self, reason, code=20):
+    def __init__(self, reason, code=20, diagnostic=None):
         super().__init__(reason)
         self.code = code
+        self.diagnostic = diagnostic
+        if reason == "unsafe_path":
+            self.diagnostic = diagnostic_for(reason)
 
 
 def require(condition, reason="invalid_input", code=64):
@@ -161,7 +164,7 @@ def _sensitive_env(raw):
     return False
 
 
-def _check_env_values(obj):
+def _check_env_values(obj, path, source):
     pending = [obj]
     while pending:
         value = pending.pop()
@@ -170,28 +173,50 @@ def _check_env_values(obj):
         elif isinstance(value, list):
             pending.extend(value)
         elif isinstance(value, str):
-            require(not _sensitive_env(value.encode("utf-8", "surrogatepass")), "unsafe_input", 20)
+            if _sensitive_env(value.encode("utf-8", "surrogatepass")):
+                raise Stop("unsafe_input", 20, diagnostic_for("env_assignment", path, source))
+
+
+def _sensitive_check(raw):
+    if _sensitive_env(raw):
+        return "env_assignment"
+    if _PRIVATE_KEY.search(raw):
+        return "private_key"
+    if _KNOWN_TOKEN.search(raw):
+        return "known_token"
+    for key in _ASSIGNMENT.finditer(raw):
+        if _secret_value(raw, key.end()):
+            return "secret_assignment"
+        if key[1] == b":" and (typed := _TYPED.match(raw, key.end())):
+            if _secret_value(raw, typed.end()):
+                return "secret_assignment"
+    return None
 
 
 def _sensitive(raw):
-    if _sensitive_env(raw) or _PRIVATE_KEY.search(raw) or _KNOWN_TOKEN.search(raw):
-        return True
-    for key in _ASSIGNMENT.finditer(raw):
-        if _secret_value(raw, key.end()):
-            return True
-        if key[1] == b":" and (typed := _TYPED.match(raw, key.end())):
-            if _secret_value(raw, typed.end()):
-                return True
-    return False
+    return _sensitive_check(raw) is not None
 
 
-def text_only(raw, code):
+def diagnostic_for(check, path="", source="path"):
+    if (len(path) > 256 or any(
+        not re.fullmatch(r"[a-zA-Z0-9_.-]+", part) or part in (".", "..")
+        or any(fnmatchcase(part.casefold(), pat) for pat in SECRET)
+        or _KNOWN_TOKEN.search(part.encode()) or re.search(r"[a-zA-Z0-9]{32}", part)
+        for part in path.split("/")
+    )):
+        path = "[redacted]"
+    return dict(check=check, path=path, source=source)
+
+
+def text_only(raw, code, path="", source="path"):
     try:
         raw.decode("utf-8")
     except UnicodeError:
-        raise Stop("unsafe_input", code) from None
-    require(not _sensitive(raw), "unsafe_input", 20)
-    require(b"\0" not in raw, "unsafe_input", code)
+        raise Stop("unsafe_input", code, diagnostic_for("utf8", path, source)) from None
+    if check := _sensitive_check(raw):
+        raise Stop("unsafe_input", 20, diagnostic_for(check, path, source))
+    if b"\0" in raw:
+        raise Stop("unsafe_input", code, diagnostic_for("nul", path, source))
 
 
 def local(root, name, code=64):
@@ -296,9 +321,11 @@ def collect_documents(cfg, refs, head):
         if name in files or (ref.sha256 is None and ref.path != relative):
             raise InputError("duplicate or ambiguous document")
         blob = read_git_blob(root, catalog.head if canonical else head, relative)
-        require(blob is not None, "untracked_input", 64 if ref.sha256 else 20)
+        if blob is None:
+            raise Stop("untracked_input", 64 if ref.sha256 else 20,
+                       diagnostic_for("untracked_input", relative, "document"))
         oid, raw = blob
-        text_only(raw, 64)
+        text_only(raw, 64, relative, "document")
         if not path.is_file() or path.stat().st_size != len(raw) or path.read_bytes() != raw or ref.sha256 not in (None, digest(raw)):
             raise Stop("worktree_changed")
         docs.append(BoundDoc(ref, path, "sha256" if ref.sha256 else "commit",
@@ -423,8 +450,9 @@ def collect(cfg, previous=()):
     )
     obj = source.obj
     require(isinstance(obj.get("objective"), str) and obj["objective"].strip())
-    text_only(source.raw, 20)
-    _check_env_values(obj)
+    control = str(source.path.relative_to(root))
+    text_only(source.raw, 20, control, source.type)
+    _check_env_values(obj, control, source.type)
     if not gate:
         require(not obj.keys() & {"diff", "working_diff", "include_untracked", "base_sha", "ranges"}
                 and (obj.get("axis") == "both" if cfg.kind == "code" else not obj.keys() & {"range", "axis"}),
@@ -478,9 +506,9 @@ def collect(cfg, previous=()):
             old = read_git_blob(root, start, name)
             blob = read_git_blob(root, head, name)
             require((status == "A" or old) and (status == "D" or blob), "unsafe_change", 20)
-            for entry in (old, blob):
+            for side, entry in (("before", old), ("after", blob)):
                 if entry:
-                    text_only(entry[1], 20)
+                    text_only(entry[1], 20, name, side)
             if blob:
                 require(path.is_file() and path.stat().st_size == len(blob[1]) and path.read_bytes() == blob[1], "worktree_changed", 20)
                 files[name] = blob[1]
@@ -490,7 +518,7 @@ def collect(cfg, previous=()):
         label = f"diff-{i}.patch" if i else "diff.patch"
         require(label not in files and label not in changed_names, "ambiguous_patch", 20)
         files[label] = git(root, *flags, start, head, "--") if names else b"Empty diff\n"
-        text_only(files[label], 20)
+        text_only(files[label], 20, label, "patch")
         require(not re.search(rb"^Binary files .* differ$", files[label], re.M), "unsafe_change", 20)
         check_size(files)
         patches.add(label)
@@ -505,7 +533,7 @@ def collect(cfg, previous=()):
         require(path.is_file() and str(path.relative_to(root)) not in patches, "invalid_response_note")
         require(path != source.path and str(path.relative_to(root)) not in files, "duplicate_control", 20)
         raw = bounded(path).read_bytes()
-        text_only(raw, 64)
+        text_only(raw, 64, str(path.relative_to(root)), "note")
         files[str(path.relative_to(root))] = raw
         note_info = dict(path=str(path), sha256=digest(raw), source="explicit" if cfg.response_note else "auto")
     require(str(source.path.relative_to(root)) not in files, "duplicate_control", 20)
@@ -616,7 +644,7 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
         path = directory / f"read-{i}.txt"
         first, last = secrets.token_hex(16), secrets.token_hex(16)
         body = first.encode() + b"\n" + raw + b"\n" + last.encode()
-        text_only(raw, 20)
+        text_only(raw, 20, path.name, "copy")
         emit(path.name, body)
         entries.append(dict(id=i, source=name, role="change", path=str(path), sha256=digest(body)))
     bindings = data.fixed["bindings"]["spec_bindings"]
@@ -642,7 +670,7 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
         .replace("\r", "\n")
         .encode()
     )
-    text_only(body, 20)
+    text_only(body, 20, prompt.name, "prompt")
     emit(prompt.name, body)
     manifest = directory / "manifest.json"
     raw = encode(
