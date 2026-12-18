@@ -391,6 +391,28 @@ def test_pi_legacy_circuit_file_uses_tripped_at(tmp_path, monkeypatch, capsys, c
     assert first_attempt(capsys) == ("pi", "succeeded", None)
 
 
+def test_pi_success_is_kept_when_the_circuit_cannot_be_closed(tmp_path, monkeypatch, capsys, clock):
+    # A read-only state directory must not lose a review the API credit already paid for.
+    pi = prepare_pi(tmp_path, monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "circuit-openai.json").write_text(json.dumps({
+        "provider": "openai", "open": True, "tripped_at": "2026-01-01T00:00:00+00:00",
+        "next_check_at": "2026-01-01T06:00:00+00:00", "reason": "quota_exhausted",
+    }), encoding="utf-8")
+    state.chmod(0o555)
+    try:
+        assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    finally:
+        state.chmod(0o755)
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert (summary["billing_tier"], summary["attempts"][0]["outcome"]) == ("api_credit", "succeeded")
+    assert Path(summary["output_path"]).is_file()
+    assert "review-run: could not close the circuit for openai" in captured.err
+    assert breaker_state(tmp_path)["open"] is True
+
+
 @pytest.mark.parametrize("mode", ["quota-code-omitted", "stderr-quota-error"])
 def test_pi_api_error_without_recognizable_message_keeps_circuit_closed(tmp_path, monkeypatch, capsys, mode):
     pi = prepare_pi(tmp_path, monkeypatch)

@@ -106,8 +106,8 @@ class InvokeResult:
     detail: str = ""
 
 
-def classify_failure(stderr: str, stdout: str) -> str:
-    if is_quota_exhausted_error(stderr + "\n" + stdout):
+def classify_failure(stderr: str, stdout: str, billing_tier: str) -> str:
+    if is_quota_exhausted_error(stderr + "\n" + stdout, billing_tier):
         return "quota_exhausted"
     if "json-schema" in stderr.lower():
         return "schema_rejected"
@@ -610,7 +610,7 @@ def _invoke_anthropic(
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
-            reason_code=classify_failure(proc.stderr, proc.stdout), cli_exit_code=proc.returncode, detail=combined_err,
+            reason_code=classify_failure(proc.stderr, proc.stdout, candidate.billing_tier), cli_exit_code=proc.returncode, detail=combined_err,
         )
 
     wrapper = _extract_json_object(proc.stdout)
@@ -679,7 +679,7 @@ def _invoke_openai(
     combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
     if proc.returncode != 0:
         return InvokeResult(
-            reason_code=classify_failure(proc.stderr, proc.stdout), cli_exit_code=proc.returncode, detail=combined_err,
+            reason_code=classify_failure(proc.stderr, proc.stdout, candidate.billing_tier), cli_exit_code=proc.returncode, detail=combined_err,
         )
 
     payload = _extract_json_object(raw_out)

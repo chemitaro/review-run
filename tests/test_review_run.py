@@ -52,6 +52,10 @@ if mode == "quota_fail_api" and rec["has_api_key"]:
     sys.stderr.write("Error: credit balance is too low (insufficient_quota)\\n")
     sys.exit(1)
 
+if mode == "generic_quota":
+    sys.stderr.write("Error: quota exceeded\\n")
+    sys.exit(1)
+
 if mode.lower() == "credit_balance_exhausted" and rec["has_api_key"]:
     sys.stderr.write("Error: 429 " + json.dumps({{"code": mode}}) + "\\n")
     sys.exit(1)
@@ -643,6 +647,21 @@ def test_quota_patterns_match_known_limit_messages(text):
 def test_quota_patterns_ignore_generic_words(text):
     from review_run.circuit import is_quota_exhausted_error
     assert not is_quota_exhausted_error(text)
+
+
+def test_generic_quota_words_keep_the_subscription_classification(tmp_path, capsys, monkeypatch):
+    # 0.7.0's generic words still mark a subscription failure as exhausted; only API credit uses R1's narrow list.
+    make_fake_contracts(tmp_path)
+    state = tmp_path / "state"
+    monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(state))
+    monkeypatch.setenv("REVIEW_RUN_ANTHROPIC_API_KEY", "mock-key")
+    (tmp_path / "mode.txt").write_text("generic_quota", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--provider", "anthropic", "--model", "test") == 20
+    attempts = json.loads(capsys.readouterr().out)["attempts"]
+    assert [(row["billing_tier"], row["reason_code"]) for row in attempts] == [
+        ("api_credit", "cli_failed"), ("subscription", "quota_exhausted"),
+    ]
+    assert not (state / "circuit-anthropic.json").exists()
 
 
 def test_failure_detail_hides_urls_and_keys():

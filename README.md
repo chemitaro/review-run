@@ -369,7 +369,7 @@ API クレジットの枠の試行の失敗は、次の文言（大文字・小�
 | OpenAI | `reached its configured spend limit`、`insufficient_quota`、`exceeded your current quota`、`billing_hard_limit_reached`、`billing hard limit`、`credit_balance_exhausted` |
 | Anthropic | `credit balance is too low`、`reached your specified api usage limits`、`reached your specified workspace api usage limits` |
 
-0.7.0 までの汎用の文言（`quota exceeded`、`out of credits`、`payment required`、`status 402`、`http 402`）は、警告やレビューの本文にも現れうるので使いません。HTTP の 429 は速度の制限でも返るので、状態だけでは判定しません。
+0.7.0 までの汎用の文言（`quota exceeded`、`out of credits`、`payment required`、`status 402`、`http 402`）は、警告やレビューの本文にも現れうるので API クレジットの枠では使いません。サブスクリプションの枠の判定は 0.7.0 のまま（汎用の文言を含む）で、`quota_exhausted` のときは継続の失敗の後に白紙で試し直しません。HTTP の 429 は速度の制限でも返るので、状態だけでは判定しません。
 
 Pi の経路の判定:
 
@@ -379,7 +379,7 @@ Pi の経路の判定:
 自動停止（`circuit-<provider>.json`、状態のディレクトリ `~/.local/state/review-run`、`REVIEW_RUN_STATE_DIR` で変更可）:
 
 - 枯渇と判定すると、その provider の自動停止を開き、`tripped_at` と `next_check_at`（開いた時刻 + 確かめ直しの間隔）を書きます。同じ実行内では次の候補へ進みます。
-- `next_check_at` までは、その provider の API クレジットの枠を `skipped`・`circuit_open` にします。過ぎた後の実行はその枠をまた試し、また枯渇ならその時刻から開き直し、成功したら閉じます（ファイルを消します）。枯渇でない失敗（`api_error`・`cli_failed` など）では閉じも開きもしません。月が替わったことでは閉じません。
+- `next_check_at` までは、その provider の API クレジットの枠を `skipped`・`circuit_open` にします。過ぎた後の実行はその枠をまた試し、また枯渇ならその時刻から開き直し、成功したら閉じます（ファイルを消します。消せないときは標準エラーに1行出し、レビューの結果はそのまま保存します）。枯渇でない失敗（`api_error`・`cli_failed` など）では閉じも開きもしません。月が替わったことでは閉じません。
 - 間隔は `config.toml` の `[defaults].circuit_recheck_hours`（正の数。整数か小数、既定 6）で変えられます。真偽値、0 以下、数でない値は `run`・`status` とも exit 64 です。
 - 0.7.0 以前が書いたファイル（`next_check_at` がないもの）は、`tripped_at` に間隔を足した時刻まで開いているとみなします。`tripped_at` が読めないもの、JSON として壊れたものは閉じているとみなします。
 - 同時に動く複数の実行が、間隔が過ぎた直後にそろって API クレジットの枠を試すことがあります。各実行は自分の結果で開き直すか閉じます。状態のファイルは置き換えで書きます。

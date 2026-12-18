@@ -26,6 +26,20 @@ QUOTA_PATTERNS = (
     "reached your specified workspace api usage limits",
 )
 
+# The subscription route keeps 0.7.0's classification unchanged: only API credit uses the narrow list.
+SUBSCRIPTION_QUOTA_PATTERNS = (
+    "credit_balance_exhausted",
+    "insufficient_quota",
+    "credit balance is too low",
+    "exceeded your current quota",
+    "quota exceeded",
+    "billing hard limit",
+    "out of credits",
+    "payment required",
+    "status 402",
+    "http 402",
+)
+
 DEFAULT_RECHECK_SECONDS = 6 * 3600
 
 
@@ -40,9 +54,10 @@ def circuit_file(provider: str) -> Path:
     return state_dir() / f"circuit-{provider}.json"
 
 
-def is_quota_exhausted_error(text: str) -> bool:
+def is_quota_exhausted_error(text: str, billing_tier: str = "api_credit") -> bool:
     tl = (text or "").lower()
-    return any(pat in tl for pat in QUOTA_PATTERNS)
+    patterns = SUBSCRIPTION_QUOTA_PATTERNS if billing_tier == "subscription" else QUOTA_PATTERNS
+    return any(pat in tl for pat in patterns)
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -107,9 +122,13 @@ def trip_circuit(
 
 
 def close_circuit(provider: str) -> bool:
+    """Close after an API-credit success; a state-file error is reported and never loses the review."""
     try:
         circuit_file(provider).unlink()
     except FileNotFoundError:
+        return False
+    except OSError as exc:
+        print(f"review-run: could not close the circuit for {provider}: {exc}", file=sys.stderr)
         return False
     return True
 
