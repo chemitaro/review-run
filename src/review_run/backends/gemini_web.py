@@ -149,8 +149,33 @@ def _secret_value(raw, start):
     )
 
 
+_ENV_ASSIGNMENT = re.compile(rb"[+ -]?(?:\xef\xbb\xbf)?[ \t]*(?:export[ \t]+)?([A-Z_][A-Z0-9_]*)=")
+_ENV_WORDS = (b"KEY", b"TOKEN", b"SECRET", b"PASSWORD", b"PASSWD")
+
+
+def _sensitive_env(raw):
+    for line in raw.splitlines():
+        match = _ENV_ASSIGNMENT.match(line)
+        if match and any(word in match[1] for word in _ENV_WORDS):
+            if line[match.end():].strip(b" \t") not in (b"", b"''", b'""'):
+                return True
+    return False
+
+
+def _check_env_values(obj):
+    pending = [obj]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            require(not _sensitive_env(value.encode("utf-8", "surrogatepass")), "unsafe_input", 20)
+
+
 def _sensitive(raw):
-    if _PRIVATE_KEY.search(raw) or _KNOWN_TOKEN.search(raw):
+    if _sensitive_env(raw) or _PRIVATE_KEY.search(raw) or _KNOWN_TOKEN.search(raw):
         return True
     for key in _ASSIGNMENT.finditer(raw):
         if _secret_value(raw, key.end()):
@@ -400,6 +425,7 @@ def collect(cfg, previous=()):
     obj = source.obj
     require(isinstance(obj.get("objective"), str) and obj["objective"].strip())
     text_only(source.raw, 20)
+    _check_env_values(obj)
     if not gate:
         require(not obj.keys() & {"diff", "working_diff", "include_untracked", "base_sha", "ranges"}
                 and (obj.get("axis") == "both" if cfg.kind == "code" else not obj.keys() & {"range", "axis"}),

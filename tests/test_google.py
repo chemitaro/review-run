@@ -2403,6 +2403,8 @@ def sensitive_examples():
         "token" + " = @" + '"fake"',
         "token" + " := " + "`" + "fake" + "`",
         "secret" + " = r" + '"""fake"""',
+        "DB_PASSWORD" + "=hunter2", "+export APP_KEY_2" + "=x", "-_TOKEN" + "=0",
+        "export MYSECRETNAME" + "=ref", "DB_PASSWD" + "=${NAME}",
     ]
     allowed = [
         "api_key: str", "token = get_token()", "password=args.password",
@@ -2416,6 +2418,8 @@ def sensitive_examples():
         "token = 1.23456789012345e-10", "token = get_token_v20261218().value",
         "'token' => $token", "token := get_token()", "token = bytes_value",
         'password = b""', 'token = rb"<TOKEN>"',
+        "password=example", "connect(password=example)", "DB_PASSWORD" + "=", 'DB_PASSWORD=""',
+        "DB_USER=example", "db_PASSWORD=example",
     ]
     for letter, values in (("P", matches), ("N", allowed)):
         for index, value in enumerate(values, 1):
@@ -2515,8 +2519,26 @@ def test_sensitive_boundaries():
         check_sensitive("token=ref token='' " + match, True)
 
 
+def test_sensitive_env_lines():
+    for word in ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD"):
+        for name in (word + "S", "MY" + word + "2", "_" + word):
+            check_sensitive(name + "=x", True)
+    stem = "DB_PASSWORD" + "="
+    for end in ("\r", "\n", "\r\n", ""):
+        for prefix in ("+", "-", " ", ""):
+            check_sensitive("safe\r" + prefix + "\ufeff \texport\t " + stem + "x" + end, True)
+    for value in ("", " \t", "''", ' ""\t'):
+        check_sensitive(stem + value + "\nexample", False)
+    for value in ("' '", "***", "=x", ">x", "# comment", "\u3000"):
+        check_sensitive(stem + value, True)
+    for prefix in ("++", "x ", "1", "EXPORT ", "export ", "\ufeff\ufeff", "\v"):
+        check_sensitive(prefix + "export " + stem + "x", False)
+    for name in ("DB_PASSWORD ", "DB_PASSWORDs", "DB_USER", "9TOKEN"):
+        check_sensitive(name + "=example", False)
+
+
 @pytest.mark.parametrize("size", [65536, 1048576])
-@pytest.mark.parametrize("kind", ["space", "quote", "keys", "prefix", "pem"])
+@pytest.mark.parametrize("kind", ["space", "quote", "keys", "prefix", "pem", "env"])
 def test_sensitive_long(kind, size):
     script = r"""
 import sys
@@ -2529,11 +2551,13 @@ start, unit = {
     "keys": (b"", b"token" + b"="),
     "prefix": (b"", b"ghp__________________ "),
     "pem": (b"-----BEGIN ", b"ABC "),
+    "env": (b"KEY", b"A"),
 }[sys.argv[1]]
 raw = (start + unit * (size // len(unit) + 1))[:size]
 text_only(raw, 64)
 try:
-    text_only(raw + b"\nAPI_KEY" + b"=" + b"'sample-value'", 64)
+    tail = b"DB_PASSWORD" + b"=hunter2" if sys.argv[1] == "env" else b"API_KEY" + b"=" + b"'sample-value'"
+    text_only(raw + b"\n" + tail, 64)
 except Stop as error:
     assert (str(error), error.code) == ("unsafe_input", 20)
 else:
@@ -2543,15 +2567,22 @@ else:
                    cwd=Path(__file__).resolve().parents[1] / "src")
 
 
-def test_sensitive_annotation_preview(repo, cli):
+@pytest.mark.parametrize("kind", ["code", "quality-gate"])
+def test_sensitive_annotation_preview(repo, cli, kind):
     root = repo.repo_root
-    (root / "types.py").write_text("api_key: str\n")
+    value = "api_key: str\npassword=example\nconnect(password=example)"
+    (root / "types.py").write_text(value)
     git(root, "add", "types.py")
     git(root, "commit", "-qm", "annotation")
-    code_packet(repo)
-    packet = json.loads(repo.packet_path.read_bytes())
-    packet["objective"] = "password=example"
-    repo.packet_path.write_text(json.dumps(packet))
+    if kind == "code":
+        code_packet(repo)
+    else:
+        repo.kind = kind
+        repo.campaign_path, repo.packet_path = repo.packet_path.with_name("campaign.json"), None
+    source = repo.packet_path or repo.campaign_path
+    packet = json.loads(source.read_bytes())
+    packet["objective"] = value
+    source.write_text(json.dumps(packet))
     assert Path(cli("--preview")["manifest"]).is_file()
 
 
@@ -2611,14 +2642,24 @@ def test_sensitive_inspection_order(repo, canonical, monkeypatch, kind):
     assert seen == expected + [(raw, 20) for raw in data.files.values()] + [(prompt, 20)]
 
 
-@pytest.mark.parametrize("location", ["doc", "packet", "campaign", "old", "new", "deleted", "note"])
-def test_sensitive_no_disclosure(repo, cli, fake, tmp_path, capsys, location):
+@pytest.mark.parametrize("location,form", [
+    (location, form)
+    for location in ("doc", "packet", "campaign", "old", "new", "deleted", "note")
+    for form in (("quoted", "env", "multiline", "nested") if location in ("packet", "campaign")
+                 else ("quoted", "env"))
+])
+def test_sensitive_no_disclosure(repo, cli, fake, tmp_path, capsys, location, form):
     from review_run.backends.gemini_web import Stop, collect
     from review_run.cli import main
 
     root = repo.repo_root
     marker = "FakeOnly987Unique"
     value = "fake-context " + "token" + "='" + marker + "'"
+    if form != "quoted":
+        marker = "hunter2"
+        value = "DB_PASSWORD" + "=" + marker
+        if form == "multiline":
+            value = "fake-context\n" + value
     if location == "doc":
         (root / "doc.md").write_text(value)
         git(root, "commit", "-qam", "doc")
@@ -2627,7 +2668,12 @@ def test_sensitive_no_disclosure(repo, cli, fake, tmp_path, capsys, location):
             repo.kind = "quality-gate"
             repo.campaign_path, repo.packet_path = repo.packet_path.with_name("campaign.json"), None
         source = repo.packet_path or repo.campaign_path
-        source.write_text(json.dumps(dict(json.loads(source.read_bytes()), objective=value)))
+        obj = json.loads(source.read_bytes())
+        if form == "nested":
+            obj["private"] = [{"inner": value}]
+        else:
+            obj["objective"] = value
+        source.write_text(json.dumps(obj))
     elif location == "note":
         (repo.review_dir / "review-response.md").write_text(value)
     else:
