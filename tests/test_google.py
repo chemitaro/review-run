@@ -1808,7 +1808,7 @@ def test_snapshot_input_scope(repo, cli, tmp_path, monkeypatch, case):
 
         monkeypatch.setattr(web, "collect", collect)
     elif case == "objective":
-        packet["objective"] = "password=example"
+        packet["objective"] = "password" + "='example'"
     repo.packet_path.write_text(json.dumps(packet))
     args = ["--response-note", str(repo.repo_root / "doc.md")] if case == "note" else []
     cli("--preview", *args, rc=64 if case == "alias" else 20)
@@ -2541,3 +2541,131 @@ else:
 """
     subprocess.run([sys.executable, "-c", script, kind, str(size)], check=True, timeout=10,
                    cwd=Path(__file__).resolve().parents[1] / "src")
+
+
+def test_sensitive_annotation_preview(repo, cli):
+    root = repo.repo_root
+    (root / "types.py").write_text("api_key: str\n")
+    git(root, "add", "types.py")
+    git(root, "commit", "-qm", "annotation")
+    code_packet(repo)
+    packet = json.loads(repo.packet_path.read_bytes())
+    packet["objective"] = "password=example"
+    repo.packet_path.write_text(json.dumps(packet))
+    assert Path(cli("--preview")["manifest"]).is_file()
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_sensitive_inspection_order(repo, canonical, monkeypatch, kind):
+    from review_run.backends import gemini_web as web
+
+    root = repo.repo_root
+    repo.kind = kind
+    previous = []
+    changes = []
+    if kind == "code":
+        for old in ("base", "previous"):
+            (root / "modify").write_text(old + "\n")
+            (root / "remove").write_text("remove-" + old + "\n")
+            git(root, "add", "modify", "remove")
+            git(root, "commit", "-qm", old)
+            previous.append(git(root, "rev-parse", "HEAD"))
+        (root / "modify").write_text("new\n")
+        (root / "add").write_text("added\n")
+        (root / "remove").unlink()
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "update")
+        code_packet(repo)
+        for start, old in zip(reversed(previous), ("previous", "base"), strict=True):
+            changes.extend([b"added\n", (old + "\n").encode(), b"new\n", ("remove-" + old + "\n").encode(),
+                            subprocess.check_output(["git", "diff", "--no-renames", start, "HEAD"], cwd=root)])
+        previous = previous[:1] + [git(root, "rev-parse", "HEAD")]
+        changes.append(b"Empty diff\n")
+    elif kind == "quality-gate":
+        changes = [b".workbench/\n", subprocess.check_output(["git", "diff", "HEAD~", "HEAD"], cwd=root)]
+    if kind != "code":
+        pin_canonical(repo, canonical)
+    note = repo.review_dir / "review-response.md"
+    if kind == "spec":
+        repo.response_note = note = repo.review_dir / "explicit.md"
+    note.write_bytes(b"note-marker\r\n")
+    seen = []
+    original = web.text_only
+
+    def record(raw, code):
+        seen.append((raw, code))
+        return original(raw, code)
+
+    monkeypatch.setattr(web, "text_only", record)
+    data = web.collect(repo, previous)
+    expected = [
+        ((repo.packet_path or repo.campaign_path).read_bytes(), 20),
+        ((root / "doc.md").read_bytes(), 64),
+        *([(canonical.read_bytes(), 64)] if kind != "code" else []),
+        *((raw, 20) for raw in changes), (note.read_bytes(), 64),
+    ]
+    assert seen == expected
+    result = web.preview(repo, data, {"n": 1})
+    prompt = Path(result["prompt"]).read_bytes()
+    assert b"\r" not in prompt
+    assert seen == expected + [(raw, 20) for raw in data.files.values()] + [(prompt, 20)]
+
+
+@pytest.mark.parametrize("location", ["doc", "packet", "campaign", "old", "new", "deleted", "note"])
+def test_sensitive_no_disclosure(repo, cli, fake, tmp_path, capsys, location):
+    from review_run.backends.gemini_web import Stop, collect
+    from review_run.cli import main
+
+    root = repo.repo_root
+    marker = "FakeOnly987Unique"
+    value = "fake-context " + "token" + "='" + marker + "'"
+    if location == "doc":
+        (root / "doc.md").write_text(value)
+        git(root, "commit", "-qam", "doc")
+    elif location in ("packet", "campaign"):
+        if location == "campaign":
+            repo.kind = "quality-gate"
+            repo.campaign_path, repo.packet_path = repo.packet_path.with_name("campaign.json"), None
+        source = repo.packet_path or repo.campaign_path
+        source.write_text(json.dumps(dict(json.loads(source.read_bytes()), objective=value)))
+    elif location == "note":
+        (repo.review_dir / "review-response.md").write_text(value)
+    else:
+        path = root / "change"
+        path.write_text("old" if location == "new" else value)
+        git(root, "add", "change")
+        git(root, "commit", "-qm", "old")
+        if location == "deleted":
+            path.unlink()
+        else:
+            path.write_text(value if location == "new" else "new")
+        git(root, "commit", "-qam", "change")
+        code_packet(repo)
+
+    with pytest.raises(Stop) as error:
+        collect(repo)
+    assert (str(error.value), error.value.code) == ("unsafe_input", 20)
+    source_arg = (["--packet", str(repo.packet_path)] if repo.packet_path
+                  else ["--campaign", str(repo.campaign_path)])
+    assert main(["run", "--repo", str(root), "--review-dir", str(repo.review_dir),
+                 "--kind", repo.kind, "--provider", "google", "--model", "neon",
+                 "--gemini-cmd", str(fake), *source_arg, "--preview"]) == 20
+    output = capsys.readouterr()
+    assert json.loads(output.out)["error"] == "unsafe_input"
+    diagnostics = [(output.out + output.err).encode()]
+    diagnostics.extend(p.read_bytes() for p in repo.review_dir.rglob("*")
+                       if p.is_file() and p.name != "review-response.md")
+    for raw in diagnostics:
+        assert marker.encode() not in raw and b"fake-context" not in raw
+    for name in ("calls", "sends"):
+        assert not (tmp_path / name).exists()
+
+
+def test_sensitive_error_priority():
+    from review_run.backends.gemini_web import Stop, text_only
+
+    match = b"password" + b"='fake'"
+    for raw, expected in [(match + b"\xff", 64), (match + b"\0", 20), (b"\0", 64)]:
+        with pytest.raises(Stop) as error:
+            text_only(raw, 64)
+        assert (str(error.value), error.value.code) == ("unsafe_input", expected)
