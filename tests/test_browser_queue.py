@@ -312,3 +312,29 @@ main(["queue", action])
     assert proc.returncode == 77
     assert control(tmp_path, "status") == {"hold": (after == (action == "hold"))}
     assert control(tmp_path, action) == {"hold": action == "hold"}
+
+
+def test_hold_browser_timeout_without_lease(tmp_path):
+    (tmp_path / "queue-hold").touch()
+    script = """
+from functools import partial
+from types import SimpleNamespace
+from review_run import review_queue as rq
+from review_run.cli import main
+now = [0]
+rq.Queue = partial(rq.Queue, clock=lambda: now[0])
+def tick(*args):
+    assert now[0] == 0
+    now[0] = 1800
+    return [], [], []
+rq.select = SimpleNamespace(select=tick)
+raise SystemExit(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, "queue", "browser", "--kind", "task", "--request-id", "test"],
+        cwd=Path(__file__).parents[1] / "src", input="", capture_output=True, text=True,
+        env=dict(os.environ, GEMINI_WEB_CLI_HOME=str(tmp_path), REVIEW_RUN_GEMINI_WAIT_SECONDS="1800"),
+    )
+    assert result.returncode == 20
+    assert json.loads(result.stdout) == {"error": "queue_timeout"}
+    assert "acquired" not in (tmp_path / "review-queue.jsonl").read_text()

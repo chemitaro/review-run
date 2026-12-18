@@ -2301,3 +2301,73 @@ def test_snapshot_limit_nested_control(repo, cli):
     raw = repo.packet_path.read_text()[:-1]
     repo.packet_path.write_text(raw + ',"extra":' + "[" * 1500 + "]" * 1500 + "}")
     assert cli("--preview", rc=20)["error"] == "snapshot_limit"
+
+
+@pytest.mark.parametrize("scenario", ["gate_first", "approval_first", "direct", "release", "cancel"])
+def test_google_real_contract_hold_deadlines(repo, cli, tmp_path, monkeypatch, capsys, scenario):
+    from functools import partial
+    from types import SimpleNamespace
+    from review_run import review_queue as rq
+    from review_run.cli import main
+
+    now = [0]
+    monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "400")
+    monkeypatch.setattr(rq, "Queue", partial(rq.Queue, clock=lambda: now[0]))
+    options = ["--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir)]
+    head = git(repo.repo_root, "rev-parse", "HEAD")
+
+    def command(action, *args):
+        assert main(["queue", action, *args]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def gate(key):
+        result = command("gate", *options, "--ticket", key)
+        assert result["phase"] == "done" and "error" not in result
+        assert result["gemini"] == result["outcome"] == "queue_timeout"
+        return result
+
+    command("hold")
+    early = command("register", *options, "--expected-sha", head)["ticket"]
+    now[0] = 10
+    key = None
+    if scenario != "direct":
+        key = command("register", *options, "--expected-sha", head)["ticket"]
+    args, _ = ready(repo, cli, tmp_path, *(["--queue-ticket", key] if key else []))
+    steps = iter([300, 310, 399, 400, 409, 411 if scenario == "direct" else 410])
+
+    def tick(_):
+        now[0] = next(steps)
+        if now[0] == 399:
+            assert command("status", *options, "--ticket", early)["phase"] == "waiting"
+        if now[0] == 400:
+            assert gate(early)["deadline"] == 400
+        if now[0] == 409:
+            assert not (tmp_path / "calls").exists()
+            if key:
+                assert command("status", *options, "--ticket", key)["phase"] == "waiting"
+            if scenario == "release":
+                command("release-hold")
+            elif scenario == "cancel":
+                command("cancel", *options, "--ticket", key)
+        if now[0] == 410 and scenario == "gate_first":
+            assert gate(key)["deadline"] == 410
+
+    monkeypatch.setattr(rq, "time", SimpleNamespace(sleep=tick))
+    result = cli(*args, rc=0 if scenario == "release" else 20)
+    assert key is None or key == result["ticket"]
+    command("release-hold")
+    assert gate(early) == gate(early)
+    if scenario == "release":
+        assert len((tmp_path / "sends").read_text().splitlines()) == 1
+    else:
+        assert not (tmp_path / "calls").exists()
+        if scenario == "cancel":
+            assert result["gemini"] == "cancelled"
+        else:
+            assert result["gemini"] == "queue_timeout"
+            assert gate(result["ticket"])["deadline"] == 410
+            assert not (repo.review_dir / "latest.meta.json").exists()
+    events = [json.loads(line) for line in (rq.home() / "review-queue.jsonl").read_text().splitlines()]
+    for event, count in [("congested", 2), ("gave_up", 1 if scenario in ("cancel", "release") else 2)]:
+        ids = [e["id"] for e in events if e["event"] == event]
+        assert len(ids) == len(set(ids)) == count
