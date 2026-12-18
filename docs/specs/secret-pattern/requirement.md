@@ -33,19 +33,19 @@ cache-keeper #16・#17、review-run #26 の追加レビューは送信前に止�
 
 ### 一致する例
 
-下表は試験データの組み立て方も兼ねる。`＋` は左右のコード片を隙間なくつなぐ表記で入力に含めない。F(n) は ASCII の `Fake1234` を繰り返した先頭 n 文字、U(n) は `FAKE1234` で同じ操作をしたもの。すべて合成例。P01〜03 は既存の3入力と同じになる。
+下表は試験データの組み立て方も兼ねる。`＋` とコード片の外側の空白を除いて左右を連結する。残りの空白は入力に含める。F(n) は ASCII の `Fake1234` を繰り返した先頭 n 文字、U(n) は `FAKE1234` で同じ操作をしたもの。すべて合成例。P01〜03 は既存の3入力と同じになる。
 
 |ID|入力|根拠|
 |---|---|---|
-|P01|`API_KEY=` ＋ `'sample-value'`|単引用|
-|P02|`"access_token": ` ＋ `"sample-value"`|JSON|
-|P03|`-----BEGIN OPENSSH ` ＋ `PRIVATE KEY-----`|PEM|
-|P04|`-----BEGIN ` ＋ `PRIVATE KEY-----`|修飾なし|
-|P05|`auth-token = ` ＋ `"a"`|短くても引用値|
-|P06|`passwd: ` ＋ `'two words'`|空白を含む|
-|P07|`refreshToken=` ＋ `"changeme"`|推測可能でも値|
-|P08|`bearer_token=` ＋ `fake-1234567890a`|16文字|
-|P09|`secret: ` ＋ `1Fake234567890ab`|数字始まり|
+|P01|`API_KEY=＋'sample-value'`|単引用|
+|P02|`"access_token": ＋"sample-value"`|JSON|
+|P03|`-----BEGIN OPENSSH ＋PRIVATE KEY-----`|PEM|
+|P04|`-----BEGIN ＋PRIVATE KEY-----`|修飾なし|
+|P05|`auth-token = ＋"a"`|短くても引用値|
+|P06|`passwd: ＋'two words'`|空白を含む|
+|P07|`refreshToken=＋"changeme"`|推測可能でも値|
+|P08|`bearer_token=＋fake-1234567890a`|16文字|
+|P09|`secret: ＋1Fake234567890ab`|数字始まり|
 |P10|`sk-` ＋ F(16)|キーなし|
 |P11|`ghp_` ＋ F(16)|同上|
 |P12|`github_pat_` ＋ F(16)|同上|
@@ -53,10 +53,17 @@ cache-keeper #16・#17、review-run #26 の追加レビューは送信前に止�
 |P14|`AKIA` ＋ U(16)|同上|
 |P15|`AIza` ＋ F(16)|同上|
 |P16|`xoxb-` ＋ F(16)|a・p・r も個別に試す|
-|P17|`token = get_token(), password=` ＋ `'fake'`|後続候補|
-|P18|`api_key: str = ` ＋ `"fake"`|型付き代入|
-|P19|`token=` ＋ `'it\'s fake'`|エスケープ|
-|P20|`token=` ＋ `"xxx"`|短い既定値も保護|
+|P17|`token = get_token(), password=＋'fake'`|後続候補|
+|P18|`api_key: str = ＋"fake"`|型付き代入|
+|P19|`token=＋'it\'s fake'`|エスケープ|
+|P20|`token=＋"xxx"`|短い既定値も保護|
+|P21|`'password' => ＋'fake'`|対応付け|
+|P22|`password := ＋"fake"`|宣言と代入|
+|P23|`password = b＋"fake"`|バイト列|
+|P24|`token := rb＋'fake'`|複合接頭辞|
+|P25|`token = @＋"fake"`|記号の接頭辞|
+|P26|`` token := ＋`fake` ``|バッククォート|
+|P27|`secret = r＋"""fake"""`|同一行の三重引用|
 
 ### 一致しない例
 
@@ -86,6 +93,11 @@ cache-keeper #16・#17、review-run #26 の追加レビューは送信前に止�
 |N22|`password = 0x1234567890abcdef`|数値|
 |N23|`token = 1.23456789012345e-10`|数値|
 |N24|`token = get_token_v20261218().value`|長い呼び出し|
+|N25|`'token' => $token`|対応先が参照|
+|N26|`token := get_token()`|宣言の右辺が呼び出し|
+|N27|`token = bytes_value`|接頭辞から始まる名前|
+|N28|`password = b""`|空のバイト列|
+|N29|`token = rb"<TOKEN>"`|接頭辞付きの置換記号|
 
 ## スコープ・制約・失敗境界
 
