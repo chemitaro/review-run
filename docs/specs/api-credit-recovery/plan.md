@@ -26,7 +26,7 @@ ID: "api-credit-recovery"
 | S5 | README・`config.example.toml`・版 0.8.0 が新しい仕組みを説明する | AC12 | `rg`、差分を読む、`uv run --project . review-run --version` | `uvx pytest -q tests && ruff check src tests && node --test tests/pi_extensions/ && uv run --project . review-run --version && git diff f592237 -- . ':!docs/specs' \| rg -n 'sk-[A-Za-z0-9]{8,}\|/Users/\|@hotmail\|org-[A-Za-z0-9]{8,}\|key_[A-Za-z0-9]{8,}'`（最後の `rg` は何も出ないこと） | 版が 0.8.0（`pyproject.toml`・`__init__.py`）。README に R1〜R10（判定の文言、`api_error`、確かめ直しの間隔と設定、旧版のファイル、`api_credit_fallback`、`last_api_credit`、URL の除去、Claude 5 系の拡張）。設定例に `circuit_recheck_hours`。`cli.py` のヘルプの月単位の自動停止の文言が新しい動きに合う | いいえ |
 | S6 | 実地: 作業ツリーの版で Anthropic の API クレジットの枠が Pi で成功する | AC11 | 本人の設定のまま、作業ツリーの版で小さな code レビュー（このブランチの1コミットの範囲）を `--provider anthropic` で1回。meta の `billing_tier`・`backend`・`attempts`、`status` の `last_api_credit` | `uv run --project <worktree> review-run run --kind code --repo <worktree> --packet <packet> --provider anthropic --review-dir <worktree>/.workbench/verify/anthropic-api-credit` の後に meta を読む | meta が `billing_tier: api_credit`、`backend: pi`、`attempts[0].outcome: succeeded`。結果のパスと meta の抜き出しを報告に書く（キー・個人のパスは書かない）。失敗したら直さずに失敗の `reason_code` と標準エラーの1行を報告して止まる | いいえ |
 | S7 | Pi のプロンプトに契約の出力の schema の全文と expected_sha の指示が入る | AC13 | mock の pi が受け取る標準入力（白紙・`--resume`）、mock の claude・codex のプロンプト | `uvx pytest -q tests -k pi_prompt_schema` → `uvx pytest -q tests` | 新しい検査が通り、既存の検査が通る。README の Pi の節に R12 を書く | いいえ |
-| S8 | 実地（再）: 作業ツリーの版で Anthropic の API クレジットのレビューが検証まで通る | AC11 | S6 と同じ方法で1回（統括の承認を得てから）。meta の `billing_tier`・`backend`・`attempts`・`validation_exit_code`、`.check.json` | S6 と同じコマンド（`--review-dir` は新しい空のディレクトリ）の後に meta と `.check.json` を読む | meta が `billing_tier: api_credit`、`backend: pi`、`attempts[0].outcome: succeeded`、`validation_exit_code` が 0 か 10。失敗したら直さずに報告して止まる | いいえ |
+| S8 | 実地（再）: 作業ツリーの版で Anthropic の API クレジットのレビューが検証まで通る | AC11 | S6 と同じ方法で、検証まで通るまで2回まで（D5。超えるなら止まって依頼元へ）。meta の `billing_tier`・`backend`・`attempts`・`validation_exit_code`、`.check.json` | S6 と同じコマンド（`--review-dir` は新しい空のディレクトリ）の後に meta と `.check.json` を読む | meta が `billing_tier: api_credit`、`backend: pi`、`attempts[0].outcome: succeeded`、`validation_exit_code` が 0 か 10。失敗したら直さずに報告して止まる | いいえ |
 
 ## 関門
 
@@ -61,7 +61,7 @@ ID: "api-credit-recovery"
 
 ## 検証
 
-- 受け入れ条件は各ステップの検査と S6 の実地で確かめる。
+- 受け入れ条件は各ステップの検査と S8 の実地で確かめる（S6 の実地は F5 の発見の記録として残す）。
 - 回帰: 既存の全検査（595件、12-18 の開始のコミットで exit 0、約7分）、`real_contract`、ruff、拡張の node の検査が通り続ける。
 
 ## rollback
@@ -70,5 +70,5 @@ ID: "api-credit-recovery"
 
 ## exit / handoff
 
-- 完了: S1〜S6 が終わり、最終品質ゲートに合格し、PR のチェックが緑で、CTO がマージできる状態。
+- 完了: S1〜S8 が終わり、最終品質ゲートに合格し、PR のチェックが緑で、CTO がマージできる状態。
 - 残るリスク: U1（Anthropic の usage limits の文は未確認）。OpenAI の API クレジットは、本人の上限の間は使われない（正しい動き）。
