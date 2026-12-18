@@ -13,7 +13,7 @@ ID: "api-credit-recovery"
 
 ## 順序・依存
 
-1つの PR。実装担当の1セッションが S1 → S6 を順に行う。S1 の判定の後に S2 の自動停止、S3 の表示は S1・S2 の結果を使う。S4（拡張）は Python と独立だが、起動の引数の検査が S1 の mock を使うため後ろに置く。S5 で文書と版、S6 で実地の確認。各ステップは先に失敗する検査を書いて Red を確かめ、最小の変更で Green にする（`tdd`）。
+1つの PR。実装担当の1セッションが S1 → S8 を順に行う。S1 の判定の後に S2 の自動停止、S3 の表示は S1・S2 の結果を使う。S4（拡張）は Python と独立だが、起動の引数の検査が S1 の mock を使うため後ろに置く。S5 で文書と版、S6 で実地の確認。S6 で見つかった F5 を S7 で直し、S8 で実地の確認をやり直す（S6 は記録として残す）。各ステップは先に失敗する検査を書いて Red を確かめ、最小の変更で Green にする（`tdd`）。
 
 ## 実装step
 
@@ -25,6 +25,8 @@ ID: "api-credit-recovery"
 | S4 | Pi が Claude 5 系に adaptive thinking と effort を送る | AC10 | `tests/pi_extensions/anthropic_thinking_core.test.ts`（`tests/pi_extensions/index.js` に登録する）、mock の pi が受け取る `-e` と `REVIEW_RUN_PI_EFFORT`、実の Pi の `--help` | `node --test tests/pi_extensions/` → `uvx pytest -q tests -k pi` → `pi --no-extensions -e src/review_run/pi_extensions/readonly_git.ts -e src/review_run/pi_extensions/anthropic_thinking.ts --tools read,grep,find,ls,git_readonly --help`（`PI_CODING_AGENT_DIR` は一時ディレクトリ、`PI_OFFLINE=1`） | 検査が通り、実の Pi が 0 で終わり拡張の読み込みのエラーがない | いいえ |
 | S5 | README・`config.example.toml`・版 0.8.0 が新しい仕組みを説明する | AC12 | `rg`、差分を読む、`uv run --project . review-run --version` | `uvx pytest -q tests && ruff check src tests && node --test tests/pi_extensions/ && uv run --project . review-run --version && git diff f592237 -- . ':!docs/specs' \| rg -n 'sk-[A-Za-z0-9]{8,}\|/Users/\|@hotmail\|org-[A-Za-z0-9]{8,}\|key_[A-Za-z0-9]{8,}'`（最後の `rg` は何も出ないこと） | 版が 0.8.0（`pyproject.toml`・`__init__.py`）。README に R1〜R10（判定の文言、`api_error`、確かめ直しの間隔と設定、旧版のファイル、`api_credit_fallback`、`last_api_credit`、URL の除去、Claude 5 系の拡張）。設定例に `circuit_recheck_hours`。`cli.py` のヘルプの月単位の自動停止の文言が新しい動きに合う | いいえ |
 | S6 | 実地: 作業ツリーの版で Anthropic の API クレジットの枠が Pi で成功する | AC11 | 本人の設定のまま、作業ツリーの版で小さな code レビュー（このブランチの1コミットの範囲）を `--provider anthropic` で1回。meta の `billing_tier`・`backend`・`attempts`、`status` の `last_api_credit` | `uv run --project <worktree> review-run run --kind code --repo <worktree> --packet <packet> --provider anthropic --review-dir <worktree>/.workbench/verify/anthropic-api-credit` の後に meta を読む | meta が `billing_tier: api_credit`、`backend: pi`、`attempts[0].outcome: succeeded`。結果のパスと meta の抜き出しを報告に書く（キー・個人のパスは書かない）。失敗したら直さずに失敗の `reason_code` と標準エラーの1行を報告して止まる | いいえ |
+| S7 | Pi のプロンプトに契約の出力の schema の全文と expected_sha の指示が入る | AC13 | mock の pi が受け取る標準入力（白紙・`--resume`）、mock の claude・codex のプロンプト | `uvx pytest -q tests -k pi_prompt_schema` → `uvx pytest -q tests` | 新しい検査が通り、既存の検査が通る。README の Pi の節に R12 を書く | いいえ |
+| S8 | 実地（再）: 作業ツリーの版で Anthropic の API クレジットのレビューが検証まで通る | AC11 | S6 と同じ方法で1回（統括の承認を得てから）。meta の `billing_tier`・`backend`・`attempts`・`validation_exit_code`、`.check.json` | S6 と同じコマンド（`--review-dir` は新しい空のディレクトリ）の後に meta と `.check.json` を読む | meta が `billing_tier: api_credit`、`backend: pi`、`attempts[0].outcome: succeeded`、`validation_exit_code` が 0 か 10。失敗したら直さずに報告して止まる | いいえ |
 
 ## 関門
 
@@ -48,7 +50,7 @@ ID: "api-credit-recovery"
 - 仕様化（記録）: Claude Opus 5.5 / high（起動した側: 統括。この作業単位の進行担当として。Orca の設定 `model=claude-opus-5-5 effort=high`）。
 - 実装担当: impl claude Opus 5.5 / medium。方針 §2 の standard の実装担当（テストで確かめられる実装）は GPT-6.3 Astra / medium だが、統括の依頼書の「Codex の週の枠が厳しいので、OpenAI の担当を使う場面は最小にしてよい（理由を記録）」により、同じ役割の Claude の値（方針 §2 の文書の実装担当の行と同じ Opus 5.5 / medium）に置き換える（方針 §1 の5）。
 - 最終品質ゲート担当（Phase C）: claude Opus 5.5 / medium（実装担当と同じ選択基準。方針 §2 の standard の「ホスト側実行時は Opus 5.5 / medium 可」）。
-- ステップの担当: S1, S2, S3, S4, S5, S6 → impl。
+- ステップの担当: S1, S2, S3, S4, S5, S6, S7, S8 → impl。
 - 実装の会社: Anthropic（全ステップが Opus 5.5）。
 - レビュアー:
   - 仕様レビュー 合否: anthropic `claude-opus-5-5` / high（review-run）。方針では仕様作成（Opus 5.5）と逆の GPT-6.3 Astra / high だが、上の Codex の週の枠の理由で Opus 5.5 / high に置き換える。同じ会社のレビューになる弱さは、常設の Gemini の追加と、最終品質ゲートの合否を OpenAI にすることで補う。追加: なし（通常の追加）。

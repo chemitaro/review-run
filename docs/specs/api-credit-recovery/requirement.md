@@ -28,6 +28,8 @@ API クレジット（API キー）の経路が使われず、レビューがす
 - D1: OpenAI と Anthropic のキーの使用上限は、本人が各社の側で意図して設定している。review-run の側に上限や費用を制御する仕組みは作らない。上限・残高切れの応答を正しく判定し、確かめ直しの間隔つきで自動停止し、切り替えを表示する、までにとどめる。
 - D2: OpenAI の API クレジットの実地の確認（やること5の OpenAI 側）は行わない。上限に達している間は api_credit にならないのが正しい。
 - D3: Anthropic の Pi の拡張の直しと、api_credit の実地の確認は進める。
+- F5（S6 の実地、12-18）: 拡張を入れた作業ツリーの版で、Anthropic の api_credit/pi の試行は成功した（`billing_tier: api_credit`）が、Opus 5.5 の応答の JSON に `reviewed_sha` がなく、契約の検証が exit 20 になった。Pi の経路は出力の schema を強制する手段がなく、プロンプトには schema のファイルのパスしか書いていない。12-09〜12-11 の OpenAI の Pi の結果は、多くが検証に通っていた（exit 0・10）。
+- D4（進行担当、12-18）: F5 をこの作業に含める。直さないと、Anthropic のレビューが「サブスクリプションへ切り替わって成功」から「API クレジットで流れて exit 20」に悪くなるため。
 
 ## 観測可能な要件
 
@@ -43,6 +45,7 @@ API クレジット（API キー）の経路が使われず、レビューがす
 - R8（切り替えの表示：status）: API クレジットの枠を試すたび（飛ばしたときを除く）に、provider ごとに最後の結果（時刻、`outcome`、`reason_code`、`backend`、`model`）を状態のディレクトリに残す。`review-run status` は provider ごとに `last_api_credit`（なければ `null`）と、自動停止が開いていれば `circuit_info` に `tripped_at`・`next_check_at` を出す。生の応答の文、キーは残さない・出さない。
 - R9（生の文の扱い）: 標準エラーに出す失敗の詳細（1行・200 文字）から、既知のキーに加えて URL を除く（OpenAI の上限の文の URL はキーや組織の ID を含む）。要約・meta・状態のファイルには、今までどおり生の文を残さない。
 - R10（Claude 5 系の Pi 対応）: Pi の API クレジットの枠で Anthropic の Claude 5 系以降のモデル（`claude-<名前>-<主版>` の主版が 5 以上）を使うとき、送る要求の `thinking` を `{type: "adaptive"}` にし、`output_config.effort` に review-run の effort を渡す（`off`・`minimal` は `low`）。Pi が既に `adaptive` を送るとき、Claude 4 系以前、Anthropic 以外の要求は変えない。
+- R12（Pi の出力の形）: Pi の経路のプロンプト（白紙と継続の両方）の末尾に、その kind の契約の出力の JSON Schema の全文（契約のファイルの内容そのまま）を、「最後の応答はこの schema に合う JSON の object だけにする。`reviewed_sha` には実行対象の expected_sha を入れる」という指示とともに加える。公式 CLI（`claude`・`codex`）の経路のプロンプトは変えない。
 - R11（文書と版）: README・`config.example.toml`・`cli.py` のヘルプが R1〜R10 を説明する（月単位の自動停止の説明を残さない）。版は 0.8.0。
 
 ## スコープと境界条件
@@ -65,7 +68,8 @@ API クレジット（API キー）の経路が使われず、レビューがす
 | AC8 | API クレジットの試行の後、`status` の `last_api_credit` に時刻・`outcome`・`reason_code`・`backend`・`model` が出る。開いている自動停止の `circuit_info` に `next_check_at` が出る。`status`・要約・meta・状態のファイルに、mock が出した生の文、URL、キーがない。 | R8, R9 |
 | AC9 | 標準エラーの失敗の詳細に URL とキーがない。 | R9 |
 | AC10 | 拡張の書き換えの関数が、`claude-opus-5-5`・`claude-fable-5-2` の `enabled`・`disabled` の要求を `adaptive` と effort（`medium`→`medium`、`off`→`low`、`xhigh`→`xhigh`）に変え、`budget_tokens` を除く。`claude-opus-4-5`、`adaptive` 済み、OpenAI の要求は同じものを返す。実の Pi 0.73.1 が2つの拡張をエラーなしに読み込む（`--help`）。review-run が Pi に effort を渡す。 | R10 |
-| AC11 | 導入前の作業ツリーの版（`uv run --project .`）で、本人の設定のまま `--provider anthropic` の小さなレビューを1回流し、meta の `billing_tier` が `api_credit`、`backend` が `pi`、`attempts` の1件目が `succeeded`。 | R10, D3 |
+| AC11 | 導入前の作業ツリーの版（`uv run --project .`）で、本人の設定のまま `--provider anthropic` の小さなレビューを1回流し、meta の `billing_tier` が `api_credit`、`backend` が `pi`、`attempts` の1件目が `succeeded`、`validation_exit_code` が 0 か 10。 | R10, R12, D3 |
+| AC13 | mock の pi が標準入力で受け取るプロンプトに、契約の schema の全文（`required` に `reviewed_sha` を含む）と expected_sha の指示がある（白紙と `--resume` の継続の両方）。mock の claude・codex が受け取るプロンプトには schema の全文が加わらない。 | R12 |
 | AC12 | README・`config.example.toml` に R1〜R10 の説明があり、版が 0.8.0。差分に実のキー・個人の絶対パス・メールがない。 | R11 |
 
 ## 制約

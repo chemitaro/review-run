@@ -14,6 +14,7 @@ ID: "api-credit-recovery"
 - 判定は「各社の API が返す、上限・残高切れの特定の文言とコード」に絞る。HTTP の状態（402・429）や汎用の語では判定しない。429 は速度の制限でも返り、402 や汎用の語はレビューの本文や警告に現れうるため。
 - 自動停止は「開いた時刻 + 間隔」の `next_check_at` を持つ。間隔を過ぎたら次の実行が1回試す（半開）。退けた案: 月の切り替えで閉じる（0.7.0。月初に補充されない上限では毎回試し、補充された上限では最長1か月止まる）。失敗のたびに間隔を倍にする（作りが増え、本人が上限を上げた後の復帰が遅れる）。
 - 表示は既存の `fallback`・`attempts` を残し、API クレジットを使わなかったことだけを示す `api_credit_fallback` を足す。`status` には最後の API クレジットの試行の結果を出す。退けた案: 生の応答の文を残す（0.1.x からの R14 の方針に反し、OpenAI の文の URL はキーや組織の ID を含む）。
+- Pi の出力の形（R12）は、プロンプトに契約の schema の全文を入れて伝える。退けた案: 拡張の `before_provider_request` で各社の構造化出力（Anthropic の `output_config.format` の `json_schema`、OpenAI の Responses の `text.format` の strict な `json_schema`）を強制する。Pi 0.73.1 の CLI と文書に出力の schema を強制する手段はなく、拡張で入れると、道具を使う途中の各ターンの要求にも掛かり、各社の schema の制限（OpenAI の strict はすべてのプロパティの `required` と `additionalProperties: false`、Anthropic は公式 CLI の経路で変換が要った）に契約の schema を合わせる変換と、拒まれたときの扱いが provider ごとに要る。12-09〜12-11 の OpenAI の Pi の結果はプロンプトだけで多くが検証に通っており、まず provider によらないプロンプトで直し、S8 の実地で確かめる。
 - Claude 5 系の thinking は、Pi の拡張の `before_provider_request` で送る直前の要求を書き換える。退けた案: Pi の版を上げる（0.73.1 が最新で対応がない）。Pi の `models.json` で `reasoning: false` にする（thinking を送らなくなり effort を指定できない）。review-run から thinking を外す（レビューの推論の深さを失う）。
 
 ## 部品と責務
@@ -42,6 +43,7 @@ ID: "api-credit-recovery"
   3. 以降（応答なし、モデル違い、JSON なし）は今までどおり。`cli_exit_code` はどの場合も Pi の exit。
 - `build_pi_env`: `REVIEW_RUN_PI_EFFORT` に候補の effort を入れる。
 - `_invoke_pi` の起動の引数: `-e <readonly_git.ts>` に続けて `-e <anthropic_thinking.ts>`。
+- Pi のプロンプト（R12）: `_invoke_pi` に `schema_file`（`schema_path_for(cfg.contract_dir, cfg.kind)`）の内容と expected_sha を渡し、受け取ったプロンプトの末尾に「## 出力の JSON Schema」の節（指示の1〜2文と、schema の全文の ```json のブロック）を足してから Pi の標準入力へ渡す。`build_prompt` は変えない（公式 CLI の経路は今までどおり）。
 - 試行のループ（`_execute_review`）:
   - API クレジットの枠の試行（`skip_reason` なし）の後に `record_api_credit`。
   - 成功したのが API クレジットの枠なら `close_circuit(provider)`。
@@ -76,7 +78,8 @@ ID: "api-credit-recovery"
 - AC2 の汎用の文言、R1 の各文言: `is_quota_exhausted_error` の単体。
 - AC5: 一時の `config.toml` と `cli.main` の `run`・`status`、mock の呼び出しの記録。
 - AC10: `node --test tests/pi_extensions/` の core の単体、`build_pi_env` と mock の pi が受け取る引数・環境（`-e` が2つ、`REVIEW_RUN_PI_EFFORT`）、実の Pi の `--help`。
-- AC11: 実地。作業ツリーで `uv run --project <worktree> review-run run --kind code ...` を本人の設定のまま `--provider anthropic` で1回。meta を読む。
+- AC11: 実地。作業ツリーで `uv run --project <worktree> review-run run --kind code ...` を本人の設定のまま `--provider anthropic` で1回。meta と `.check.json` を読む。
+- AC13: mock の pi・claude・codex が標準入力（または引数）で受け取ったプロンプトの記録。
 - AC12: `rg` と差分を読む。
 
 ## 要件と設計の対応
@@ -94,3 +97,4 @@ ID: "api-credit-recovery"
 | R9 | `sanitize_detail` | AC8, AC9 |
 | R10 | 新しい拡張、`build_pi_env`、起動の引数 | AC10, AC11 |
 | R11 | README・設定例・版 | AC12 |
+| R12 | Pi のプロンプトの schema の節 | AC11, AC13 |
