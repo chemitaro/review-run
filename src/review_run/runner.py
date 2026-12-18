@@ -34,6 +34,7 @@ from .spec_loader import (
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PI_EXTENSION_PATH = PACKAGE_ROOT / "pi_extensions" / "readonly_git.ts"
+PI_THINKING_EXTENSION_PATH = PACKAGE_ROOT / "pi_extensions" / "anthropic_thinking.ts"
 
 
 @dataclass
@@ -696,7 +697,9 @@ def _invoke_openai(
     )
 
 
-def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -> dict[str, str]:
+def build_pi_env(
+    cfg: RunConfig, provider: str, api_key: str, agent_dir: Path, effort: str | None = None,
+) -> dict[str, str]:
     # Pi gives this OAuth token precedence over ANTHROPIC_API_KEY.
     credential_names = {
         "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY",
@@ -714,6 +717,9 @@ def build_pi_env(cfg: RunConfig, provider: str, api_key: str, agent_dir: Path) -
         "REVIEW_RUN_PI_REPO_ROOT": str(cfg.repo_root.resolve()),
         f"{provider.upper()}_API_KEY": api_key,
     })
+    if effort:
+        # Read by anthropic_thinking.ts, which sends Claude 5 models adaptive thinking at this effort.
+        env["REVIEW_RUN_PI_EFFORT"] = effort
     return env
 
 
@@ -779,7 +785,8 @@ def _invoke_pi(
         cmd = [
             cfg.pi_cmd, "-p", "--mode", "json",
             "--provider", candidate.provider, "--model", candidate.model, "--thinking", candidate.effort,
-            "--tools", "read,grep,find,ls,git_readonly", "--no-extensions", "-e", str(PI_EXTENSION_PATH),
+            "--tools", "read,grep,find,ls,git_readonly", "--no-extensions",
+            "-e", str(PI_EXTENSION_PATH), "-e", str(PI_THINKING_EXTENSION_PATH),
             "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--offline",
             "--session-dir", str(sessions), "--append-system-prompt",
             system_prompt.replace("{repo_root}", str(cfg.repo_root.resolve())),
@@ -788,7 +795,9 @@ def _invoke_pi(
             cmd.extend(["--session", str(session_file)])
         with tempfile.TemporaryDirectory(prefix="review-run-pi-agent-") as agent_dir:
             proc = subprocess.run(
-                cmd, input=prompt, cwd=workspace, env=build_pi_env(cfg, candidate.provider, api_key, Path(agent_dir)),
+                cmd, input=prompt, cwd=workspace, env=build_pi_env(
+                    cfg, candidate.provider, api_key, Path(agent_dir), candidate.effort,
+                ),
                 capture_output=True, encoding="utf-8", errors="replace", check=False,
             )
     except (OSError, RuntimeError) as exc:

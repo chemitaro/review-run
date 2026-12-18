@@ -40,6 +40,7 @@ record = {
     "repo_root": os.environ["REVIEW_RUN_PI_REPO_ROOT"],
     "env_names": sorted(os.environ),
     "api_key_matches": os.environ.get(provider.upper() + "_API_KEY") == "sk-test-pi-key",
+    "pi_effort": os.environ.get("REVIEW_RUN_PI_EFFORT"),
 }
 with (root / "pi-calls.jsonl").open("a", encoding="utf-8") as log:
     log.write(json.dumps(record) + "\\n")
@@ -151,12 +152,14 @@ def test_pi_launch_isolates_workspace_tools_and_credentials(tmp_path, monkeypatc
     args = call["args"]
     assert args == [
         "-p", "--mode", "json", "--provider", provider, "--model", "fixture-model", "--thinking", "high",
-        "--tools", "read,grep,find,ls,git_readonly", "--no-extensions", "-e", args[13],
+        "--tools", "read,grep,find,ls,git_readonly", "--no-extensions", "-e", args[13], "-e", args[15],
         "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--offline",
         "--session-dir", str(home / "sessions"), "--append-system-prompt", args[-1],
     ]
-    extension = Path(args[13])
-    assert extension.is_absolute() and extension.name == "readonly_git.ts" and extension.is_file()
+    extensions = [Path(args[13]), Path(args[15])]
+    assert [extension.name for extension in extensions] == ["readonly_git.ts", "anthropic_thinking.ts"]
+    assert all(extension.is_absolute() and extension.is_file() for extension in extensions)
+    assert call["pi_effort"] == "high"
     assert str(tmp_path) in args[-1] and "git_readonly" in args[-1]
     assert call["prompt_head"] and call["api_key_matches"]
     assert Path(call["cwd"]) == home / "workspace"
@@ -646,3 +649,12 @@ def test_pi_last_api_credit_is_shown_in_status_without_raw_text(tmp_path, monkey
         "reason_code": None, "backend": "pi", "model": "fixture-model",
     }
     assert status["openai"]["circuit_open"] is False and status["openai"]["circuit_info"] is None
+
+
+def test_pi_receives_the_candidate_effort(tmp_path, monkeypatch, capsys):
+    pi = prepare_pi(tmp_path, monkeypatch, "anthropic")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi), "--effort", "xhigh") == 0
+    capsys.readouterr()
+    call, = pi_calls(tmp_path)
+    assert call["args"][call["args"].index("--thinking") + 1] == "xhigh"
+    assert call["pi_effort"] == "xhigh"
