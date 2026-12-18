@@ -1628,7 +1628,8 @@ def test_owner_lost_after_persist_before_launch_is_confirmed_unsent(repo, cli, t
     assert not (tmp_path / "calls").exists()
 
 
-def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(repo, cli, tmp_path, fake):
+@pytest.mark.parametrize("hold", [False, True], ids=["normal", "hold_recovery"])
+def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(repo, cli, tmp_path, fake, hold):
     from review_run.review_queue import Queue, home, metrics
 
     args, manifest = ready(repo, cli, tmp_path, fail=True)
@@ -1655,7 +1656,14 @@ def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(re
     assert q.gate(ticket, old)["gemini"] == "queue_timeout"
     later.finish(next_ticket, "other", "committed")
     control.write_text("{}")
+    if hold:
+        (home() / "queue-hold").touch()
+        parked = q.register("priority", "sha", kind="quality-gate")
+        assert not q.claim(parked, "priority")
     recovered = cli("recover", rc=20)
+    if hold:
+        assert q.status(parked, "priority")["phase"] == "waiting"
+        assert not (repo.review_dir / "latest.meta.json").exists()
     assert recovered["request_id"] == manifest["candidate"]["req"]
     assert recovered["late"] and recovered["follow_up"] == [{"index": 0, "severity": "P1"}]
     assert not recovered["recoverable"] and not (repo.review_dir / "latest.meta.json").exists()
@@ -1665,10 +1673,11 @@ def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(re
     ]
     assert q.status(ticket, old)["outcome"] == "orphaned"
     # A recovery-only acquisition is not another review attempt in the rate denominator.
-    assert metrics(home() / "review-queue.jsonl")["attempts"] == 2
+    assert metrics(home() / "review-queue.jsonl")["attempts"] == (3 if hold else 2)
 
 
-def test_google_real_contract_stalled_yields_before_process_exit_and_never_resends(repo, cli, tmp_path):
+@pytest.mark.parametrize("hold", [False, True], ids=["normal", "hold_recovery"])
+def test_google_real_contract_stalled_yields_before_process_exit_and_never_resends(repo, cli, tmp_path, hold):
     from review_run.review_queue import Queue, home
 
     args, manifest = ready(repo, cli, tmp_path, fail=True)
@@ -1686,7 +1695,14 @@ def test_google_real_contract_stalled_yields_before_process_exit_and_never_resen
     assert queue.claim(key, "next")
     queue.finish(key, "next", "committed")
     control.write_text("{}")
+    if hold:
+        (home() / "queue-hold").touch()
+        parked = queue.register("priority", "sha", kind="quality-gate")
+        assert not queue.claim(parked, "priority")
     recovered = cli("recover", rc=20)
+    if hold:
+        assert queue.status(parked, "priority")["phase"] == "waiting"
+        assert not (repo.review_dir / "latest.meta.json").exists()
     assert recovered["request_id"] == manifest["candidate"]["req"]
     assert recovered["late"] and recovered["follow_up"] == [{"index": 0, "severity": "P1"}]
     assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [

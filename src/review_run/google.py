@@ -1080,9 +1080,13 @@ def reserve_recovery(queue, series, row, item):
     require(item["request"] == row["req"], "wrong_request", 20)
     key = queue.register(path, row["head"], recovery=True)
     try:
-        queue.wait(key, path)
-        queue.launch(key, path, row["req"])
-        queue.close(key, path, item.get("closed", item["outcome"]))
+        reason = item.get("closed", item["outcome"])
+        acquired = queue.wait(key, path, recovery=(row["req"], reason))
+        if acquired["phase"] == "held":
+            queue.launch(key, path, row["req"])
+            queue.close(key, path, reason)
+        else:
+            require(acquired["phase"] == "running", "not_owner", 20)
         row["queue_ticket"] = key
         series.save()
     except BaseException:

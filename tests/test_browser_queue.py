@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from review_run.review_queue import Queue, metrics
@@ -56,15 +58,20 @@ def test_browser_serializes_with_reviews_until_release(tmp_path):
     assert metrics(log)["attempts"] == 1
 
 
-def test_review_child_borrows_only_its_request_and_never_releases_review(tmp_path):
+@pytest.mark.parametrize("hold", ["off", "hold_recovery_before_launch", "hold_recovery_after_launch"])
+def test_review_child_borrows_only_its_request_and_never_releases_review(tmp_path, hold):
     now = [100]
     queue = Queue(tmp_path, clock=lambda: now[0])
     key = queue.register("review", "sha")
     now[0] += 3
     assert queue.claim(key, "review")
+    if hold == "hold_recovery_before_launch":
+        (tmp_path / "queue-hold").touch()
     queue.launch(key, "review", "private")
     with queue.edit() as state:
         state[key]["transport_pid"] = os.getpid()
+    if hold == "hold_recovery_after_launch":
+        (tmp_path / "queue-hold").touch()
     with browser(tmp_path) as child:
         try:
             assert ready(child) == {"browser": 1, "lease": "borrowed", "wait_ms": 3000, "active": 1}

@@ -283,7 +283,7 @@ class Queue:
                 self.notify(item)
             return item.copy()
 
-    def claim(self, key, series):
+    def claim(self, key, series, *, recovery=None):
         with self.edit() as state:
             item = self.lookup(state, key, series)
             if item["phase"] != "waiting":
@@ -296,7 +296,8 @@ class Queue:
                 if other["phase"] == "running" and reclaimable(self.home, other, now):
                     self.end(other, "orphaned")
             slots, hourly = limits(self.home)
-            if self.held_back():
+            hold = self.held_back()
+            if hold and not (item.get("recovery") and recovery):
                 return False
             active = occupied(state)
             available = slots - active
@@ -307,6 +308,8 @@ class Queue:
             if available <= 0:
                 return False
             waiting = [v for v in state.values() if v["phase"] == "waiting"]
+            if hold:
+                waiting = [v for v in waiting if v.get("recovery")]
             # Stable sort keeps ledger insertion order. Each unready reservation
             # occupies one candidate position but never consumes a start.
             waiting.sort(key=priority)
@@ -318,7 +321,13 @@ class Queue:
                 self.end(item, "queue_timeout")
                 return False
             self.event(item, "acquired")
-            item.update(phase="held", acquired_at=now, active=active + 1)
+            item.update(acquired_at=now, active=active + 1)
+            if hold:
+                request, closed = recovery
+                item.update(phase="running", request=request, launched=now, closed=closed)
+                self.event(item, "gate_closed")
+            else:
+                item["phase"] = "held"
             return True
 
     def end(self, item, outcome):
@@ -376,8 +385,8 @@ class Queue:
             require(item["phase"] == "running" and item["request"] == request, "wrong_request", 20)
             item.update(owner=self.owner, pid=os.getpid(), handover_active=occupied(state))
 
-    def wait(self, key, series):
-        while not self.claim(key, series):
+    def wait(self, key, series, *, recovery=None):
+        while not self.claim(key, series, recovery=recovery):
             item = self.status(key, series)
             require(item["phase"] == "waiting", item.get("outcome", "not_waiting"), 20)
             time.sleep(1)
