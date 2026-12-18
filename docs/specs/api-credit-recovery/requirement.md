@@ -34,7 +34,7 @@ API クレジット（API キー）の経路が使われず、レビューがす
 - R1（判定）: API クレジットの枠の試行で、次の応答を枯渇（`quota_exhausted`）と判定する。大文字・小文字を問わない。
   - OpenAI: `reached its configured spend limit`、`insufficient_quota`、`exceeded your current quota`、`billing_hard_limit_reached`、`billing hard limit`、`credit_balance_exhausted`
   - Anthropic: `credit balance is too low`、`reached your specified api usage limits`、`reached your specified workspace api usage limits`
-- R2（誤検知を減らす）: 上の R1 の文言だけで判定する。0.7.0 の汎用の文言（`quota exceeded`、`out of credits`、`payment required`、`status 402`、`http 402`）は判定に使わない。Pi の経路では、最後の応答が `stopReason: "error"` のときはその `errorMessage` だけで判定し、Pi の標準エラー（警告の行など）は使わない。最後の応答がなく exit が 0 以外のときだけ標準エラーで判定する。
+- R2（誤検知を減らす）: 上の R1 の文言だけで判定する。0.7.0 の汎用の文言（`quota exceeded`、`out of credits`、`payment required`、`status 402`、`http 402`）は判定に使わない。Pi の経路では、最後の応答があるときはその `errorMessage` だけで判定し、Pi の標準エラー（警告の行など）は使わない。最後の応答がなく exit が 0 以外のときだけ標準エラーで判定する。
 - R3（Pi の応答の失敗の区別）: Pi が exit 0 で最後の応答が `stopReason: "error"` のとき、枯渇でなければ `reason_code` を `api_error` にする（`cli_failed` にしない）。exit が 0 以外、または `stopReason: "aborted"` は今までどおり `cli_failed`。
 - R4（自動停止の確かめ直し）: 枯渇の判定で開いた provider の自動停止は、開いた時刻から確かめ直しの間隔（既定 6 時間）が過ぎるまで、その provider の API クレジットの枠を `skipped`・`circuit_open` にする。間隔が過ぎた後の実行では、その枠をまた試す。また枯渇なら、その時刻から開き直す。成功したら閉じる（ファイルを消す）。枯渇でない失敗では閉じも開きもしない。月が替わったことでは閉じない。
 - R5（間隔の設定）: `config.toml` の `[defaults].circuit_recheck_hours`（正の数。整数か小数）で間隔を変えられる。真偽値、0 以下、数でない値は exit 64（`status` も exit 64）。
@@ -43,7 +43,7 @@ API クレジット（API キー）の経路が使われず、レビューがす
 - R8（切り替えの表示：status）: API クレジットの枠を試すたび（飛ばしたときを除く）に、provider ごとに最後の結果（時刻、`outcome`、`reason_code`、`backend`、`model`）を状態のディレクトリに残す。`review-run status` は provider ごとに `last_api_credit`（なければ `null`）と、自動停止が開いていれば `circuit_info` に `tripped_at`・`next_check_at` を出す。生の応答の文、キーは残さない・出さない。
 - R9（生の文の扱い）: 標準エラーに出す失敗の詳細（1行・200 文字）から、既知のキーに加えて URL を除く（OpenAI の上限の文の URL はキーや組織の ID を含む）。要約・meta・状態のファイルには、今までどおり生の文を残さない。
 - R10（Claude 5 系の Pi 対応）: Pi の API クレジットの枠で Anthropic の Claude 5 系以降のモデル（`claude-<名前>-<主版>` の主版が 5 以上）を使うとき、送る要求の `thinking` を `{type: "adaptive"}` にし、`output_config.effort` に review-run の effort を渡す（`off`・`minimal` は `low`）。Pi が既に `adaptive` を送るとき、Claude 4 系以前、Anthropic 以外の要求は変えない。
-- R11（文書と版）: README・`config.example.toml` が R1〜R10 を説明する。版は 0.8.0。
+- R11（文書と版）: README・`config.example.toml`・`cli.py` のヘルプが R1〜R10 を説明する（月単位の自動停止の説明を残さない）。版は 0.8.0。
 
 ## スコープと境界条件
 

@@ -37,9 +37,9 @@ ID: "api-credit-recovery"
 - `RunConfig.circuit_recheck_seconds: float = DEFAULT_RECHECK_SECONDS`。`plan_attempts` の `is_circuit_open(provider, recheck_seconds=cfg.circuit_recheck_seconds)`。
 - `sanitize_detail`: キーを伏せた後、`https?://\S+` を `<url>` に置き換える（R9）。
 - `_invoke_pi` の判定（R2・R3）:
-  1. `final` があり `stopReason == "error"`: `errorMessage` で枯渇なら `quota_exhausted`、ほかは `api_error`。`cli_exit_code` は Pi の exit。
-  2. それ以外で exit が 0 以外、または `stopReason == "aborted"`: `errorMessage` があればそれ、なければ標準エラーで枯渇を判定し、枯渇なら `quota_exhausted`、ほかは `cli_failed`。
-  3. 以降（応答なし、モデル違い、JSON なし）は今までどおり。
+  1. exit が 0 で、`final` があり `stopReason == "error"`: `errorMessage` だけで判定し、枯渇なら `quota_exhausted`、ほかは `api_error`。
+  2. exit が 0 以外、または `final` の `stopReason == "aborted"`: 判定に使う文は、`final` があればその `errorMessage`（空なら空の文。標準エラーは使わない）、`final` がなく exit が 0 以外のときだけ標準エラー。その文で枯渇なら `quota_exhausted`、ほかは `cli_failed`。
+  3. 以降（応答なし、モデル違い、JSON なし）は今までどおり。`cli_exit_code` はどの場合も Pi の exit。
 - `build_pi_env`: `REVIEW_RUN_PI_EFFORT` に候補の effort を入れる。
 - `_invoke_pi` の起動の引数: `-e <readonly_git.ts>` に続けて `-e <anthropic_thinking.ts>`。
 - 試行のループ（`_execute_review`）:
