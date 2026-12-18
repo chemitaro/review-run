@@ -2932,3 +2932,29 @@ def test_diagnostic_write_failure(monkeypatch):
     monkeypatch.setattr(sys.stderr, "write", broken)
     code, info = error_result(Stop("unsafe_path", 64))
     assert (code, info["error"], info["diagnostic"]["path"]) == (64, "unsafe_path", "[redacted]")
+
+
+def test_fixed_reference_preview(repo, cli):
+    path = repo.repo_root / "sample.md"
+    for label in ("old", "new"):
+        path.write_text(label + "\napi_key" + " = " + '"file:〈専用ディレクトリ〉/client-key"\n')
+        git(repo.repo_root, "add", path.name)
+        git(repo.repo_root, "commit", "-qm", label)
+    code_packet(repo)
+    assert Path(cli("--preview")["manifest"]).is_file()
+
+
+def test_fixed_reference_boundaries():
+    value = "file:〈専用ディレクトリ〉/client-key"
+    quoted = '"' + value + '"'
+    stem = "password" + "="
+    check_sensitive(stem + quoted, False)
+    for other in (value.replace("〈専用ディレクトリ〉", "/tmp"), "x" + value, value + "x",
+                  value.replace("/", r"\/")):
+        check_sensitive(stem + '"' + other + '"', True)
+    for quote in ("'", "`", '"""'):
+        check_sensitive(stem + quote + value + quote, True)
+    for prefix in ("r", "b", "u8", "@", "$"):
+        check_sensitive(stem + prefix + quoted, True)
+    for extra in (" password" + "='fake'", "\nDB_PASSWORD" + "=" + quoted, " ghp_" + "a" * 17):
+        check_sensitive(stem + quoted + extra, True)

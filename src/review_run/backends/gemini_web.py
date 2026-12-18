@@ -122,12 +122,19 @@ _NUMBER = re.compile(
 )
 
 
-def _quoted_value(raw, start, quote):
+_FIXED_REFERENCE = '"file:〈専用ディレクトリ〉/client-key"'.encode()
+
+
+def _quoted_value(raw, opening):
+    start = opening.end()
+    quote = opening[1] or opening[2]
     # Another opening of this form after a key cannot be escaped, so it
     # closes this scan at the latest. Each of the five forms scans linearly.
     pos = start
     while pos < len(raw) and raw[pos] not in b"\r\n":
         if raw.startswith(quote, pos):
+            if pos + 1 - opening.start() == len(_FIXED_REFERENCE) and raw[opening.start():pos + 1] == _FIXED_REFERENCE:
+                return False
             return pos > start and not _PLACEHOLDER.fullmatch(raw, start, pos)
         if raw[pos] == 92:  # backslash
             pos += 1
@@ -140,7 +147,7 @@ def _quoted_value(raw, start, quote):
 def _secret_value(raw, start):
     opening = _OPEN.match(raw, start)
     if opening:
-        return _quoted_value(raw, opening.end(), opening[1] or opening[2])
+        return _quoted_value(raw, opening)
     token = _BARE.match(raw, start)
     if not token:
         return False
