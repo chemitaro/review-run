@@ -445,3 +445,173 @@ def test_snapshot_metrics_mixed_log(tmp_path):
     assert result["worktree_unknown"] == 1
     assert result["stale"] == result["unsent"] == 2
     assert result["worktree_changed"] == result["invalid"] == 1
+
+
+def test_hold_admission_keeps_order_and_budget(tmp_path, monkeypatch):
+    from review_run.review_queue import Queue
+
+    monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "4000")
+    now = [0]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    parked = q.register("s", "sha")
+    first = q.register("s", "sha", kind="spec")
+    assert not q.claim(first, "s")
+    marker = tmp_path / "queue-hold"
+    marker.touch()
+    (tmp_path / "queue-limits.json").write_text('{"slots":2,"starts_per_hour":2}')
+    code = q.register("s", "sha", kind="code")
+    gate = q.register("s", "sha", kind="quality-gate")
+    for key in (gate, code, first):
+        assert not q.claim(key, "s")
+        item = q.status(key, "s")
+        assert item["ready"] and item["phase"] == "waiting"
+        assert "acquired_at" not in item and item["deadline"] == 4000
+    assert "acquired" not in (tmp_path / "review-queue.jsonl").read_text()
+    marker.unlink()
+    assert not q.claim(first, "s")
+    assert q.claim(gate, "s")
+    assert not q.claim(first, "s")
+    q.finish(gate, "s", "committed")
+    assert not q.claim(first, "s")
+    q.close(parked, "s")
+    assert not q.claim(code, "s")
+    assert q.claim(first, "s")
+    q.finish(first, "s", "committed")
+    now[0] = 3599
+    assert not q.claim(code, "s")
+    now[0] = 3600
+    marker.touch()
+    assert not q.claim(code, "s")
+    marker.unlink()
+    assert q.claim(code, "s")
+
+
+def test_hold_admission_expiry_during_claim(tmp_path, monkeypatch):
+    from review_run import review_queue as rq
+
+    now = [0]
+    q = rq.Queue(tmp_path, clock=lambda: now[0])
+    key = q.register("s", "sha")
+    deadline = q.status(key, "s")["deadline"]
+
+    def read_limits(home):
+        now[0] = deadline
+        return 1, None
+
+    monkeypatch.setattr(rq, "limits", read_limits)
+    assert not q.claim(key, "s")
+    assert q.gate(key, "s")["gemini"] == "queue_timeout"
+    assert "acquired" not in (tmp_path / "review-queue.jsonl").read_text()
+
+
+def test_hold_admission_lock_order(tmp_path):
+    import subprocess
+    from contextlib import contextmanager
+    from review_run.review_queue import Queue
+
+    script = """
+import sys
+from review_run.review_queue import Queue
+q = Queue(sys.argv[1])
+try:
+    with q.locked(blocking=False):
+        raise AssertionError("claim and hold must share the lock")
+except BlockingIOError:
+    print("blocked", flush=True)
+with q.locked():
+    (q.home / "queue-hold").touch()
+"""
+    class RacingQueue(Queue):
+        @contextmanager
+        def locked(self, **kwargs):
+            with super().locked(**kwargs):
+                child = subprocess.Popen([sys.executable, "-c", script, str(tmp_path)],
+                                         cwd=Path(__file__).parents[1] / "src", stdout=subprocess.PIPE)
+                assert child.stdout.readline() == b"blocked\n"
+                yield
+            assert child.wait(timeout=10) == 0
+
+    q = Queue(tmp_path)
+    key = q.register("s", "sha")
+    assert RacingQueue(tmp_path).claim(key, "s")
+    assert q.status(key, "s")["phase"] == "held"
+    q.close(key, "s")
+    assert not q.claim(q.register("s", "sha"), "s")
+
+
+def test_hold_recovery_capacity_and_save_failure(tmp_path, monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from review_run import google, review_queue as rq
+
+    monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "4000")
+    now = [0]
+    q = rq.Queue(tmp_path, clock=lambda: now[0])
+    (tmp_path / "queue-limits.json").write_text('{"slots":1,"starts_per_hour":1}')
+    live = q.register("s", "sha")
+    assert q.claim(live, "s")
+    q.launch(live, "s", "live")
+    normal = q.register("s", "sha", kind="quality-gate")
+    marker = tmp_path / "queue-hold"
+    marker.touch()
+    row = dict(head="sha", req="req")
+    item = dict(request="req", outcome="stalled", closed="queue_timeout")
+
+    def fail():
+        current = q.status(row["queue_ticket"], "s")
+        assert current["phase"] == "running" and current["active"] == 1
+        assert current["closed"] == "queue_timeout" and current["request"] == "req"
+        assert current["launched"] == current["acquired_at"] == 3600
+        raise OSError("save")
+
+    series = SimpleNamespace(path="s", save=fail)
+    def tick(_):
+        if now[0] == 0:
+            q.finish(live, "s", "committed")
+            marker.unlink()
+            now[0] = 3599
+        else:
+            assert now[0] == 3599
+            marker.touch()
+            now[0] = 3600
+
+    monkeypatch.setattr(rq.time, "sleep", tick)
+    with pytest.raises(OSError, match="save"):
+        google.reserve_recovery(q, series, row, item)
+    assert q.status(row["queue_ticket"], "s")["outcome"] == "orphaned"
+    assert q.status(normal, "s")["phase"] == "waiting"
+    log = (tmp_path / "review-queue.jsonl").read_text()
+    assert log.count('"acquired"') == 2 and log.count('"gate_closed"') == 1
+
+
+def test_hold_recovery_takeover_and_timeout(tmp_path, monkeypatch):
+    import pytest
+    from review_run import review_queue as rq
+    from review_run.backends.gemini_web import Stop
+
+    now = [0]
+    q = rq.Queue(tmp_path, clock=lambda: now[0])
+    key = q.register("s", "sha")
+    assert q.claim(key, "s")
+    q.launch(key, "s", "req")
+    (tmp_path / "queue-hold").touch()
+    other = rq.Queue(tmp_path, clock=lambda: now[0])
+    with pytest.raises(Stop, match="wrong_request"):
+        other.takeover(key, "s", "other")
+    other.takeover(key, "s", "req")
+    parked = q.register("s", "sha", recovery=True)
+    monkeypatch.setattr(rq.time, "sleep", lambda _: now.__setitem__(0, 1800))
+    with pytest.raises(Stop, match="queue_timeout"):
+        q.wait(parked, "s", recovery=("old", "stalled"))
+    other.finish(key, "s", "committed")
+    assert (tmp_path / "review-queue.jsonl").read_text().count('"acquired"') == 1
+
+
+def test_hold_recovery_dead_owner_reaped_without_admission(tmp_path):
+    from review_run.review_queue import Queue
+
+    dead = dead_running(tmp_path)
+    (tmp_path / "queue-hold").touch()
+    q = Queue(tmp_path, clock=lambda: 1800)
+    assert not q.claim(q.register("s", "sha"), "s")
+    assert q.status(dead, "first")["outcome"] == "orphaned"

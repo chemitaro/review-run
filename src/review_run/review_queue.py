@@ -176,11 +176,38 @@ class Queue:
         )
 
     @contextmanager
-    def edit(self, *, blocking=True, only=None):
-        path = self.home / "review-owners.json"
+    def locked(self, *, blocking=True):
         fd = os.open(self.home / "review-owners.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            yield
+
+    def held_back(self):
+        """Read the marker under the owner lock, independently of the ledger."""
+        try:
+            info = (self.home / "queue-hold").lstat()
+        except FileNotFoundError:
+            return False
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0,
+                "invalid_queue_hold", 20)
+        return True
+
+    def control(self, action):
+        marker = self.home / "queue-hold"
+        with self.locked():
+            hold = self.held_back()
+            if action == "hold" and not hold:
+                os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+                hold = True
+            elif action == "release-hold" and hold:
+                marker.unlink()
+                hold = False
+            return dict(hold=hold)
+
+    @contextmanager
+    def edit(self, *, blocking=True, only=None):
+        path = self.home / "review-owners.json"
+        with self.locked(blocking=blocking):
             state = json.loads(path.read_bytes()) if path.exists() else {}
             before = json.dumps(state)
             self.events = []
@@ -261,14 +288,16 @@ class Queue:
             self.event(item, "congested")
             item["notified"] = True
 
-    def status(self, key, series):
+    def status(self, key, series, *, include_hold=False):
         with self.edit() as state:
             item = self.lookup(state, key, series)
             if item["phase"] == "waiting":
                 self.notify(item)
+            if include_hold:
+                return dict(item, hold=self.held_back())
             return item.copy()
 
-    def claim(self, key, series):
+    def claim(self, key, series, *, recovery=None):
         with self.edit() as state:
             item = self.lookup(state, key, series)
             if item["phase"] != "waiting":
@@ -281,6 +310,9 @@ class Queue:
                 if other["phase"] == "running" and reclaimable(self.home, other, now):
                     self.end(other, "orphaned")
             slots, hourly = limits(self.home)
+            hold = self.held_back()
+            if hold and not (item.get("recovery") and recovery):
+                return False
             active = occupied(state)
             available = slots - active
             if hourly is not None:
@@ -290,14 +322,26 @@ class Queue:
             if available <= 0:
                 return False
             waiting = [v for v in state.values() if v["phase"] == "waiting"]
+            if hold:
+                waiting = [v for v in waiting if v.get("recovery")]
             # Stable sort keeps ledger insertion order. Each unready reservation
             # occupies one candidate position but never consumes a start.
             waiting.sort(key=priority)
             candidate = next((v for v in waiting[:available] if v.get("ready")), None)
             if candidate is not item:
                 return False
+            now = self.clock()
+            if now >= item["deadline"]:
+                self.end(item, "queue_timeout")
+                return False
             self.event(item, "acquired")
-            item.update(phase="held", acquired_at=now, active=active + 1)
+            item.update(acquired_at=now, active=active + 1)
+            if hold:
+                request, closed = recovery
+                item.update(phase="running", request=request, launched=now, closed=closed)
+                self.event(item, "gate_closed")
+            else:
+                item["phase"] = "held"
             return True
 
     def end(self, item, outcome):
@@ -355,8 +399,8 @@ class Queue:
             require(item["phase"] == "running" and item["request"] == request, "wrong_request", 20)
             item.update(owner=self.owner, pid=os.getpid(), handover_active=occupied(state))
 
-    def wait(self, key, series):
-        while not self.claim(key, series):
+    def wait(self, key, series, *, recovery=None):
+        while not self.claim(key, series, recovery=recovery):
             item = self.status(key, series)
             require(item["phase"] == "waiting", item.get("outcome", "not_waiting"), 20)
             time.sleep(1)
@@ -402,13 +446,20 @@ def command(args):
     from .contracts import resolve_contract_dir
 
     try:
+        if args.action in ("hold", "release-hold") or (
+            args.action == "status" and args.review_dir is None and args.ticket is None
+        ):
+            options = (args.repo, args.review_dir, args.ticket, args.expected_sha, args.contract_dir,
+                       args.kind, args.request_id, args.since, args.until)
+            require(all(value is None for value in options), "unexpected_queue_arguments")
+            return 0, Queue(home()).control(args.action)
         if args.action == "browser":
             return browser_lease(Queue(home()), args.request_id, args.kind)
         if args.action == "metrics":
             bounds = [datetime.fromisoformat(v).timestamp() if v else None for v in (args.since, args.until)]
             return 0, metrics(home() / "review-queue.jsonl", *bounds)
         require(args.review_dir, "review_dir_required")
-        root = Path(args.repo).expanduser().resolve()
+        root = Path(args.repo or ".").expanduser().resolve()
         path = str(checked_review_dir(root, Path(args.review_dir).expanduser().absolute()))
         queue = Queue(home())
         if args.action == "register":
@@ -430,7 +481,10 @@ def command(args):
         elif args.action == "cancel":
             info = queue.close(key, path)
         else:
-            info = queue.report(queue.status(key, path))
+            item = queue.status(key, path, include_hold=args.action == "status")
+            info = queue.report(item)
+            if args.action == "status":
+                info["hold"] = item["hold"]
         return 0, dict(info, ticket=key)
     except Stop as exc:
         return exc.code, dict(error=str(exc))

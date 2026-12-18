@@ -1628,7 +1628,8 @@ def test_owner_lost_after_persist_before_launch_is_confirmed_unsent(repo, cli, t
     assert not (tmp_path / "calls").exists()
 
 
-def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(repo, cli, tmp_path, fake):
+@pytest.mark.parametrize("hold", [False, True], ids=["normal", "hold_recovery"])
+def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(repo, cli, tmp_path, fake, hold):
     from review_run.review_queue import Queue, home, metrics
 
     args, manifest = ready(repo, cli, tmp_path, fail=True)
@@ -1655,7 +1656,14 @@ def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(re
     assert q.gate(ticket, old)["gemini"] == "queue_timeout"
     later.finish(next_ticket, "other", "committed")
     control.write_text("{}")
+    if hold:
+        (home() / "queue-hold").touch()
+        parked = q.register("priority", "sha", kind="quality-gate")
+        assert not q.claim(parked, "priority")
     recovered = cli("recover", rc=20)
+    if hold:
+        assert q.status(parked, "priority")["phase"] == "waiting"
+        assert not (repo.review_dir / "latest.meta.json").exists()
     assert recovered["request_id"] == manifest["candidate"]["req"]
     assert recovered["late"] and recovered["follow_up"] == [{"index": 0, "severity": "P1"}]
     assert not recovered["recoverable"] and not (repo.review_dir / "latest.meta.json").exists()
@@ -1665,10 +1673,11 @@ def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(re
     ]
     assert q.status(ticket, old)["outcome"] == "orphaned"
     # A recovery-only acquisition is not another review attempt in the rate denominator.
-    assert metrics(home() / "review-queue.jsonl")["attempts"] == 2
+    assert metrics(home() / "review-queue.jsonl")["attempts"] == (3 if hold else 2)
 
 
-def test_google_real_contract_stalled_yields_before_process_exit_and_never_resends(repo, cli, tmp_path):
+@pytest.mark.parametrize("hold", [False, True], ids=["normal", "hold_recovery"])
+def test_google_real_contract_stalled_yields_before_process_exit_and_never_resends(repo, cli, tmp_path, hold):
     from review_run.review_queue import Queue, home
 
     args, manifest = ready(repo, cli, tmp_path, fail=True)
@@ -1686,7 +1695,14 @@ def test_google_real_contract_stalled_yields_before_process_exit_and_never_resen
     assert queue.claim(key, "next")
     queue.finish(key, "next", "committed")
     control.write_text("{}")
+    if hold:
+        (home() / "queue-hold").touch()
+        parked = queue.register("priority", "sha", kind="quality-gate")
+        assert not queue.claim(parked, "priority")
     recovered = cli("recover", rc=20)
+    if hold:
+        assert queue.status(parked, "priority")["phase"] == "waiting"
+        assert not (repo.review_dir / "latest.meta.json").exists()
     assert recovered["request_id"] == manifest["candidate"]["req"]
     assert recovered["late"] and recovered["follow_up"] == [{"index": 0, "severity": "P1"}]
     assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == [
@@ -2285,3 +2301,73 @@ def test_snapshot_limit_nested_control(repo, cli):
     raw = repo.packet_path.read_text()[:-1]
     repo.packet_path.write_text(raw + ',"extra":' + "[" * 1500 + "]" * 1500 + "}")
     assert cli("--preview", rc=20)["error"] == "snapshot_limit"
+
+
+@pytest.mark.parametrize("scenario", ["gate_first", "approval_first", "direct", "release", "cancel"])
+def test_google_real_contract_hold_deadlines(repo, cli, tmp_path, monkeypatch, capsys, scenario):
+    from functools import partial
+    from types import SimpleNamespace
+    from review_run import review_queue as rq
+    from review_run.cli import main
+
+    now = [0]
+    monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "400")
+    monkeypatch.setattr(rq, "Queue", partial(rq.Queue, clock=lambda: now[0]))
+    options = ["--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir)]
+    head = git(repo.repo_root, "rev-parse", "HEAD")
+
+    def command(action, *args):
+        assert main(["queue", action, *args]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def gate(key):
+        result = command("gate", *options, "--ticket", key)
+        assert result["phase"] == "done" and "error" not in result
+        assert result["gemini"] == result["outcome"] == "queue_timeout"
+        return result
+
+    command("hold")
+    early = command("register", *options, "--expected-sha", head)["ticket"]
+    now[0] = 10
+    key = None
+    if scenario != "direct":
+        key = command("register", *options, "--expected-sha", head)["ticket"]
+    args, _ = ready(repo, cli, tmp_path, *(["--queue-ticket", key] if key else []))
+    steps = iter([300, 310, 399, 400, 409, 411 if scenario == "direct" else 410])
+
+    def tick(_):
+        now[0] = next(steps)
+        if now[0] == 399:
+            assert command("status", *options, "--ticket", early)["phase"] == "waiting"
+        if now[0] == 400:
+            assert gate(early)["deadline"] == 400
+        if now[0] == 409:
+            assert not (tmp_path / "calls").exists()
+            if key:
+                assert command("status", *options, "--ticket", key)["phase"] == "waiting"
+            if scenario == "release":
+                command("release-hold")
+            elif scenario == "cancel":
+                command("cancel", *options, "--ticket", key)
+        if now[0] == 410 and scenario == "gate_first":
+            assert gate(key)["deadline"] == 410
+
+    monkeypatch.setattr(rq, "time", SimpleNamespace(sleep=tick))
+    result = cli(*args, rc=0 if scenario == "release" else 20)
+    assert key is None or key == result["ticket"]
+    command("release-hold")
+    assert gate(early) == gate(early)
+    if scenario == "release":
+        assert len((tmp_path / "sends").read_text().splitlines()) == 1
+    else:
+        assert not (tmp_path / "calls").exists()
+        if scenario == "cancel":
+            assert result["gemini"] == "cancelled"
+        else:
+            assert result["gemini"] == "queue_timeout"
+            assert gate(result["ticket"])["deadline"] == 410
+            assert not (repo.review_dir / "latest.meta.json").exists()
+    events = [json.loads(line) for line in (rq.home() / "review-queue.jsonl").read_text().splitlines()]
+    for event, count in [("congested", 2), ("gave_up", 1 if scenario in ("cancel", "release") else 2)]:
+        ids = [e["id"] for e in events if e["event"] == event]
+        assert len(ids) == len(set(ids)) == count
