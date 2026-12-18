@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ class UserConfig:
     billing: str = "auto"
     effort: str = "medium"
     inline_limit_kb: int = 120
+    circuit_recheck_hours: float = 6.0
     config_path: Path | None = None
     provider_models: dict[str, str] = field(default_factory=dict)
     provider_efforts: dict[str, str] = field(default_factory=dict)
@@ -110,6 +112,11 @@ def load_user_config(explicit_config: Path | None = None, explicit_env_file: Pat
         cfg.effort = _nonempty_string(defaults["effort"], "defaults.effort")
     if isinstance(defaults.get("inline_limit_kb"), int) and defaults["inline_limit_kb"] > 0:
         cfg.inline_limit_kb = defaults["inline_limit_kb"]
+    if "circuit_recheck_hours" in defaults:
+        hours = defaults["circuit_recheck_hours"]
+        if type(hours) not in (int, float) or not math.isfinite(hours) or hours <= 0:
+            raise RuntimeError("defaults.circuit_recheck_hours must be a positive number")
+        cfg.circuit_recheck_hours = float(hours)
 
     providers = data.get("providers", {})
     if not isinstance(providers, dict):

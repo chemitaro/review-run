@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 from uuid import uuid4
 
-from .circuit import is_circuit_open, is_quota_exhausted_error, trip_circuit
+from .circuit import DEFAULT_RECHECK_SECONDS, close_circuit, is_circuit_open, is_quota_exhausted_error, trip_circuit
 from .config import DEFAULT_API_BACKEND, resolve_secret_value
 from .contracts import (
     PriorObligationsError, fetch_prior_obligations, get_worktree_digest, method_path_for, run_validate_review,
@@ -72,6 +72,7 @@ class RunConfig:
     gemini_cmd: str | None = None
     google_arguments: str | None = None
     queue_ticket: str | None = None
+    circuit_recheck_seconds: float = DEFAULT_RECHECK_SECONDS
 
 
 @dataclass(frozen=True)
@@ -941,7 +942,7 @@ def plan_attempts(cfg: RunConfig, prev_meta: dict[str, Any], api_keys: dict[str,
             elif tier == "api_credit":
                 if not api_keys[provider]:
                     reason = "missing_api_key"
-                elif is_circuit_open(provider)[0]:
+                elif is_circuit_open(provider, recheck_seconds=cfg.circuit_recheck_seconds)[0]:
                     reason = "circuit_open"
             candidates.append(Candidate(provider, tier, model, efforts[provider], backend_for(cfg, provider, tier), reason))
     return candidates
@@ -1177,6 +1178,8 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
         if result.payload is not None:
             payload = result.payload
             chosen = candidate
+            if tier == "api_credit":
+                close_circuit(provider)
             resumed_used = can_resume
             if candidate != primary or (wanted_resume and not resumed_used):
                 fallback_reason = next(
@@ -1186,7 +1189,7 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             continue
 
         if tier == "api_credit" and result.reason_code == "quota_exhausted":
-            trip_circuit(provider, result.reason_code)
+            trip_circuit(provider, result.reason_code, recheck_seconds=cfg.circuit_recheck_seconds)
             continue
 
     if payload is None or chosen is None:

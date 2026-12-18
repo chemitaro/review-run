@@ -450,6 +450,7 @@ def test_status_resolves_settings_without_legacy_circuit_reason(tmp_path, capsys
     monkeypatch.setenv("REVIEW_RUN_STATE_DIR", str(tmp_path))
     (tmp_path / "circuit-anthropic.json").write_text(
         json.dumps({"month": datetime.now(timezone.utc).strftime("%Y-%m"), "open": True,
+                    "tripped_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "reason": "legacy secret"}),
         encoding="utf-8",
     )

@@ -223,10 +223,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 64
     anth_env = args.anthropic_key_env or ucfg.anthropic_key_env
     oai_env = args.openai_key_env or ucfg.openai_key_env
-    anth_open, anth_info = is_circuit_open("anthropic")
-    oai_open, oai_info = is_circuit_open("openai")
+    recheck_seconds = ucfg.circuit_recheck_hours * 3600
+    anth_open, anth_info = is_circuit_open("anthropic", recheck_seconds=recheck_seconds)
+    oai_open, oai_info = is_circuit_open("openai", recheck_seconds=recheck_seconds)
     out = {
         "ok": True,
+        "circuit_recheck_hours": ucfg.circuit_recheck_hours,
         "config_path": str(ucfg.config_path) if ucfg.config_path else None,
         "env_file": str(ucfg.env_file) if ucfg.env_file else None,
         "anthropic": {
@@ -330,6 +332,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         provider_efforts=ucfg.provider_efforts,
         provider_billing=ucfg.provider_billing,
         provider_api_backends=ucfg.provider_api_backends,
+        circuit_recheck_seconds=ucfg.circuit_recheck_hours * 3600,
         fresh=args.resume is None,
         resume_target=args.resume,
         with_prior=args.with_prior,

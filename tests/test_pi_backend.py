@@ -2,11 +2,12 @@
 
 import json
 import stat
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
+from review_run.cli import main
 from test_review_run import codex_calls, commit_fixture, make_fake_contracts, make_mock_codex, run_mock_review
 
 
@@ -251,48 +252,140 @@ def test_pi_output_failed_run_saves_attempts_without_child_output(tmp_path, monk
     assert TEST_API_KEY not in evidence and "raw stdout fixture" not in evidence
 
 
-@pytest.mark.parametrize("mode", ["quota-assistant", "quota-stderr"])
-def test_pi_credit_exhausted_fallback_and_monthly_retry(tmp_path, monkeypatch, capsys, mode):
+class Clock(datetime):
+    value = datetime(2026, 1, 31, 22, 0, tzinfo=timezone.utc)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.value.astimezone(tz)
+
+
+@pytest.fixture
+def clock(monkeypatch):
     from review_run import circuit
 
-    class Clock(datetime):
-        month_value = 1
-
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, cls.month_value, 1, tzinfo=timezone.utc).astimezone(tz)
-
+    Clock.value = datetime(2026, 1, 31, 22, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(circuit, "datetime", Clock)
+    return Clock
+
+
+def breaker_state(root: Path, provider: str = "openai") -> dict | None:
+    path = root / "state" / f"circuit-{provider}.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def first_attempt(capsys) -> tuple:
+    attempt = json.loads(capsys.readouterr().out)["attempts"][0]
+    return attempt["backend"], attempt["outcome"], attempt["reason_code"]
+
+
+@pytest.mark.parametrize("mode", ["quota-assistant", "quota-stderr"])
+def test_pi_circuit_recheck_retries_after_the_interval(tmp_path, monkeypatch, capsys, clock, mode):
     pi = prepare_pi(tmp_path, monkeypatch)
     mode_file = tmp_path / "pi-mode.txt"
     mode_file.write_text(mode, encoding="utf-8")
+    t0 = clock.value
 
     assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
     captured = capsys.readouterr()
     summary = json.loads(captured.out)
     assert summary["backend"] == "codex"
     assert summary["fallback"] and summary["fallback_reason"] == "quota_exhausted"
-    assert [
-        (attempt["backend"], attempt["billing_tier"], attempt["outcome"], attempt["reason_code"])
-        for attempt in summary["attempts"]
-    ] == [
-        ("pi", "api_credit", "failed", "quota_exhausted"), ("codex", "subscription", "succeeded", None),
-    ]
+    assert summary["attempts"][0]["reason_code"] == "quota_exhausted"
     breaker_text = (tmp_path / "state" / "circuit-openai.json").read_text()
-    breaker = json.loads(breaker_text)
-    assert breaker["open"] and breaker["month"] == "2026-01" and breaker["reason"] == "quota_exhausted"
+    assert json.loads(breaker_text) == {
+        "provider": "openai", "open": True, "tripped_at": "2026-01-31T22:00:00+00:00",
+        "next_check_at": "2026-02-01T04:00:00+00:00", "reason": "quota_exhausted",
+    }
     assert TEST_API_KEY not in breaker_text + captured.out + captured.err
 
+    # Still open right after tripping, just before the interval, and across the month boundary.
     mode_file.write_text("ok", encoding="utf-8")
-    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
-    skipped = json.loads(capsys.readouterr().out)["attempts"][0]
-    assert (skipped["backend"], skipped["outcome"], skipped["reason_code"]) == ("pi", "skipped", "circuit_open")
+    for later in (timedelta(0), timedelta(hours=3), timedelta(hours=6, seconds=-1)):
+        clock.value = t0 + later
+        assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+        assert first_attempt(capsys) == ("pi", "skipped", "circuit_open")
     assert len(pi_calls(tmp_path)) == 1
 
-    Clock.month_value = 2
+    # After the interval the next run tries again; exhaustion reopens from that time.
+    clock.value = t0 + timedelta(hours=6)
+    mode_file.write_text(mode, encoding="utf-8")
     assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
-    assert json.loads(capsys.readouterr().out)["backend"] == "pi"
+    assert first_attempt(capsys) == ("pi", "failed", "quota_exhausted")
     assert len(pi_calls(tmp_path)) == 2
+    state = breaker_state(tmp_path)
+    assert (state["tripped_at"], state["next_check_at"]) == ("2026-02-01T04:00:00+00:00", "2026-02-01T10:00:00+00:00")
+
+    # A failure that is not exhaustion neither closes nor reopens it.
+    clock.value = t0 + timedelta(hours=12)
+    mode_file.write_text("error", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    assert first_attempt(capsys) == ("pi", "failed", "api_error")
+    assert breaker_state(tmp_path) == state
+
+    # Success closes it.
+    mode_file.write_text("ok", encoding="utf-8")
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    assert first_attempt(capsys) == ("pi", "succeeded", None)
+    assert breaker_state(tmp_path) is None
+    assert len(pi_calls(tmp_path)) == 4
+
+
+def test_pi_circuit_recheck_hours_setting(tmp_path, monkeypatch, capsys, clock):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    config = tmp_path / "config.toml"
+    config.write_text(config.read_text().replace("[defaults]\n", "[defaults]\ncircuit_recheck_hours = 0.5\n"))
+    (tmp_path / "pi-mode.txt").write_text("spend-limit", encoding="utf-8")
+    t0 = clock.value
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    capsys.readouterr()
+    assert breaker_state(tmp_path)["next_check_at"] == "2026-01-31T22:30:00+00:00"
+
+    (tmp_path / "pi-mode.txt").write_text("ok", encoding="utf-8")
+    clock.value = t0 + timedelta(minutes=29)
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    assert first_attempt(capsys) == ("pi", "skipped", "circuit_open")
+    clock.value = t0 + timedelta(minutes=30)
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    assert first_attempt(capsys) == ("pi", "succeeded", None)
+
+    status_args = ["status", "--config", str(config), "--env-file", str(tmp_path / ".env")]
+    assert main(status_args) == 0
+    assert json.loads(capsys.readouterr().out)["circuit_recheck_hours"] == 0.5
+
+
+@pytest.mark.parametrize("value", ["true", "0", "-1", '"6"', "nan", "inf"])
+def test_pi_circuit_recheck_hours_rejects_invalid_values(tmp_path, monkeypatch, capsys, value):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    config = tmp_path / "config.toml"
+    config.write_text(config.read_text().replace("[defaults]\n", f"[defaults]\ncircuit_recheck_hours = {value}\n"))
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 64
+    assert "circuit_recheck_hours" in json.loads(capsys.readouterr().out)["error"]
+    assert main(["status", "--config", str(config), "--env-file", str(tmp_path / ".env")]) == 64
+    assert "circuit_recheck_hours" in json.loads(capsys.readouterr().out)["error"]
+    assert not (tmp_path / "pi-calls.jsonl").exists() and not codex_calls(tmp_path)
+
+
+@pytest.mark.parametrize(("contents", "open_until"), [
+    ({"provider": "openai", "open": True, "month": "2026-01", "tripped_at": "2026-01-31T20:00:00+00:00",
+      "reason": "quota_exhausted"}, timedelta(hours=4)),
+    ({"provider": "openai", "open": True, "month": "2026-01", "reason": "quota_exhausted"}, None),
+    ({"provider": "openai", "open": True, "tripped_at": "not a time"}, None),
+    ("{broken", None),
+])
+def test_pi_legacy_circuit_file_uses_tripped_at(tmp_path, monkeypatch, capsys, clock, contents, open_until):
+    pi = prepare_pi(tmp_path, monkeypatch)
+    path = tmp_path / "state" / "circuit-openai.json"
+    path.parent.mkdir()
+    path.write_text(contents if isinstance(contents, str) else json.dumps(contents), encoding="utf-8")
+    t0 = clock.value
+    if open_until is not None:
+        clock.value = t0 + open_until - timedelta(seconds=1)
+        assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+        assert first_attempt(capsys) == ("pi", "skipped", "circuit_open")
+        clock.value = t0 + open_until
+    assert run_mock_review(tmp_path, "--pi-cmd", str(pi)) == 0
+    assert first_attempt(capsys) == ("pi", "succeeded", None)
 
 
 @pytest.mark.parametrize("mode", ["quota-code-omitted", "stderr-quota-error"])
