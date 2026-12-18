@@ -78,8 +78,7 @@ def git(root, *args):
 
 
 SECRET = (
-    ".env",
-    ".env.*",
+    ".env*",
     "*.pem",
     "*.key",
     "*.p12",
@@ -92,11 +91,98 @@ SECRET = (
 )
 
 
-SENSITIVE = re.compile(
-    rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|"
-    rb"""(?<![a-z0-9])(?:api[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|token|password|passwd|secret)"""
-    rb"""["']?\s*[:=]\s*["']?[^\s"'{},;]+""", re.I,
+_PRIVATE_KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", re.I)
+# Check length locally. A run of punctuation ends at or before the next prefix.
+_KNOWN_TOKEN = re.compile(
+    rb"(?<![a-zA-Z0-9_])(?:AKIA[A-Z0-9]{16}(?![a-zA-Z0-9_])|"
+    rb"(?:sk-|ghp_|github_pat_|glpat-|AIza|xox[abpr]-)(?=[a-zA-Z0-9_-]{16})[-_]*+[a-zA-Z0-9])"
 )
+_ASSIGNMENT = re.compile(
+    rb"(?<![a-z0-9])(?:api[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|token|password|passwd|secret)"
+    rb"""["']?\s*+(=>|:=|:(?!:)|=(?!=))\s*+""", re.I,
+)
+_NAME = rb"[a-zA-Z_][a-zA-Z_0-9]*+"
+_PATH = _NAME + rb"(?:\." + _NAME + rb")*+"
+_TYPED = re.compile(_PATH + rb"(?:\[" + _PATH + rb"\])?[ \t]*+=(?!=)\s*+")
+_OPEN = re.compile(
+    rb"(`)|(?:br|rb|fr|rf|tr|rt|ur|ru|u8|[bruftL@\$]|\$@|@\$)?('{3}|\"{3}|['\"])", re.I,
+)
+_PLACEHOLDER = re.compile(rb"<" + _NAME + rb">|\$\{" + _NAME + rb"\}|\*{3,}")
+# Stop at the first invalid byte, including any non-padding '='. This bounds
+# rescanning even for adjacent assignments with no whitespace between them.
+_BARE = re.compile(rb"""[a-z0-9][a-z0-9_+/-]{15,}+={0,2}(?=$|[\s'"`,;)\]}])""", re.I)
+_IDENTIFIER = re.compile(_NAME)
+# Of the numeric forms, only these can also match _BARE (no dot or leading sign).
+_NUMBER = re.compile(
+    rb"[0-9](?:_?[0-9])*+(?:e[+-]?[0-9](?:_?[0-9])*+)?|"
+    rb"0x[a-f0-9](?:_?[a-f0-9])*+|0b[01](?:_?[01])*+|0o[0-7](?:_?[0-7])*+", re.I,
+)
+
+
+def _quoted_value(raw, start, quote):
+    # Another opening of this form after a key cannot be escaped, so it
+    # closes this scan at the latest. Each of the five forms scans linearly.
+    pos = start
+    while pos < len(raw) and raw[pos] not in b"\r\n":
+        if raw.startswith(quote, pos):
+            return pos > start and not _PLACEHOLDER.fullmatch(raw, start, pos)
+        if raw[pos] == 92:  # backslash
+            pos += 1
+            if pos == len(raw) or raw[pos] in b"\r\n":
+                return False
+        pos += 1
+    return False
+
+
+def _secret_value(raw, start):
+    opening = _OPEN.match(raw, start)
+    if opening:
+        return _quoted_value(raw, opening.end(), opening[1] or opening[2])
+    token = _BARE.match(raw, start)
+    if not token:
+        return False
+    value = token[0]
+    return bool(
+        not _IDENTIFIER.fullmatch(value) and not _NUMBER.fullmatch(value)
+        and re.search(rb"[a-zA-Z]", value) and re.search(rb"[0-9]", value)
+    )
+
+
+_ENV_ASSIGNMENT = re.compile(rb"[+ -]?(?:\xef\xbb\xbf)?[ \t]*(?:export[ \t]+)?([A-Z_][A-Z0-9_]*)=")
+_ENV_WORDS = (b"KEY", b"TOKEN", b"SECRET", b"PASSWORD", b"PASSWD")
+
+
+def _sensitive_env(raw):
+    for line in raw.splitlines():
+        match = _ENV_ASSIGNMENT.match(line)
+        if match and any(word in match[1] for word in _ENV_WORDS):
+            if line[match.end():].strip(b" \t") not in (b"", b"''", b'""'):
+                return True
+    return False
+
+
+def _check_env_values(obj):
+    pending = [obj]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            require(not _sensitive_env(value.encode("utf-8", "surrogatepass")), "unsafe_input", 20)
+
+
+def _sensitive(raw):
+    if _sensitive_env(raw) or _PRIVATE_KEY.search(raw) or _KNOWN_TOKEN.search(raw):
+        return True
+    for key in _ASSIGNMENT.finditer(raw):
+        if _secret_value(raw, key.end()):
+            return True
+        if key[1] == b":" and (typed := _TYPED.match(raw, key.end())):
+            if _secret_value(raw, typed.end()):
+                return True
+    return False
 
 
 def text_only(raw, code):
@@ -104,7 +190,7 @@ def text_only(raw, code):
         raw.decode("utf-8")
     except UnicodeError:
         raise Stop("unsafe_input", code) from None
-    require(not SENSITIVE.search(raw), "unsafe_input", 20)
+    require(not _sensitive(raw), "unsafe_input", 20)
     require(b"\0" not in raw, "unsafe_input", code)
 
 
@@ -338,6 +424,7 @@ def collect(cfg, previous=()):
     obj = source.obj
     require(isinstance(obj.get("objective"), str) and obj["objective"].strip())
     text_only(source.raw, 20)
+    _check_env_values(obj)
     if not gate:
         require(not obj.keys() & {"diff", "working_diff", "include_untracked", "base_sha", "ranges"}
                 and (obj.get("axis") == "both" if cfg.kind == "code" else not obj.keys() & {"range", "axis"}),
