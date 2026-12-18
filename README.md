@@ -176,7 +176,7 @@ review-run recover --repo . --review-dir "$review_dir" --abandon "$request_id" -
 
 1. **APIクレジット優先 → 枯渇時はサブスクリプション枠へ自動フォールバック**
    - 設定ファイルと `.env` で API クレジット枠のキーを設定できます。API の枠は `api_backend` で公式 CLI または Pi を選び、サブスクリプション枠では公式 CLI を使います。
-   - 残高切れ・クォータ超過を検知すると月次サーキットブレーカーを開き、自動的に通常サブスク枠へ切り替えて続行します。
+   - 各社の上限・残高切れの応答を検知すると provider ごとの自動停止を開き、自動的に通常サブスク枠へ切り替えて続行します。確かめ直しの間隔（既定6時間）が過ぎると API クレジットの枠をまた試します。
 2. **既定は常にフレッシュ起動、`--resume [SESSION_ID]` で明示的に継続**
    - 引数なしで実行すると常に新しい白紙レビュアーで起動します（別のレビューへ誤って前回セッションを引き継ぐ事故を防止）。
    - `--resume` を付けるとレビューディレクトリ内の `latest.meta.json` の最新セッションを継続し、`--resume <session_id>` で特定のセッションIDからの継続も指定できます。
@@ -338,6 +338,7 @@ api_backend = "pi"
 Pi を使う場合は `npm install -g @mariozechner/pi-coding-agent` で導入します。動作を確認した版は Pi 0.73.1 です。既定の実行ファイル名は `pi` で、`review-run run --pi-cmd <path>` で指定できます。
 
 1. Pi には `read`・`grep`・`find`・`ls`・`git_readonly` を渡します。同梱の拡張だけを明示的に読み込み、拡張・skill・プロンプトテンプレート・テーマ・文脈ファイルの自動探索を止めます。
+   同梱の拡張は `readonly_git.ts`（`git_readonly` の道具）と `anthropic_thinking.ts` の2つです。`anthropic_thinking.ts` は、Anthropic の Claude 5 系以降のモデル（`claude-<名前>-<主版>` の主版が5以上）への要求で、Pi 0.73.1 が送る `thinking.type: "enabled"`（`--thinking off` では `"disabled"`）を `{type: "adaptive"}` に書き換え、`output_config.effort` に review-run の effort を入れます（`off`・`minimal` は `low`）。Claude 5 系はこの2つを 400 で拒むためです。Pi が既に `adaptive` を送る要求、Claude 4 系以前、Anthropic 以外の要求は変えません。effort は環境変数 `REVIEW_RUN_PI_EFFORT` で拡張に渡します。
 2. `git_readonly` は `status`・`diff`・`show`・`log`・`rev-parse`・`ls-files`・`merge-base`・`branch --show-current` とサブコマンドごとの許可リスト内の引数だけを実行します。シェルを介さず、出力は 64 KiB、実行は 15 秒までです。`GIT_NO_LAZY_FETCH=1` で部分クローンの自動取得を止めるため、Git 2.45 以上が必要です。古い Git では他の読み取り道具を使えます。
 3. 実行前後で作業ツリーの digest を照合します。変化した場合は exit 20 で結果を拒みます。
 
@@ -351,15 +352,47 @@ Pi の作業ディレクトリは review-dir 配下の専用ディレクトリ�
 
 - 標準出力の要約と meta には、選んだ経路の `backend`（`claude`・`codex`・`pi`）、`model`・`effort`・`fallback`・`fallback_reason`・`attempts` を記録します。`attempts` は候補ごとの `{provider, backend, billing_tier, model, effort, mode, outcome, reason_code, cli_exit_code}` で、候補から外したもの（`missing_model`・`missing_api_key`・`circuit_open`）も `skipped` として残ります。
 - 最優先の経路以外で結果を得たとき（resume に失敗して白紙で得たときを含む）は `fallback: true` になり、標準エラーに `review-run: WARNING: fallback <provider>/<tier> -> <provider>/<tier> (<reason_code>)` を1行出します。標準出力は JSON だけです。
-- 子プロセスの stdout・stderr の生の文字列は、要約・meta・circuit のファイルに残しません。失敗の詳細は、API キーを伏せて1行に縮め、標準エラーにだけ出します。
+- 結果がサブスクリプションの枠で、同じ実行の API クレジットの枠の候補が失敗したか `circuit_open`・`missing_api_key` で飛ばされたときは、要約と meta に `api_credit_fallback` を出します。形は `{"to": "<provider>/subscription", "attempts": [{provider, outcome, reason_code}], "circuit": {<provider>: {"next_check_at": ...}}}` で、`circuit` には自動停止が開いている provider だけが入ります。API クレジットで成功した実行、API クレジットの枠を許さない設定（`--billing sub-only` など）では `null` です。すべての候補が失敗した exit 20 では出しません。標準エラーにも `review-run: WARNING: API credit not used: <provider>/api_credit <reason_code>[, ...]; ran on <provider>/subscription` を1行出します。
+- 子プロセスの stdout・stderr の生の文字列は、要約・meta・状態のファイル（circuit・最後の API クレジットの試行）に残しません。失敗の詳細は、API キーを伏せ、URL を `<url>` に置き換え（OpenAI の上限の文の URL はキーや組織の ID を含むため）、1行・200 文字に縮めて標準エラーにだけ出します。
 - すべての候補が失敗したとき（exit 20）は、`attempts` を要約と `<review-dir>/failed-runs/` に残し、round の番号と `latest.meta.json` は進めません。
 - `latest.meta.json` は、`validate-review.py` が exit 0 か 10 のときだけ更新します。meta の `validation_exit_code` に検証の終了コードを残します。`--no-validate` の実行では最新の記録を更新せず、要約に `validated: false` を出します。
 - `--output` に既にあるファイル（または付随する `.meta.json`・`.check.json`）を指定すると、上書きせず exit 64 です。
 - `--resume <SESSION_ID>` は、review-dir の meta からその session の provider と枠を探し、その経路で resume します。見つからず `--provider auto` なら exit 64 です。
 
-API クレジット枠の試行で `credit_balance_exhausted` などの枯渇を検知すると、provider 単位で月次サーキットブレーカーが開きます。同じ実行内で次の候補へ進み、以降は月が替わるまでその provider の API 枠を飛ばします。
+## API クレジットの枠の失敗と自動停止（0.8.0）
 
-Pi 0.73.1 が使う OpenAI SDK 6.26.0 では、`error.code` にだけ `credit_balance_exhausted` があり、本文にコードが含まれない場合、Pi に渡るエラー文にコードが現れません。エラー文と標準エラーのどちらも枯渇パターンに一致しない場合は `cli_failed` となり、同じ実行で公式 CLI を含む次の候補へ進みます。月次サーキットブレーカーは開きません。この挙動は合成 HTTP 429 で確認しました。
+API クレジットの枠の試行の失敗は、次の文言（大文字・小文字を問わない）を含むときだけ枯渇（`quota_exhausted`）と判定します。
+
+| 提供元 | 文言 |
+|---|---|
+| OpenAI | `reached its configured spend limit`、`insufficient_quota`、`exceeded your current quota`、`billing_hard_limit_reached`、`billing hard limit`、`credit_balance_exhausted` |
+| Anthropic | `credit balance is too low`、`reached your specified api usage limits`、`reached your specified workspace api usage limits` |
+
+0.7.0 までの汎用の文言（`quota exceeded`、`out of credits`、`payment required`、`status 402`、`http 402`）は、警告やレビューの本文にも現れうるので使いません。HTTP の 429 は速度の制限でも返るので、状態だけでは判定しません。
+
+Pi の経路の判定:
+
+- Pi が exit 0 で、最後の応答が `stopReason: "error"` のときは、その `errorMessage` だけで判定します。枯渇の文言がなければ `api_error` です（Pi の標準エラーの警告などは使いません）。
+- exit が 0 以外、または `stopReason: "aborted"` のときは `cli_failed` です。最後の応答があればその `errorMessage`、なければ標準エラーで枯渇を判定します。
+
+自動停止（`circuit-<provider>.json`、状態のディレクトリ `~/.local/state/review-run`、`REVIEW_RUN_STATE_DIR` で変更可）:
+
+- 枯渇と判定すると、その provider の自動停止を開き、`tripped_at` と `next_check_at`（開いた時刻 + 確かめ直しの間隔）を書きます。同じ実行内では次の候補へ進みます。
+- `next_check_at` までは、その provider の API クレジットの枠を `skipped`・`circuit_open` にします。過ぎた後の実行はその枠をまた試し、また枯渇ならその時刻から開き直し、成功したら閉じます（ファイルを消します）。枯渇でない失敗（`api_error`・`cli_failed` など）では閉じも開きもしません。月が替わったことでは閉じません。
+- 間隔は `config.toml` の `[defaults].circuit_recheck_hours`（正の数。整数か小数、既定 6）で変えられます。真偽値、0 以下、数でない値は `run`・`status` とも exit 64 です。
+- 0.7.0 以前が書いたファイル（`next_check_at` がないもの）は、`tripped_at` に間隔を足した時刻まで開いているとみなします。`tripped_at` が読めないもの、JSON として壊れたものは閉じているとみなします。
+- 同時に動く複数の実行が、間隔が過ぎた直後にそろって API クレジットの枠を試すことがあります。各実行は自分の結果で開き直すか閉じます。状態のファイルは置き換えで書きます。
+- `review-run reset-circuit [--provider <provider>]` は自動停止のファイルだけを消します。
+
+API クレジットの枠を試すたび（飛ばしたときを除く）、provider ごとに最後の結果を `api-credit-<provider>.json` に残します。`review-run status` は provider ごとに次を出します。
+
+- `last_api_credit`: 最後の試行の `{provider, at, outcome, reason_code, backend, model}`（なければ `null`）
+- `circuit_info`: 自動停止が開いていれば `{provider, open, tripped_at, next_check_at}`（閉じていれば `null`）
+- 最上位の `circuit_recheck_hours`: 確かめ直しの間隔
+
+生の応答の文、URL、キーは状態のファイルにも `status` にも残しません。各社の側の使用上限や残高は review-run では制御しません。上限に達している間は API クレジットの枠が使われず、`api_credit_fallback` と WARNING でそれが分かります。
+
+Pi 0.73.1 が使う OpenAI SDK 6.26.0 では、`error.code` にだけ `credit_balance_exhausted` があり本文にコードがない場合、Pi に渡るエラー文にコードが現れません。この場合は `api_error` となり、自動停止は開かず、同じ実行で公式 CLI を含む次の候補へ進みます。
 
 ## 導入
 

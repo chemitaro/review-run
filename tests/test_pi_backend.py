@@ -86,7 +86,7 @@ if mode in ("quota-assistant", "quota-code-omitted"):
 if mode == "spend-limit":
     message.update(stopReason="error", content=[], errorMessage=(
         "Your API key has reached its configured spend limit. "
-        "Update your limit at https://platform.example.invalid/settings/org-fixture0000/limits"))
+        "Update your limit at https://platform.example.invalid/settings/org-fixture/limits"))
 if mode == "stderr-quota-error":
     print("Warning: credit balance is too low", file=sys.stderr)
     message.update(stopReason="error", content=[], errorMessage="500 internal error")
@@ -417,7 +417,7 @@ def test_pi_spend_limit_opens_circuit_and_hides_the_url(tmp_path, monkeypatch, c
     assert json.loads(breaker)["open"] is True
     assert "reached its configured spend limit" in captured.err
     evidence = captured.out + captured.err + breaker + Path(summary["meta_path"]).read_text()
-    assert "https://" not in evidence and "org-fixture0000" not in evidence and "example.invalid" not in evidence
+    assert "https://" not in evidence and "org-fixture" not in evidence and "example.invalid" not in evidence
 
 
 def save_pi_session(root, pi, capsys):
@@ -629,7 +629,7 @@ def test_pi_last_api_credit_is_shown_in_status_without_raw_text(tmp_path, monkey
 
     state_files = "".join(path.read_text() for path in (tmp_path / "state").iterdir())
     evidence = status_text + run_output.out + Path(summary["meta_path"]).read_text() + state_files
-    for raw in ("spend limit", "https://", "example.invalid", "org-fixture0000", TEST_API_KEY):
+    for raw in ("spend limit", "https://", "example.invalid", "org-fixture", TEST_API_KEY):
         assert raw not in evidence
 
     # Each later API-credit attempt replaces the record; a skipped attempt does not.
