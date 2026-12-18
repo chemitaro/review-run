@@ -2371,3 +2371,173 @@ def test_google_real_contract_hold_deadlines(repo, cli, tmp_path, monkeypatch, c
     for event, count in [("congested", 2), ("gave_up", 1 if scenario in ("cancel", "release") else 2)]:
         ids = [e["id"] for e in events if e["event"] == event]
         assert len(ids) == len(set(ids)) == count
+
+
+def sensitive_examples():
+    fake = "Fake1234" * 2
+    matches = [
+        "API_KEY" + "=" + "'sample-value'",
+        '"access_token"' + ': ' + '"sample-value"',
+        "-----BEGIN OPENSSH " + "PRIVATE KEY-----",
+        "-----BEGIN " + "PRIVATE KEY-----",
+        "auth-token" + " = " + '"a"',
+        "passwd" + ": " + "'two words'",
+        "refreshToken" + "=" + '"changeme"',
+        "bearer_token" + "=" + "fake-1234567890a",
+        "secret" + ": " + "1Fake234567890ab",
+        "sk-" + fake,
+        "ghp_" + fake,
+        "github_pat_" + fake,
+        "glpat-" + fake,
+        "AKIA" + fake.upper(),
+        "AIza" + fake,
+        "xoxb-" + fake,
+        "token" + " = get_token(), password" + "=" + "'fake'",
+        "api_key" + ": str = " + '"fake"',
+        "token" + "=" + r"'it\'s fake'",
+        "token" + "=" + '"xxx"',
+        "'password'" + " => " + "'fake'",
+        "password" + " := " + '"fake"',
+        "password" + " = b" + '"fake"',
+        "token" + " := rb" + "'fake'",
+        "token" + " = @" + '"fake"',
+        "token" + " := " + "`" + "fake" + "`",
+        "secret" + " = r" + '"""fake"""',
+    ]
+    allowed = [
+        "api_key: str", "token = get_token()", "password=args.password",
+        "secret: Optional[str] = None", '"token": token', "token: 要求の識別子",
+        'token = config["token"]', 'API_KEY = os.getenv("API_KEY")',
+        "password = os.environ['PASSWORD']", "secret: null", "passwd = False",
+        "token = 12345678901234567890", "token = refresh_token_v20261218",
+        "secret: Optional[TokenV20261218]", "token = ''", 'token = "<TOKEN>"',
+        'password: "${PASSWORD}"', 'secret = "***"', "api-key=fake-1234567890",
+        "ghp_" + fake[:15], 'token == "fake"', "password = 0x1234567890abcdef",
+        "token = 1.23456789012345e-10", "token = get_token_v20261218().value",
+        "'token' => $token", "token := get_token()", "token = bytes_value",
+        'password = b""', 'token = rb"<TOKEN>"',
+    ]
+    for letter, values in (("P", matches), ("N", allowed)):
+        for index, value in enumerate(values, 1):
+            yield pytest.param(value, letter == "P", id=f"{letter}{index:02}")
+
+
+def check_sensitive(value, reject, code=64):
+    from review_run.backends.gemini_web import Stop, text_only
+
+    if reject:
+        with pytest.raises(Stop) as error:
+            text_only(value.encode(), code)
+        assert (str(error.value), error.value.code) == ("unsafe_input", 20)
+    else:
+        assert text_only(value.encode(), code) is None
+
+
+@pytest.mark.parametrize("code", [20, 64])
+@pytest.mark.parametrize("value,reject", list(sensitive_examples()))
+def test_sensitive_examples(value, reject, code):
+    check_sensitive(value, reject, code)
+
+
+@pytest.mark.parametrize("key", [
+    "token", "password", "passwd", "secret",
+    *(left + sep + right for left, right in [
+        ("api", "key"), ("access", "token"), ("refresh", "token"),
+        ("auth", "token"), ("bearer", "token"),
+    ] for sep in ("", "-", "_")),
+])
+@pytest.mark.parametrize("op", ["=", ":", ":=", "=>"])
+def test_sensitive_key(key, op):
+    stem = key.upper() + "'\t" + op + "\r\n"
+    for value, reject in [("'fake'", True), ("fake-1234567890a", True), ("args.field", False)]:
+        check_sensitive("_" + stem + value, reject)
+        # A separated suffix is also a standalone token key.
+        suffix = key.endswith(("_token", "-token"))
+        check_sensitive("9" + stem + value, reject and suffix)
+        check_sensitive(key + "s" + op + value, False)
+
+
+@pytest.mark.parametrize("prefix", ["", "b", "r", "u", "f", "t", "br", "rb", "fr", "rf",
+                                    "tr", "rt", "ur", "ru", "L", "u8", "@", "$", "$@", "@$"])
+@pytest.mark.parametrize("quote", ["'", '"', "'''", '"""'])
+def test_sensitive_quotes(prefix, quote):
+    for form in (prefix, prefix.swapcase()):
+        stem = "token" + "=" + form
+        check_sensitive(stem + "ref", False)
+        for body in ("", "<FAKE_2>", "${FAKE}", "****", " ", "0", "null", "fake", "**", "<X>!"):
+            check_sensitive(stem + quote + body + quote, body not in ("", "<FAKE_2>", "${FAKE}", "****"))
+        check_sensitive(stem + quote + "fake", False)
+        check_sensitive(stem + quote + "fake\\\r\n" + quote, False)
+        check_sensitive(stem + quote + "fake\\" + quote, False)
+        check_sensitive(stem + quote + "fake\\\\" + quote, True)
+
+
+@pytest.mark.parametrize("prefix", ["sk-", "ghp_", "github_pat_", "glpat-", "AKIA", "AIza",
+                                    "xoxa-", "xoxb-", "xoxp-", "xoxr-"])
+def test_sensitive_known(prefix):
+    body = "FAKE1234" * 2
+    value = prefix + body
+    for n in (15, 16, 17):
+        check_sensitive(prefix + (body + "A")[:n], n == 16 or (n == 17 and prefix != "AKIA"))
+    for left in ("_", "x", "9"):
+        check_sensitive(left + value, False)
+    check_sensitive("token=ref\n-" + value, True)
+    check_sensitive("token" + "=" + value, True)
+    check_sensitive(prefix.swapcase() + body, False)
+    check_sensitive(prefix + "_" * 18, False)
+    check_sensitive(prefix + "_" * 18 + "1", prefix != "AKIA")
+    check_sensitive(value + "_", prefix != "AKIA")
+    check_sensitive(prefix + body.lower(), prefix != "AKIA")
+
+
+def test_sensitive_boundaries():
+    bare = "fake-1234567890a"
+    for end in (" ", "\t", "\v", "\f", "\r", "\n", '"', "'", "`", ",", ";", ")", "]", "}", ""):
+        for padding in ("", "=", "=="):
+            check_sensitive("token" + "=" + bare + padding + end, True)
+            check_sensitive("token" + "=" + bare[:-1] + padding + end, False)
+    for value in (
+        bare + "===", bare + "=a", bare + ".attr", bare + "[0]", bare + "()", "true",
+        "0XFA_1234567890_ABC", "0B10_10101010101010", "0O123456701234567",
+        "123_4567890123E-1_2", "1234567890123e+42", "1" * 16, "a-" * 8, "_1" + bare,
+        "b`fake`", "``", "`fake\\`", "'a\n'", '"${X}"', "'''fake''",
+    ):
+        check_sensitive("token" + "=" + value, False)
+    for value in ("`fake`", "`a\\`b`", "'${X}x'", "'<a.b>'", "'***x'", "1" + "a" * 15):
+        check_sensitive("token" + "=" + value, True)
+    for op in ("==", "::", ": T ==", ": T\n=", ": T[A,B] ="):
+        check_sensitive("password" + op + "'fake'", False)
+    check_sensitive("token:\tmod.T[x.Y]\t=\r\n" + "'fake'", True)
+    check_sensitive('"token":\r\n' + '"fake"', True)
+    check_sensitive("-----BEGIN " + "PUBLIC KEY-----", False)
+    for match in ("-----begin rsa 2 " + "private key-----", "token" + "=" + bare,
+                  "token" + "=" + "'fake'", "ghp_" + "Fake1234" * 2):
+        check_sensitive("token=ref token='' " + match, True)
+
+
+@pytest.mark.parametrize("size", [65536, 1048576])
+@pytest.mark.parametrize("kind", ["space", "quote", "keys", "prefix", "pem"])
+def test_sensitive_long(kind, size):
+    script = r"""
+import sys
+from review_run.backends.gemini_web import text_only, Stop
+
+size = int(sys.argv[2])
+start, unit = {
+    "space": (b"token" + b"=", b" "),
+    "quote": (b"token" + b"='", b"\\'"),
+    "keys": (b"", b"token" + b"="),
+    "prefix": (b"", b"ghp__________________ "),
+    "pem": (b"-----BEGIN ", b"ABC "),
+}[sys.argv[1]]
+raw = (start + unit * (size // len(unit) + 1))[:size]
+text_only(raw, 64)
+try:
+    text_only(raw + b"\nAPI_KEY" + b"=" + b"'sample-value'", 64)
+except Stop as error:
+    assert (str(error), error.code) == ("unsafe_input", 20)
+else:
+    raise AssertionError("missed final value")
+"""
+    subprocess.run([sys.executable, "-c", script, kind, str(size)], check=True, timeout=10,
+                   cwd=Path(__file__).resolve().parents[1] / "src")
