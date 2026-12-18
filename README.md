@@ -101,7 +101,15 @@ spec・code・quality-gate とも、成功した preview の HEAD が判定対�
 - 0.8.1 からは通常のパスでも、行頭の環境変数名（`[A-Z_][A-Z0-9_]*`）が `KEY`、`TOKEN`、`SECRET`、`PASSWORD`、`PASSWD` のいずれかを含み、直後に `=` が続く行を別に検査します。右辺の両端の空白とタブを除き、空、`''`、`""` 以外は数値・参照・マスクも拒否します。合成例では `DB_PASSWORD=hunter2` は止まり、`api_key: str`、`password=example`、`connect(password=example)` は通ります。
   LF・CRLF・CR を改行とし、先頭の差分記号1個（`+`、`-`、空白）、BOM、字下げ、小文字の `export` とその後の空白・タブも扱います。packet・campaign は JSON のエスケープを展開した文字列値も、配列や入れ子を含めてこの規則で調べます。
 
-**更新前の preview は承認せず、0.8.1 で作り直してください。** 承認時に制御ファイルのパスは再検査しますが、旧版の写しの内容には新しい検査が及びません。
+0.8.2 では、文書例の `"file:〈専用ディレクトリ〉/client-key"` と引用符を含めて完全に一致する値だけを、代入値検査の例外に追加しました。引用接頭辞、別の引用形式、実パス、文字の追加やエスケープは許可しません。環境変数、同じ入力の別の代入、既知の形式は引き続き検査します。
+
+**入力拒否の診断（0.8.2）**　preview と承認時に `unsafe_input`、`unsafe_path`、`untracked_input` で止まったら、標準出力 JSON の `diagnostic` を確認してください。同じオブジェクトを標準エラーに1行の JSON で出し、既存の stale 失敗記録にも加えます。標準エラーに書けなくても拒否します。入力契約の不備やブラウザ障害は対象外です。
+
+- `check` は最初に失敗した検査です。`utf8`、`env_assignment`、`private_key`、`known_token`、`secret_assignment`、`nul`、`unsafe_path`、`untracked_input` のいずれかです。
+- `source` の `before` は変更前（削除を含む）、`after` は変更後です。ほかに `packet`、`campaign`、`document`（authority を含む）、`patch`、`note`、`copy`、`prompt`、名前の検査を示す `path` があります。
+- `path` はリポジトリまたは登録済みカタログからの相対パスか生成物名です。所在不明、危険な名前、ASCII 英数字と `._-` 以外を含む要素、英数字32文字以上の連続、全体が256文字を超える場合などは `[redacted]` になります。通常の名前にも非公開情報が含まれ得るので、保存する場合は標準出力・標準エラーとも非公開で扱ってください。
+
+**更新前の preview は承認せず、0.8.2 で作り直してください。** 承認時に制御ファイルのパスは再検査しますが、旧版の写しの内容には新しい検査が及びません。
 
 **検査を通っても、未知の接頭辞、通常パスで環境変数行の条件を外れる短い裸の値や変数名と同形の値、複数行の文字列、言語固有のエスケープや間接的に組み立てた値を見逃すことがあります。** 実データの有無や同一利用者の操作を機械的に保証できません。隔離が必要な資料は扱いません。承認前には manifest、prompt、全写しを全文確認します。Desktop Commander の読み先は `previews/<id>/input/` の files にある path だけです。source や repository は識別用です。元の repo、固定コミット、Git 管理外の review-dir、正本 catalog、packet、campaign、回答メモ、契約、記録先は維持します。
 

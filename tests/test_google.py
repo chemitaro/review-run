@@ -2623,9 +2623,9 @@ def test_sensitive_inspection_order(repo, canonical, monkeypatch, kind):
     seen = []
     original = web.text_only
 
-    def record(raw, code):
+    def record(raw, code, *location):
         seen.append((raw, code))
-        return original(raw, code)
+        return original(raw, code, *location)
 
     monkeypatch.setattr(web, "text_only", record)
     data = web.collect(repo, previous)
@@ -2685,7 +2685,12 @@ def test_sensitive_no_disclosure(repo, cli, fake, tmp_path, capsys, location, fo
         git(root, "commit", "-qam", "change")
         code_packet(repo)
 
-    check_rejected_preview(repo, fake, tmp_path, capsys, marker, "unsafe_input", 20)
+    diagnostic = check_rejected_preview(repo, fake, tmp_path, capsys, marker, "unsafe_input", 20)
+    source_name = {"old": "before", "deleted": "before", "new": "after", "doc": "document"}.get(location, location)
+    expected = {"doc": root / "doc.md", "packet": repo.packet_path, "campaign": repo.campaign_path,
+                "note": repo.review_dir / "review-response.md"}.get(location, root / "change")
+    assert diagnostic == dict(check="secret_assignment" if form == "quoted" else "env_assignment",
+                              source=source_name, path=str(expected.relative_to(root)))
 
 
 def check_rejected_preview(repo, fake, tmp_path, capsys, marker, reason, code):
@@ -2704,6 +2709,10 @@ def check_rejected_preview(repo, fake, tmp_path, capsys, marker, reason, code):
                  "--gemini-cmd", str(fake), *source_arg, "--preview"]) == code
     output = capsys.readouterr()
     assert json.loads(output.out)["error"] == reason
+    diagnostic = json.loads(output.out)["diagnostic"]
+    assert json.loads(output.err) == diagnostic
+    if reason == "unsafe_path":
+        assert diagnostic == dict(check=reason, path="[redacted]", source="path")
     diagnostics = [(output.out + output.err).encode()]
     diagnostics.extend(p.read_bytes() for p in repo.review_dir.rglob("*")
                        if p.is_file() and p.name != "review-response.md")
@@ -2711,6 +2720,7 @@ def check_rejected_preview(repo, fake, tmp_path, capsys, marker, reason, code):
         assert marker.encode() not in raw and b"fake-context" not in raw
     for name in ("calls", "sends"):
         assert not (tmp_path / name).exists()
+    return diagnostic
 
 
 def test_sensitive_error_priority():
@@ -2839,3 +2849,112 @@ def test_env_approval_rechecks_control_path(repo, control):
     with pytest.raises(Stop) as error:
         check_controls(repo, fixed, False)
     assert (str(error.value), error.value.code) == ("unsafe_path", 20)
+
+
+@pytest.mark.parametrize("raw,check", [
+    (b"\xff", "utf8"), (b"\0", "nul"), (b"-----BEGIN " + b"PRIVATE KEY-----", "private_key"),
+    (b"ghp_" + b"a" * 17, "known_token"), (b"password: str = " + b"'fake'", "secret_assignment"),
+])
+def test_document_diagnostic(repo, cli, raw, check):
+    (repo.repo_root / "doc.md").write_bytes(raw)
+    git(repo.repo_root, "commit", "-qam", "doc")
+    info = cli("--preview", rc=64 if check in ("utf8", "nul") else 20)
+    assert info["diagnostic"] == dict(source="document", check=check, path="doc.md")
+
+
+@pytest.mark.parametrize("name", ["/tmp/a", "a//b", ".", "../a", "a/鍵", "a b", "a/.ENVrc",
+                                  "ghp_" + "x" * 16, "a" * 32, "ab/" * 86 + "a"])
+def test_redacted_diagnostic(name):
+    from review_run.backends.gemini_web import diagnostic_for
+
+    assert diagnostic_for("nul", name, "document")["path"] == "[redacted]"
+
+
+def test_untracked_diagnostic(repo, cli):
+    packet = json.loads(repo.packet_path.read_bytes())
+    packet["documents"][0]["path"] = ".workbench/missing.md"
+    repo.packet_path.write_text(json.dumps(packet))
+    (repo.repo_root / ".workbench/missing.md").write_text("ignored")
+    assert cli("--preview", rc=20)["diagnostic"] == dict(
+        source="document", path=".workbench/missing.md", check="untracked_input")
+
+
+@pytest.mark.parametrize("source,name", [("patch", "diff.patch"), ("copy", "read-0.txt"), ("prompt", "prompt.md"),
+                                         ("before", "previous.txt")])
+def test_generated_diagnostic(repo, monkeypatch, source, name):
+    from review_run.backends import gemini_web as web
+
+    root = repo.repo_root
+    if source == "before":
+        path = root / name
+        path.write_bytes(b"\0")
+        git(root, "add", name)
+        git(root, "commit", "-qm", "previous")
+        previous = git(root, "rev-parse", "HEAD")
+        path.unlink()
+        git(root, "commit", "-qam", "remove")
+    elif source == "patch":
+        code_packet(repo)
+        original = web.git
+        monkeypatch.setattr(web, "git", lambda root, *args: b"\0" if args[0] == "diff" and "--name-status" not in args
+                            else original(root, *args))
+    else:
+        data = web.collect(repo)
+        if source == "copy":
+            data.files["doc.md"] = b"\0"
+        else:
+            data.instructions += "\0"
+    with pytest.raises(web.Stop) as caught:
+        if source in ("before", "patch"):
+            web.collect(repo, [previous] if source == "before" else [])
+        else:
+            web.preview(repo, data, {"n": 1})
+    assert caught.value.diagnostic == dict(source=source, path=name, check="nul")
+
+
+def test_stale_diagnostic(repo, cli, tmp_path):
+    args, _ = ready(repo, cli, tmp_path)
+    repo.packet_path.rename(repo.packet_path.with_suffix(".saved"))
+    repo.packet_path.symlink_to(repo.packet_path.with_suffix(".saved"))
+    info = cli(*args, rc=20)
+    assert info["diagnostic"] == dict(source="path", path="[redacted]", check="unsafe_path")
+    assert json.loads(Path(info["failed_run"]).read_bytes())["diagnostic"] == info["diagnostic"]
+    assert not (tmp_path / "calls").exists()
+
+
+def test_diagnostic_write_failure(monkeypatch):
+    import sys
+    from review_run.google import Stop, error_result
+
+    def broken(_):
+        raise OSError
+
+    monkeypatch.setattr(sys.stderr, "write", broken)
+    code, info = error_result(Stop("unsafe_path", 64))
+    assert (code, info["error"], info["diagnostic"]["path"]) == (64, "unsafe_path", "[redacted]")
+
+
+def test_fixed_reference_preview(repo, cli):
+    path = repo.repo_root / "sample.md"
+    for label in ("old", "new"):
+        path.write_text(label + "\napi_key" + " = " + '"file:〈専用ディレクトリ〉/client-key"\n')
+        git(repo.repo_root, "add", path.name)
+        git(repo.repo_root, "commit", "-qm", label)
+    code_packet(repo)
+    assert Path(cli("--preview")["manifest"]).is_file()
+
+
+def test_fixed_reference_boundaries():
+    value = "file:〈専用ディレクトリ〉/client-key"
+    quoted = '"' + value + '"'
+    stem = "password" + "="
+    check_sensitive(stem + quoted, False)
+    for other in (value.replace("〈専用ディレクトリ〉", "/tmp"), "x" + value, value + "x",
+                  value.replace("/", r"\/")):
+        check_sensitive(stem + '"' + other + '"', True)
+    for quote in ("'", "`", '"""'):
+        check_sensitive(stem + quote + value + quote, True)
+    for prefix in ("r", "b", "u8", "@", "$"):
+        check_sensitive(stem + prefix + quoted, True)
+    for extra in (" password" + "='fake'", "\nDB_PASSWORD" + "=" + quoted, " ghp_" + "a" * 17):
+        check_sensitive(stem + quoted + extra, True)
