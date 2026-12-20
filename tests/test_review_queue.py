@@ -666,3 +666,69 @@ def test_custom_start_window_and_disabled_interval(tmp_path):
     assert not queue.claim(fourth, "four")
     now[0] = 129
     assert queue.claim(fourth, "four")
+
+
+def test_human_check_preserves_waiting_order(tmp_path):
+    import os
+    from review_run.review_queue import Queue
+
+    q = Queue(tmp_path)
+    first = q.register("one", "sha")
+    second = q.register("two", "sha")
+    marker = tmp_path / f"human-verification-{os.getpid()}"
+    marker.touch()
+    assert not q.claim(first, "one")
+    assert q.status(first, "one")["ready"]
+    assert not q.claim(second, "two")
+    marker.unlink()
+    assert not q.claim(second, "two")
+    assert q.claim(first, "one")
+    q.finish(first, "one", "not_sent")
+    assert q.claim(second, "two")
+
+
+def test_human_check_blocks_hold_recovery_until_wait_deadline(tmp_path, monkeypatch):
+    import os
+    from review_run.review_queue import Queue
+
+    monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "30")
+    now = [10]
+    q = Queue(tmp_path, clock=lambda: now[0])
+    key = q.register("s", "sha", recovery=True, original_deadline=5)
+    q.control("hold")
+    (tmp_path / f"human-verification-{os.getpid()}").touch()
+    now[0] = 39
+    assert not q.claim(key, "s", recovery=("req", "stalled"))
+    item = q.status(key, "s")
+    assert (item["phase"], item["deadline"], item["wait_deadline"]) == ("waiting", 5, 40)
+    now[0] = 40
+    assert q.status(key, "s")["outcome"] == "queue_timeout"
+
+
+def test_human_check_ignores_bad_markers_without_removing_them(tmp_path, monkeypatch):
+    import os
+    from review_run.review_queue import Queue
+
+    q = Queue(tmp_path)
+    key = q.register("s", "sha")
+    for suffix in ("123", "0", "-1", "+123", "123.tmp", "9" * 50):
+        (tmp_path / f"human-verification-{suffix}").touch()
+    (tmp_path / "human-verification-456").mkdir()
+    (tmp_path / "human-verification-789").symlink_to("human-verification-123")
+    markers = set(tmp_path.glob("human-verification-*"))
+    kill = os.kill
+
+    def probe(pid, signal):
+        if pid == 123:
+            raise ProcessLookupError
+        if pid == os.getpid() or pid > 2**31:
+            return kill(pid, signal)
+        raise PermissionError
+
+    monkeypatch.setattr(os, "kill", probe)
+    denied = tmp_path / "human-verification-321"
+    denied.touch()
+    assert not q.claim(key, "s")
+    denied.unlink()
+    assert q.claim(key, "s")
+    assert set(tmp_path.glob("human-verification-*")) == markers
