@@ -1340,6 +1340,10 @@ def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
     pin_canonical(repo, canonical)
     preview = cli("--preview")
     manifest = json.loads(Path(preview["manifest"]).read_bytes())
+    preview_head = git(canonical.parent, "rev-parse", "HEAD")
+    (canonical.parent / "design.cue").write_text('title: "別文書"')
+    git(canonical.parent, "add", "design.cue")
+    git(canonical.parent, "commit", "-qm", "other document")
     entry = manifest["files"][1]
     assert entry["source"] == str(canonical)
     assert canonical.read_bytes() in Path(entry["path"]).read_bytes()
@@ -1347,7 +1351,7 @@ def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
     assert cli("--approve-input", preview["sha256"])["validated"]
     meta = json.loads((repo.review_dir / "latest.meta.json").read_bytes())
     binding = meta["spec_bindings"][1]
-    assert binding["canonical_head"] == git(canonical.parent, "rev-parse", "HEAD")
+    assert binding["canonical_head"] == preview_head
     assert binding["git_blob"] == git(canonical.parent, "hash-object", str(canonical))
     assert cli("recover")["validated_count"] == 1
     assert len((tmp_path / "sends").read_text().splitlines()) == 1
@@ -1364,6 +1368,7 @@ def test_google_snapshot_recover_real_contract_canonical_compare(repo, cli, cano
     args, second = ready(repo, cli, tmp_path, *(["--resume"] if resume else []))
     comparison = Path(second["files"][-1]["path"]).read_text()
     assert "初版" in comparison and "新版" in comparison
+    git(canonical.parent, "commit", "--allow-empty", "-qm", "other change")
     cli(*args)
     packet = json.loads(repo.packet_path.read_bytes())
     packet["documents"].pop()
@@ -1389,7 +1394,10 @@ def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, 
         cli(*args, rc=20)
         (tmp_path / "control").write_text("{}")
     if change == "revision":
-        git(canonical.parent, "commit", "--allow-empty", "-qm", "other change")
+        original = canonical.read_bytes()
+        canonical.write_text("changed")
+        git(canonical.parent, "commit", "-qam", "changed input")
+        canonical.write_bytes(original)  # Only the committed blob differs.
     elif change == "bytes":
         canonical.write_text("changed")
     elif change == "link":
@@ -2285,6 +2293,32 @@ def test_snapshot_pin_owner_changed(repo, cli, tmp_path):
     owner.chmod(0o400)
     assert cli(*args, rc=20)["gemini"] == "stale"
     assert not (tmp_path / "calls").exists()
+
+
+def test_preview_concurrent_workbench_output(repo, cli, monkeypatch):
+    from review_run.backends import gemini_web
+
+    root = repo.repo_root
+    (root / ".gitignore").write_text("/.workbench/gemini/\n/.workbench/*.json\n")
+    git(root, "commit", "-qam", "ignore only this review and controls")
+    clean = json.loads(subprocess.check_output([
+        sys.executable, str(repo.contract_dir / "worktree-digest.py"), "--repository", str(root)
+    ]))
+    other = root / ".workbench/opus/latest.meta.json"
+    other.parent.mkdir()
+    seal = gemini_web.seal
+
+    def publish_during_preview(*args, **kwargs):
+        result = seal(*args, **kwargs)
+        other.write_text("{}")
+        return result
+
+    monkeypatch.setattr(gemini_web, "seal", publish_during_preview)
+    preview = cli("--preview")
+    assert json.loads(Path(preview["manifest"]).read_bytes())["fixed"]["tree"] == clean
+    assert git(root, "ls-files", "--others", "--exclude-standard") == ".workbench/opus/latest.meta.json"
+    (root / ".workbench-other").touch()
+    assert cli("--preview", rc=20)["error"] == "worktree_changed"
 
 
 def test_snapshot_input_index_only_dirty(repo, cli):

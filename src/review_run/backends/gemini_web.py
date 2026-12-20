@@ -352,40 +352,26 @@ def checked_review_dir(root, review_dir):
 
 def fingerprint(cfg):
     root = cfg.repo_root
-    # A staged change plus an inverse unstaged edit is invisible to diff HEAD.
-    require(not git(root, "status", "--porcelain=v1", "-z", "--untracked-files=normal",
-                    "--ignore-submodules=none"), "worktree_changed", 20)
+    require((cfg.contract_dir / "worktree-digest.py").is_file(), "worktree_digest_unavailable", 20)
     head = worktree_head(root)
     branch = git(root, "branch", "--show-current").decode().rstrip("\n")
-    p = subprocess.run(
-        [sys.executable, str(cfg.contract_dir / "worktree-digest.py"), "--repository", str(root)],
-        capture_output=True,
-        env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1"),
-    )
-    try:
-        obj = strict(p.stdout, True)
-    except ValueError:
-        obj = {}
+    # Keep staged changes visible even when an inverse edit cancels diff HEAD.
+    # Only untracked outputs are excluded. Never read a concurrent writer's files.
+    require(not git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no",
+                    "--ignore-submodules=none"), "worktree_changed", 20)
+    require(not git(root, "ls-files", "--others", "--exclude-standard", "--exclude=/.workbench/", "-z"),
+            "worktree_changed", 20)
     require(
-        p.returncode == 0
-        and re.fullmatch("[0-9a-f]{40}", head)
-        and isinstance(obj.get("digest"), str)
-        and re.fullmatch("[0-9a-f]{64}", obj["digest"])
-        and type(obj.get("dirty")) is bool
-        and isinstance(obj.get("branch"), str)
-        and isinstance(obj.get("head"), str),
-        "worktree_digest_unavailable",
-        20,
-    )
-    require(
-        not obj["dirty"]
-        and obj["head"] == head
-        and obj["branch"] == branch
+        re.fullmatch("[0-9a-f]{40}", head)
+        and worktree_head(root) == head
+        and git(root, "branch", "--show-current").decode().rstrip("\n") == branch
         and (cfg.expected_sha is None or cfg.expected_sha == head),
         "worktree_changed",
         20,
     )
-    return obj
+    # worktree-digest.py hashes this prefix followed by the diff and untracked
+    # entries. Both are empty for the only state accepted above.
+    return {"head": head, "branch": branch, "dirty": False, "digest": digest(b"diff\0")}
 
 
 @dataclass
