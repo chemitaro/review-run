@@ -127,13 +127,15 @@ def limits(home):
     try:
         path.lstat()
     except FileNotFoundError:
-        return 1, None
+        return 1, None, 3600, 0
     except OSError:
         raise Stop("invalid_queue_limits") from None
     config = record_json(path.absolute())
-    values = config.get("slots"), config.get("starts_per_hour")
+    values = config.get("slots"), config.get("starts_per_hour"), config.get("start_window_seconds", 3600)
     require(all(type(n) is int and 0 < n < 2**53 for n in values), "invalid_queue_limits", 20)
-    return values
+    interval = config.get("min_start_interval_seconds", 0)
+    require(type(interval) is int and 0 <= interval < 2**53, "invalid_queue_limits", 20)
+    return *values, interval
 
 
 def occupied(state):
@@ -313,16 +315,19 @@ class Queue:
             for other in state.values():
                 if other["phase"] == "running" and reclaimable(self.home, other, now):
                     self.end(other, "orphaned")
-            slots, hourly = limits(self.home)
+            slots, start_limit, window, interval = limits(self.home)
             hold = self.held_back()
             if hold and not (item.get("recovery") and recovery):
                 return False
             active = occupied(state)
             available = slots - active
-            if hourly is not None:
+            if start_limit is not None:
                 # Include future timestamps after a clock rollback, even for released leases.
-                starts = sum("acquired_at" in v and v["acquired_at"] > now - 3600 for v in state.values())
-                available = min(available, hourly - starts)
+                grants = [v["acquired_at"] for v in state.values() if "acquired_at" in v]
+                if interval and grants and now - max(grants) < interval:
+                    return False
+                starts = sum(t > now - window for t in grants)
+                available = min(available, start_limit - starts)
             if available <= 0:
                 return False
             waiting = [v for v in state.values() if v["phase"] == "waiting"]

@@ -346,6 +346,12 @@ def test_bad_limits_block_only_new_claims(tmp_path):
         with pytest.raises(Stop, match="invalid_queue_limits"):
             queue.claim(ticket, "next")
         assert queue.status(ticket, "next")["phase"] == "waiting"
+    invalid = ("-1", "true", "1.5", "null", "9007199254740992")
+    for key, values in (("min_start_interval_seconds", invalid), ("start_window_seconds", invalid + ("0",))):
+        for value in values:
+            path.write_text(f'{{"slots":1,"starts_per_hour":2,"{key}":{value}}}')
+            with pytest.raises(Stop, match="invalid_queue_limits"):
+                queue.claim(ticket, "next")
     path.unlink()
     assert queue.claim(ticket, "next")
 
@@ -494,9 +500,11 @@ def test_hold_admission_expiry_during_claim(tmp_path, monkeypatch):
     key = q.register("s", "sha")
     deadline = q.status(key, "s")["deadline"]
 
+    original_limits = rq.limits
+
     def read_limits(home):
         now[0] = deadline
-        return 1, None
+        return original_limits(home)
 
     monkeypatch.setattr(rq, "limits", read_limits)
     assert not q.claim(key, "s")
@@ -616,3 +624,45 @@ def test_hold_recovery_dead_owner_reaped_without_admission(tmp_path):
     q = Queue(tmp_path, clock=lambda: 1800)
     assert not q.claim(q.register("s", "sha"), "s")
     assert q.status(dead, "first")["outcome"] == "orphaned"
+
+
+def test_start_interval_uses_latest_grant_even_after_release_and_clock_rollback(tmp_path):
+    from review_run.review_queue import Queue
+
+    now = [100]
+    queue = Queue(tmp_path, clock=lambda: now[0])
+    path = tmp_path / "queue-limits.json"
+    path.write_text('{"slots":3,"starts_per_hour":10,"min_start_interval_seconds":15}')
+    first = queue.register("first", "sha")
+    assert queue.claim(first, "first")
+    second = queue.register("second", "sha")
+    now[0] = 114
+    assert not queue.claim(second, "second")
+    now[0] = 115
+    assert queue.claim(second, "second")
+    queue.finish(second, "second", "not_sent")
+    third = queue.register("third", "sha")
+    for timestamp in (90, 129):
+        now[0] = timestamp
+        assert not queue.claim(third, "third")
+    now[0] = 130
+    assert queue.claim(third, "third")
+
+
+def test_custom_start_window_and_disabled_interval(tmp_path):
+    from review_run.review_queue import Queue
+
+    now = [100]
+    queue = Queue(tmp_path, clock=lambda: now[0])
+    path = tmp_path / "queue-limits.json"
+    path.write_text('{"slots":4,"starts_per_hour":3,"start_window_seconds":30}')
+    for name in ("one", "two"):
+        assert queue.claim(queue.register(name, "sha"), name)
+    path.write_text('{"slots":4,"starts_per_hour":3,"start_window_seconds":30,"min_start_interval_seconds":0}')
+    now[0] = 99
+    assert queue.claim(queue.register("three", "sha"), "three")
+    fourth = queue.register("four", "sha")
+    now[0] = 128
+    assert not queue.claim(fourth, "four")
+    now[0] = 129
+    assert queue.claim(fourth, "four")
