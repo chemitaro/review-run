@@ -102,7 +102,7 @@ else:
     elif args[0] == "recover" and not obj["code"]:
         obj["replayed"] = True
 fresh = args[0] != "status" and not obj["replayed"]
-if fresh and (not control.get("code") or control.get("fallback")):
+if fresh and (not control.get("code") or control.get("code") == 11 and "answer" not in control):
     answer = record / "runs" / obj["run"] / "answer.md"
     answer.parent.mkdir(parents=True)
     body = (root / "body").read_bytes()

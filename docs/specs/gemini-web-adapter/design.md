@@ -43,14 +43,15 @@ ID: gemini-web-adapter
 6、7要素目は target_conv と N。全コマンドで stderr と stdout を分け、stdout は重複キー・非有限数のない厳密な JSON オブジェクト1行。schema=1、ev=result、req、kind=task、record、turn.version=2、target_conv、index、request_hash、required_tool を予約と比較する。数値に bool を許さない。U1 D-07 と src/output/exit-codes.ts の型と組合せ（status、error.code、code、sent、replayed、model も含む）を照合する。
 
 - armed 以降は turn.baseline の user_queries と model_responses がともに N−1、prefix_sha256 が64桁小文字 hex（初回は `[]` の hash）。turn.mentions は tool=true の必須文字列を含み非 tool なし、トップレベルにあれば一致。基準・チップ・確定 conv は初観測を保存し同じ予約で以後比較。sent の conv は ASCII 英数字、_、- の1文字以上で継続なら指定先と完全一致、未確認は null。未送信・未観測で null が許される欄を成功の証拠にしない。
-- run / recover はプロセス終了と code 一致。0 completed、sent、ok=true、error=null、model.requested と selected が neon、usage=unavailable、observed=null の Task だけが回答候補。実使用モデル確認済みとは記録しない。answer は via=copy-button、out=null、path は予定 record/runs/<run>/answer.md の絶対パス。run は安全な単一成分、リンクを辿らず通常ファイルの UTF-8 全バイトの sha256 とコードポイント数 chars を照合。再生も同じ検査。別試行へのパス差替え、空、矛盾を拒否。
-- `review-run recover --repo . --review-dir <review-dir>` は固定した予約からだけ復元し、未完がなければ直近の終端結果を整合確認して再表示（予約なし64）。まず同じ root、req で status --request-id を1回。status のプロセス0は読取成功にすぎない。JSON code=9 の処理中なら待機が必要と返し20、終了後に利用者が再度照会。中断で結果なしの12も、破損と区別できる有効な meta 由来の turn、送信状態を必須とする。完了済みの再生を含め unknown/sent なら同じ ID の recover --request-id を最大1回呼ぶ。送信 API を呼ばない。出力不明・中断直後もこの入口を案内する。
+- run / recover はプロセス終了と code 一致。0 completed、sent、ok=true、error=null、model.requested と selected が neon、usage が matched または unavailable で assessment が mismatch でない Task だけが回答候補。observed は文字列または null。実際の usage と observed を記録する。answer は via=copy-button、out=null、path は予定 record/runs/<run>/answer.md の絶対パス。run は安全な単一成分、リンクを辿らず通常ファイルの UTF-8 全バイトの sha256 とコードポイント数 chars を照合。再生も同じ検査。別試行へのパス差替え、空、矛盾を拒否。
+- `review-run recover --repo . --review-dir <review-dir>` は固定した予約からだけ復元し、未完がなければ直近の終端結果を整合確認して再表示（予約なし64）。まず同じ root、req で status --request-id を1回。status のプロセス0は読取成功にすぎない。JSON code=9 の処理中なら待機が必要と返し20、終了後に利用者が再度照会。中断で結果なしの12も、破損と区別できる有効な meta 由来の turn、送信状態を必須とする。モデル不一致・競合・記録なしを除き、完了済みの再生を含め unknown/sent なら同じ ID の recover --request-id を最大1回呼ぶ。送信 API を呼ばない。出力不明・中断直後もこの入口を案内する。
 
 |観測|台帳と review-run の動作|
 |---|---|
 |U1 の0で回答候補を確定|answered として回答と証拠を固定し D5〜7。dry_run_completed は拒否。|
 |3 接続、4 UI、5 選択、6 未確定、7 期限、8 提供側、10 コピー失敗、13 中断|20。unknown/sent は pending。元の run が正常に終了し、同じ予約・試行の not_sent と検証できた場合のみ未送信で閉じる。自動再試行なし。|
-|2 引数・記録なし、9 競合・送信歴、11 モデル不一致、12 記録異常、証拠不一致・消失・不正出力|20で保留。status による照合以外に進まず、競合・破損・11 は判断を戻す。処理中、正当な中断と送信済みの回収は上記規則。過去の not_sent や終了不明は閉じない。|
+|11 MODEL_MISMATCH|回答があれば成功時と同じパス・ハッシュ・文字数を検査し、原文とモデル判定（assessment、reason、observed_model、observed_thinking、notice を含む）を失敗記録に保存する。会話位置だけを進め、採用せず invalid で閉じる。終了20、model_mismatch、next_action=backup で待機を解き、呼び出し側が直ちに予備担当へ移る。Gemini は再試行しない。|
+|2 引数・記録なし、9 競合・送信歴、12 記録異常、証拠不一致・消失・不正出力|20で保留。status による照合以外に進まず、競合・破損は判断を戻す。処理中、正当な中断と送信済みの回収は上記規則。過去の not_sent や終了不明は閉じない。|
 |検査済みの未送信終端|会話位置を進めない。原因解消後に利用者が新しい回として preview から明示依頼できる。旧予約自体の再送は提供しない。|
 |U1 成功で回答は取得したが読取不足・回答形式・レビュー検査が不正|未取得で閉じ20。送信位置は進む。同じ回を再送せず、次回は新しい依頼として判断する。|
 

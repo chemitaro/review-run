@@ -574,6 +574,7 @@ def summary(cfg, series, row):
         phase=row["phase"],
         error=row.get("rejected") or row.get("reason", "recover_required"),
         detail=row.get("rejection_detail"),
+        **({"next_action": "backup"} if row.get("reason") == "model_mismatch" else {}),
         recoverable=series.state["pending"] is not None,
         state=str(series.path / "state.json"),
         failed_run=row.get("failed_run"),
@@ -602,6 +603,8 @@ def follow_up(row):
 def failed(cfg, series, row, reason, terminal=None):
     if row.get("queue_ticket") and terminal != "not_sent" and (row.get("rejected") or reason == "late"):
         row.update(late=True, sent="unknown", follow_up=follow_up(row))
+    if reason == "model_mismatch":
+        terminal = "invalid"
     row["reason"] = reason
     if terminal:
         row["phase"] = terminal
@@ -631,6 +634,7 @@ def observe(series, row, op):
         row["sent"] = "sent"
     if body and op != "status":
         row.update(phase="answered", answer=body, answer_hash=digest(body.encode()))
+    if row["phase"] == "answered" or obs.get("answer_body"):
         series.state["conversation"] = dict(id=row["confirmed"], turn=row["turn"])
         series.state["answered_sha"] = row["head"]
     series.save()
@@ -656,6 +660,7 @@ def route_attempts(row):
             model="neon",
             effort=None,
             mode=a["op"],
+            **({"model_report": a["model"]} if a.get("model") else {}),
             outcome="success" if a.get("code") == 0 else "failed",
             reason_code=a.get("reason", a.get("error")),
             cli_exit_code=a.get("cli_exit_code"),
@@ -1064,11 +1069,11 @@ def queued_result(queue, series, row, result):
             queue.event(original, "worktree_changed")
         row["logged_change"] = True
         series.save()
-    if series.state["pending"] and last.get("reason") in ("STALLED", "model_fallback") and last["op"] in ("run", "recover"):
+    if series.state["pending"] and last.get("reason") == "STALLED" and last["op"] in ("run", "recover"):
         # The transport has closed its tab. Keep the request recoverable, never resend.
-        queue.finish(key, path, last["reason"].lower())
+        queue.finish(key, path, "stalled")
     elif not series.state["pending"] and queue.status(key, path)["phase"] == "running":
-        queue.finish(key, path, row["phase"])
+        queue.finish(key, path, "model_mismatch" if row.get("reason") == "model_mismatch" else row["phase"])
     return rc, dict(info, ticket=key, gemini=queue.report(queue.status(key, path))["gemini"])
 
 
@@ -1142,7 +1147,7 @@ def recover_command(args):
             if "queue_ticket" in row:
                 queue = review_queue.Queue(row["home"])
                 item = queue.status(row["queue_ticket"], str(path))
-                if series.state["pending"] and item.get("outcome") in ("orphaned", "stalled", "model_fallback"):
+                if series.state["pending"] and item.get("outcome") in ("orphaned", "stalled"):
                     reserve_recovery(queue, series, row, item)
                 elif series.state["pending"] and item["phase"] != "running":
                     require(row["phase"] == "reserved" and not row["attempts"], "wrong_request", 20)

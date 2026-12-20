@@ -780,7 +780,6 @@ ERRORS = {
     11: "MODEL_MISMATCH",
     12: "JOURNAL_WRITE_FAILED TAB_CLOSE_FAILED INTERNAL_ERROR",
     13: "ABORTED",
-    14: "MODEL_FALLBACK",
 }
 SENT = {
     0: {"sent"},
@@ -791,7 +790,6 @@ SENT = {
     8: {"sent", "unknown"},
     10: {"sent"},
     11: {"sent"},
-    14: {"sent"},
 }
 
 
@@ -865,10 +863,14 @@ def inspect_result(row, op, rc, obj):
         evidence(
             model["requested"] == "neon"
             and model["selected"] in (None, "neon")
-            and (
-                (model["usage"] in (None, "unavailable") and model["observed"] is None)
-                or (model["usage"] == "matched" and isinstance(model["observed"], (str, type(None))))
-            )
+            and model["usage"] in (None, "matched", "mismatched", "unavailable")
+            and (model["usage"] != "mismatched" or code == 11)
+            and model.get("assessment", "unknown") in ("match", "mismatch", "unknown")
+            and (model.get("assessment") != "mismatch" or code == 11)
+            and model.get("reason") in (None, "model_line", "provider_fallback_notice", "thinking")
+            and "observed" in model
+            and all(model.get(k) is None or isinstance(model[k], str)
+                    for k in ("observed", "observed_model", "observed_thinking", "notice"))
         )
     run = obj["run"]
     evidence(isinstance(run, str) and re.fullmatch("[a-zA-Z0-9_.-]+", run) and run not in (".", ".."))
@@ -880,16 +882,13 @@ def inspect_result(row, op, rc, obj):
     evidence(sent != "not_sent" or ref is None)
     evidence(reason != "STALLED" or (sent == "sent" and ref is None))
     body = None
-    if code == 14:
-        evidence(obj["fallback"] is True)
-        reason = "model_fallback"
-        for key in ("fallback", "notice", "requested_model", "requested_thinking", "observed_model", "observed_thinking"):
-            observed[key] = obj.get(key)
-    if code in (0, 14):
+    if code == 11:
+        reason = "model_mismatch"
+    if code == 0 or (code == 11 and ref is not None):
         evidence(
             model
             and model["selected"] == "neon"
-            and model["usage"] in ("unavailable", "matched")
+            and model["usage"] is not None
             and ref
             and ref["via"] == "copy-button"
             and ref["out"] is None
@@ -898,8 +897,8 @@ def inspect_result(row, op, rc, obj):
         evidence(ref["path"] == str(path) and not any(p.is_symlink() for p in path.parents))
         body = verified(path, ref["sha256"]).decode()
         evidence(body.strip() and type(ref["chars"]) is int and ref["chars"] == len(body))
-        if code == 14:
-            observed["fallback_answer"] = body
+        if code == 11:
+            observed["answer_body"] = body
             body = None
     return dict(
         code=code,
