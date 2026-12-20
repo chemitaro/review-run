@@ -338,6 +338,19 @@ def test_google_transport(reservation):
         assert obs["answer"] == "日😀" and obs["replayed"] == (op == "recover")
 
 
+@pytest.mark.parametrize("usage,assessment,line", [
+    ("matched", "match", "Neon High"), ("unavailable", "unknown", "New Model")
+])
+def test_google_task_model_report(repo, cli, tmp_path, usage, assessment, line):
+    args, _ = ready(repo, cli, tmp_path)
+    (tmp_path / "control").write_text(json.dumps({
+        "model.usage": usage, "model.observed": line, "model.assessment": assessment,
+    }))
+    result = cli(*args)
+    assert result["usage"] == usage and result["observed"] == line
+    assert result["attempts"][-1]["model_report"]["assessment"] == assessment
+
+
 @pytest.mark.parametrize(
     "key,value",
     [
@@ -356,8 +369,12 @@ def test_google_transport(reservation):
         ("conv", "a/b"),
         ("model.requested", "other"),
         ("model.selected", None),
-        ("model.usage", "matched"),
-        ("model.observed", "neon"),
+        ("model.usage", "mismatched"),
+        ("model.usage", "unknown"),
+        ("model.assessment", "mismatch"),
+        ("model.assessment", "other"),
+        ("model.reason", "other"),
+        ("model.observed", 42),
         ("record", "/other"),
         ("run", ".."),
         ("answer.path", "/dev/null"),
@@ -415,6 +432,18 @@ def test_google_transport_failure(reservation, tmp_path, code, error, sent):
     for op in ("run", "status"):
         obs = invoke(reservation, op)
         assert obs["code"] == code and obs["sent"] == sent and obs["answer"] is None
+
+
+@pytest.mark.parametrize("key,value", [("answer.sha256", "0" * 64), ("answer.chars", 99)])
+def test_mismatch_checks_answer(reservation, tmp_path, key, value):
+    from review_run.backends.gemini_web import Stop, invoke
+
+    control = failure(11, "MODEL_MISMATCH", "sent")
+    del control["answer"]
+    control[key] = value
+    (tmp_path / "control").write_text(json.dumps(control))
+    with pytest.raises(Stop):
+        invoke(reservation, "run")
 
 
 def payload(cfg, m, fail=False):
@@ -1634,6 +1663,33 @@ def test_owner_lost_after_persist_before_launch_is_confirmed_unsent(repo, cli, t
             cli(*args)
     assert cli("recover", rc=20)["sent"] == "not_sent"
     assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("reason,usage", [
+    ("model_line", "mismatched"), ("provider_fallback_notice", "unavailable"), ("thinking", "mismatched")
+])
+def test_model_mismatch_hands_off_without_retry(repo, cli, tmp_path, reason, usage):
+    from review_run.review_queue import Queue, home
+
+    args, _ = ready(repo, cli, tmp_path)
+    body = (tmp_path / "body").read_text()
+    control = failure(11, "MODEL_MISMATCH", "sent")
+    del control["answer"]
+    model = dict(requested="neon", selected="neon", usage=usage, assessment="mismatch", reason=reason,
+                 observed="Helium High", observed_model="helium", observed_thinking="high", notice="Neon is busy")
+    control["model"] = model
+    (tmp_path / "control").write_text(json.dumps(control))
+    result = cli(*args, rc=20)
+    assert result["error"] == "model_mismatch" and result["next_action"] == "backup"
+    assert not result["recoverable"] and not result["validated"] and result["validated_count"] == 0
+    gate = Queue(home()).status(result["ticket"], str(repo.review_dir))
+    assert gate["phase"] == "done" and gate["outcome"] == "model_mismatch"
+    attempt = json.loads(Path(result["failed_run"]).read_text())["attempts"][-1]
+    assert attempt["answer_body"] == body and attempt["model_report"] == model
+    assert not (repo.review_dir / "latest.meta.json").exists()
+    assert json.loads(Path(result["state"]).read_text())["conversation"]["turn"] == 1
+    assert cli("recover", rc=20)["error"] == "model_mismatch"
+    assert [json.loads(line)[0] for line in (tmp_path / "calls").read_text().splitlines()] == ["run"]
 
 
 @pytest.mark.parametrize("hold", [False, True], ids=["normal", "hold_recovery"])

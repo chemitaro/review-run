@@ -72,6 +72,12 @@ review-run queue cancel --review-dir "$dir" --ticket "$ticket"
 - CLI 起動後は gate 終了や対象の変化があっても止めません。不明時は同じ系列の recover だけを行います。遅着は終了20で `late`、`follow_up`（P0/P1の0始まり添字と重大度）が系列の state.json と失敗記録に残ります。元の回答を確認して呼び出し元にIssue候補を報告し、ゲートを開き直しません。所有台帳 review-owners.json を編集・削除しません。処理中の所有者が終了しても年齢だけで引き継ぎません。
 - 観測は `review-run queue metrics --since 2026-12-16T00:00:00+09:00 --until 2026-12-16T14:54:00+09:00`。UTC時刻・匿名UUIDv4・事象だけの review-queue.jsonl を登録時刻で集計し、上限時刻は除外します。基準は42/55、取得までの秒数のP90（nearest rank）は約240秒、先着が待機中に別の予約が取得した回数は1。旧履歴の未送信は断念だけ、回答後無効は未記録です。新履歴の unsent は取消・期限切れ・死亡・stale・確定した未送信、invalid は回答後無効を含みます。`overtakes` は登録順と異なる取得の回数で、優先通過や未準備者より先の取得も含みます。履歴は所有権を証明しません。
 
+### Gemini のモデル不一致（0.8.5 以降）
+
+Task のモデル確認結果が `matched` または `unavailable` なら、通常の回答検査に進みます。review-run はモデル不一致を許可するオプションを渡しません。
+
+gemini-web-cli が終了11（`MODEL_MISMATCH`）を返すと、review-run は回答を採用せず、終了20、`error=model_mismatch`、`recoverable=false`、`next_action=backup` を返して枠を解放します。呼び出し側は Neon を待たず、再送もせず、review-execution の予備担当に直ちに切り替えてください。回答原文とモデル判定は `failed-runs/` の該当試行の `answer_body` と `model_report` で確認できます。
+
 ### ブラウザの共通予約（0.5.0 以降）
 
 対応する gemini-web-cli からは、Git 外の run、dry-run、ブラウザを使う recover も共通のキューに入ります。

@@ -863,8 +863,14 @@ def inspect_result(row, op, rc, obj):
         evidence(
             model["requested"] == "neon"
             and model["selected"] in (None, "neon")
-            and model["usage"] in (None, "unavailable")
-            and model["observed"] is None
+            and model["usage"] in (None, "matched", "mismatched", "unavailable")
+            and (model["usage"] != "mismatched" or code == 11)
+            and model.get("assessment", "unknown") in ("match", "mismatch", "unknown")
+            and (model.get("assessment") != "mismatch" or code == 11)
+            and model.get("reason") in (None, "model_line", "provider_fallback_notice", "thinking")
+            and "observed" in model
+            and all(model.get(k) is None or isinstance(model[k], str)
+                    for k in ("observed", "observed_model", "observed_thinking", "notice"))
         )
     run = obj["run"]
     evidence(isinstance(run, str) and re.fullmatch("[a-zA-Z0-9_.-]+", run) and run not in (".", ".."))
@@ -876,11 +882,13 @@ def inspect_result(row, op, rc, obj):
     evidence(sent != "not_sent" or ref is None)
     evidence(reason != "STALLED" or (sent == "sent" and ref is None))
     body = None
-    if not code:
+    if code == 11:
+        reason = "model_mismatch"
+    if code == 0 or (code == 11 and ref is not None):
         evidence(
             model
             and model["selected"] == "neon"
-            and model["usage"] == "unavailable"
+            and model["usage"] is not None
             and ref
             and ref["via"] == "copy-button"
             and ref["out"] is None
@@ -889,6 +897,9 @@ def inspect_result(row, op, rc, obj):
         evidence(ref["path"] == str(path) and not any(p.is_symlink() for p in path.parents))
         body = verified(path, ref["sha256"]).decode()
         evidence(body.strip() and type(ref["chars"]) is int and ref["chars"] == len(body))
+        if code == 11:
+            observed["answer_body"] = body
+            body = None
     return dict(
         code=code,
         reason=reason,

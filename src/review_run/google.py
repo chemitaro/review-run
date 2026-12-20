@@ -574,6 +574,7 @@ def summary(cfg, series, row):
         phase=row["phase"],
         error=row.get("rejected") or row.get("reason", "recover_required"),
         detail=row.get("rejection_detail"),
+        **({"next_action": "backup"} if row.get("reason") == "model_mismatch" else {}),
         recoverable=series.state["pending"] is not None,
         state=str(series.path / "state.json"),
         failed_run=row.get("failed_run"),
@@ -602,6 +603,8 @@ def follow_up(row):
 def failed(cfg, series, row, reason, terminal=None):
     if row.get("queue_ticket") and terminal != "not_sent" and (row.get("rejected") or reason == "late"):
         row.update(late=True, sent="unknown", follow_up=follow_up(row))
+    if reason == "model_mismatch":
+        terminal = "invalid"
     row["reason"] = reason
     if terminal:
         row["phase"] = terminal
@@ -631,6 +634,7 @@ def observe(series, row, op):
         row["sent"] = "sent"
     if body and op != "status":
         row.update(phase="answered", answer=body, answer_hash=digest(body.encode()))
+    if row["phase"] == "answered" or obs.get("answer_body"):
         series.state["conversation"] = dict(id=row["confirmed"], turn=row["turn"])
         series.state["answered_sha"] = row["head"]
     series.save()
@@ -656,6 +660,7 @@ def route_attempts(row):
             model="neon",
             effort=None,
             mode=a["op"],
+            **({"model_report": a["model"]} if a.get("model") else {}),
             outcome="success" if a.get("code") == 0 else "failed",
             reason_code=a.get("reason", a.get("error")),
             cli_exit_code=a.get("cli_exit_code"),
@@ -674,8 +679,8 @@ def metadata(cfg, row, code, proof, proof_hash):
         billing_tier="subscription",
         model="neon",
         effort=None,
-        usage="unavailable",
-        observed=None,
+        usage=row["attempts"][-1]["model"]["usage"],
+        observed=row["attempts"][-1]["model"]["observed"],
         fallback=False,
         fallback_reason=None,
         attempts=route_attempts(row),
@@ -1068,7 +1073,7 @@ def queued_result(queue, series, row, result):
         # The transport has closed its tab. Keep the request recoverable, never resend.
         queue.finish(key, path, "stalled")
     elif not series.state["pending"] and queue.status(key, path)["phase"] == "running":
-        queue.finish(key, path, row["phase"])
+        queue.finish(key, path, "model_mismatch" if row.get("reason") == "model_mismatch" else row["phase"])
     return rc, dict(info, ticket=key, gemini=queue.report(queue.status(key, path))["gemini"])
 
 
