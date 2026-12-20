@@ -710,12 +710,16 @@ def publish(cfg, series, row):
         key = row["queue_ticket"]
         item = queue.lookup(state, key, str(series.path))
         require(item["phase"] == "running" and item["request"] == row["req"], "wrong_request", 20)
-        if item.get("closed"):
-            row["rejected"] = "late"
-            raise Stop("late")
-        result = commit_result(cfg, series, row, code, obj, check)
-        queue.end(item, "committed")
-        return result
+        if not item.get("closed"):
+            if queue.clock() < item["deadline"]:
+                result = commit_result(cfg, series, row, code, obj, check)
+                queue.end(item, "committed")
+                return result
+            item["closed"] = "queue_timeout"
+            queue.event(item, "gate_closed")
+    # Queue.edit persists changes only on normal exit.
+    row["rejected"] = "late"
+    raise Stop("late")
 
 
 def commit_result(cfg, series, row, code, obj, check):
@@ -1087,7 +1091,7 @@ def reserve_recovery(queue, series, row, item):
     # obligation survive. Recover in the direct-use class and never reopen a gate.
     path = str(series.path)
     require(item["request"] == row["req"], "wrong_request", 20)
-    key = queue.register(path, row["head"], recovery=True)
+    key = queue.register(path, row["head"], recovery=True, original_deadline=item["deadline"])
     try:
         reason = item.get("closed", item["outcome"])
         acquired = queue.wait(key, path, recovery=(row["req"], reason))
