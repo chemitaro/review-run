@@ -338,6 +338,13 @@ def test_google_transport(reservation):
         assert obs["answer"] == "日😀" and obs["replayed"] == (op == "recover")
 
 
+def test_google_matched_task(repo, cli, tmp_path):
+    args, _ = ready(repo, cli, tmp_path)
+    (tmp_path / "control").write_text(json.dumps({"model.usage": "matched", "model.observed": "Neon"}))
+    result = cli(*args)
+    assert result["usage"] == "matched" and result["observed"] == "Neon"
+
+
 @pytest.mark.parametrize(
     "key,value",
     [
@@ -356,7 +363,8 @@ def test_google_transport(reservation):
         ("conv", "a/b"),
         ("model.requested", "other"),
         ("model.selected", None),
-        ("model.usage", "matched"),
+        ("model.usage", "mismatched"),
+        ("model.usage", "unknown"),
         ("model.observed", "neon"),
         ("record", "/other"),
         ("run", ".."),
@@ -1634,6 +1642,28 @@ def test_owner_lost_after_persist_before_launch_is_confirmed_unsent(repo, cli, t
             cli(*args)
     assert cli("recover", rc=20)["sent"] == "not_sent"
     assert not (tmp_path / "calls").exists()
+
+
+def test_model_fallback_keeps_marked_answer_without_publishing(repo, cli, tmp_path):
+    args, _ = ready(repo, cli, tmp_path)
+    marked = "注意：別のモデルで生成されました。\n" + (tmp_path / "body").read_text()
+    (tmp_path / "body").write_text(marked)
+    control = failure(14, "MODEL_FALLBACK", "sent")
+    del control["answer"]
+    control.update({"model.usage": "mismatched", "model.observed": "Helium High"})
+    control.update(fallback=True, notice="Neon is busy", requested_model="neon",
+                   requested_thinking="standard", observed_model="helium", observed_thinking="high")
+    (tmp_path / "control").write_text(json.dumps(control))
+    for command in (args, ["recover"]):
+        result = cli(*command, rc=20)
+        assert result["error"] == result["gemini"] == "model_fallback"
+        assert result["recoverable"] and not result["validated"]
+        attempt = json.loads(Path(result["failed_run"]).read_text())["attempts"][-1]
+        assert attempt["fallback_answer"] == marked
+        assert attempt["fallback"] and attempt["notice"] == "Neon is busy"
+        assert attempt["observed_model"] == "helium" and attempt["observed_thinking"] == "high"
+        assert not (repo.review_dir / "latest.meta.json").exists()
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
 
 
 @pytest.mark.parametrize("hold", [False, True], ids=["normal", "hold_recovery"])

@@ -674,8 +674,8 @@ def metadata(cfg, row, code, proof, proof_hash):
         billing_tier="subscription",
         model="neon",
         effort=None,
-        usage="unavailable",
-        observed=None,
+        usage=row["attempts"][-1]["model"]["usage"],
+        observed=row["attempts"][-1]["model"]["observed"],
         fallback=False,
         fallback_reason=None,
         attempts=route_attempts(row),
@@ -1064,9 +1064,9 @@ def queued_result(queue, series, row, result):
             queue.event(original, "worktree_changed")
         row["logged_change"] = True
         series.save()
-    if series.state["pending"] and last.get("reason") == "STALLED" and last["op"] in ("run", "recover"):
+    if series.state["pending"] and last.get("reason") in ("STALLED", "model_fallback") and last["op"] in ("run", "recover"):
         # The transport has closed its tab. Keep the request recoverable, never resend.
-        queue.finish(key, path, "stalled")
+        queue.finish(key, path, last["reason"].lower())
     elif not series.state["pending"] and queue.status(key, path)["phase"] == "running":
         queue.finish(key, path, row["phase"])
     return rc, dict(info, ticket=key, gemini=queue.report(queue.status(key, path))["gemini"])
@@ -1142,7 +1142,7 @@ def recover_command(args):
             if "queue_ticket" in row:
                 queue = review_queue.Queue(row["home"])
                 item = queue.status(row["queue_ticket"], str(path))
-                if series.state["pending"] and item.get("outcome") in ("orphaned", "stalled"):
+                if series.state["pending"] and item.get("outcome") in ("orphaned", "stalled", "model_fallback"):
                     reserve_recovery(queue, series, row, item)
                 elif series.state["pending"] and item["phase"] != "running":
                     require(row["phase"] == "reserved" and not row["attempts"], "wrong_request", 20)
