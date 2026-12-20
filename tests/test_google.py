@@ -1661,6 +1661,7 @@ def test_google_real_contract_orphan_recovery_keeps_original_request_and_gate(re
         parked = q.register("priority", "sha", kind="quality-gate")
         assert not q.claim(parked, "priority")
     recovered = cli("recover", rc=20)
+    assert q.status(recovered["ticket"], old)["deadline"] == q.status(ticket, old)["deadline"]
     if hold:
         assert q.status(parked, "priority")["phase"] == "waiting"
         assert not (repo.review_dir / "latest.meta.json").exists()
@@ -2958,3 +2959,78 @@ def test_fixed_reference_boundaries():
         check_sensitive(stem + prefix + quoted, True)
     for extra in (" password" + "='fake'", "\nDB_PASSWORD" + "=" + quoted, " ghp_" + "a" * 17):
         check_sensitive(stem + quoted + extra, True)
+
+
+@pytest.mark.parametrize("scenario", ["alone", "poll", "validation", "recover"])
+@pytest.mark.parametrize("fail", [False, True], ids=["pass", "p1"])
+@pytest.mark.parametrize("offset", [0, -0.25, 0.25])
+def test_google_real_contract_publish_deadline(repo, cli, tmp_path, monkeypatch, capsys, scenario, fail, offset):
+    from review_run import google, review_queue
+
+    now = review_queue.time.time()
+    deadline = now + 1800
+    monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800")
+    init = review_queue.Queue.__init__
+    monkeypatch.setattr(review_queue.Queue, "__init__", lambda self, path: init(self, path, clock=lambda: now))
+    args, _ = ready(repo, cli, tmp_path, fail=fail)
+    queue = review_queue.Queue(review_queue.home())
+    path = str(repo.review_dir)
+    if scenario == "recover":
+        control = tmp_path / "control"
+        control.write_text(json.dumps(failure(7, "DEADLINE_EXCEEDED", "sent")))
+        ticket = cli(*args, rc=20)["ticket"]
+        control.write_text("{}")
+        monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "3600")
+        args = ["recover"]
+        now = deadline + offset
+    elif scenario == "validation":
+        validate = google.validate
+
+        def validating(*args):
+            nonlocal now
+            result = validate(*args)
+            now = deadline + offset
+            return result
+
+        monkeypatch.setattr(google, "validate", validating)
+    else:
+        invoke = google.web.invoke
+
+        def answering(row, op):
+            nonlocal now
+            result = invoke(row, op)
+            if scenario == "poll":
+                now = deadline - 0.5
+                class BetweenPolls(Exception):
+                    pass
+
+                def pause(seconds):
+                    raise BetweenPolls
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(review_queue.time, "sleep", pause)
+                    with pytest.raises(BetweenPolls):
+                        queue.gate(row["queue_ticket"], path)
+            now = deadline + offset
+            return result
+
+        monkeypatch.setattr(google.web, "invoke", answering)
+
+    info = cli(*args, rc=20 if offset >= 0 else (10 if fail else 0))
+    if scenario == "recover":
+        assert info["ticket"] == ticket
+    if offset < 0:
+        assert info["validated"] and info["validated_count"] == 1
+        return
+    assert info["error"] == "late" and info["late"] and not info["validated"]
+    assert info["validated_count"] == 0
+    assert queue.status(info["ticket"], path)["closed"] == "queue_timeout"
+    assert queue.gate(info["ticket"], path)["gemini"] == "queue_timeout"
+    state = json.loads((repo.review_dir / "state.json").read_text())
+    assert state["latest"] is None and not (repo.review_dir / "latest.meta.json").exists()
+    assert state["rounds"][-1]["follow_up"] == ([{"index": 0, "severity": "P1"}] if fail else [])
+    assert snapshots(repo, capsys, "--ack-late", info["request_id"])["removed"] == 1
+    if scenario in ("alone", "poll"):
+        monkeypatch.setattr(google.web, "invoke", invoke)
+    next_args, _ = ready(repo, cli, tmp_path)
+    assert cli(*next_args)["validated_count"] == 1

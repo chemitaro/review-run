@@ -219,7 +219,7 @@ class Queue:
                 if exited(item.get("pid")):
                     self.end(item, "owner_died")
                     continue
-                if self.clock() >= item["deadline"]:
+                if self.clock() >= item.get("wait_deadline", item["deadline"]):
                     self.end(item, "queue_timeout")
             yield state
             after = json.dumps(state)
@@ -240,7 +240,7 @@ class Queue:
                 except OSError:
                     print("review queue: metrics unavailable", file=sys.stderr)
 
-    def register(self, series, head, *, kind=None, recovery=False, browser=None, pin=None):
+    def register(self, series, head, *, kind=None, recovery=False, browser=None, pin=None, original_deadline=None):
         key = str(uuid.uuid4())
         limit = int(os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800"))
         require(limit > 0, "invalid_queue_timeout")
@@ -256,6 +256,10 @@ class Queue:
                 start=now,
                 deadline=now + limit,
             )
+            if original_deadline is not None:
+                # Recovery may wait for a browser even after the verdict deadline.
+                item["wait_deadline"] = item["deadline"]
+                item["deadline"] = original_deadline
             if browser:
                 item.update(browser=browser, pid=os.getpid())
                 self.event(item, "browser_wait")
@@ -331,7 +335,7 @@ class Queue:
             if candidate is not item:
                 return False
             now = self.clock()
-            if now >= item["deadline"]:
+            if now >= item.get("wait_deadline", item["deadline"]):
                 self.end(item, "queue_timeout")
                 return False
             self.event(item, "acquired")

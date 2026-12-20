@@ -555,13 +555,14 @@ def test_hold_recovery_capacity_and_save_failure(tmp_path, monkeypatch):
     marker = tmp_path / "queue-hold"
     marker.touch()
     row = dict(head="sha", req="req")
-    item = dict(request="req", outcome="stalled", closed="queue_timeout")
+    item = dict(request="req", outcome="stalled", closed="queue_timeout", deadline=0)
 
     def fail():
         current = q.status(row["queue_ticket"], "s")
         assert current["phase"] == "running" and current["active"] == 1
         assert current["closed"] == "queue_timeout" and current["request"] == "req"
         assert current["launched"] == current["acquired_at"] == 3600
+        assert current["deadline"] == 0
         raise OSError("save")
 
     series = SimpleNamespace(path="s", save=fail)
