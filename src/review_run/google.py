@@ -833,11 +833,14 @@ def check_controls(cfg, fixed, no_note):
     comparisons = fixed.get("canonical_comparisons", {})
     if canonical or comparisons:
         catalog = web.Canonical.registered(root)
-        for comparison in comparisons.values():
-            require(catalog.head == comparison["head"], "catalog_changed", 20)
+        # Historical comparison bodies are pinned by check_comparisons.
+        # Only current inputs must still match the live catalog.
         for doc in canonical:
-            require(catalog.head == doc["canonical_head"], "catalog_changed", 20)
-            verify_control(catalog.document(doc["real_path"]), doc["sha256"], "catalog_changed")
+            path = catalog.document(doc["real_path"])
+            blob = web.read_git_blob(root, catalog.head, str(path.relative_to(catalog.root)))
+            require(blob and blob[0] == doc["git_blob"] and digest(blob[1]) == doc["sha256"],
+                    "catalog_changed", 20)
+            verify_control(path, doc["sha256"], "catalog_changed")
 
 
 def guard(cfg, series, row, *, recovering=False):
