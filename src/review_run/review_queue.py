@@ -194,6 +194,25 @@ class Queue:
                 "invalid_queue_hold", 20)
         return True
 
+    def human_check_pending(self):
+        for marker in self.home.glob("human-verification-*"):
+            suffix = marker.name.removeprefix("human-verification-")
+            if not suffix.isascii() or not suffix.isdecimal() or suffix.startswith("0"):
+                continue
+            try:
+                if not stat.S_ISREG(marker.lstat().st_mode):
+                    continue
+            except OSError:
+                continue
+            try:
+                os.kill(int(suffix), 0)
+            except PermissionError:
+                return True
+            except (OSError, OverflowError):
+                continue
+            return True
+        return False
+
     def control(self, action):
         marker = self.home / "queue-hold"
         with self.locked():
@@ -317,6 +336,8 @@ class Queue:
                     self.end(other, "orphaned")
             slots, start_limit, window, interval = limits(self.home)
             hold = self.held_back()
+            if self.human_check_pending():
+                return False
             if hold and not (item.get("recovery") and recovery):
                 return False
             active = occupied(state)
