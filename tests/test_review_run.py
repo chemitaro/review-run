@@ -1626,9 +1626,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.8.3"
+    assert capsys.readouterr().out.strip() == "review-run 0.8.4"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.8.3"
+    assert metadata["project"]["version"] == "0.8.4"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
