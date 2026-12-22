@@ -774,7 +774,7 @@ ERRORS = {
     5: "MODEL_UNAVAILABLE THINKING_UNAVAILABLE SOURCES_UNEXPECTED",
     6: "SUBMISSION_UNCONFIRMED RESEARCH_START_UNCONFIRMED RECOVER_AMBIGUOUS",
     7: "DEADLINE_EXCEEDED STALLED",
-    8: "PROVIDER_ERROR RATE_LIMITED USER_ACTION_REQUIRED",
+    8: "PROVIDER_ERROR RATE_LIMITED USER_ACTION_REQUIRED TOOL_PATH_UNAVAILABLE",
     9: "REQUEST_CONFLICT REQUEST_IN_PROGRESS REQUEST_SENT_BEFORE",
     10: "ANSWER_EXTRACTION_FAILED",
     11: "MODEL_MISMATCH",
@@ -819,9 +819,11 @@ def inspect_result(row, op, rc, obj):
             and (error["phase"] is None or isinstance(error["phase"], str))
         )
     )
+    if reason == "TOOL_PATH_UNAVAILABLE":
+        evidence(sent == "not_sent")
     evidence(
         sent in SENT.get(code, {"not_sent", "sent", "unknown"})
-        or (reason == "USER_ACTION_REQUIRED" and sent == "not_sent")
+        or (reason in ("USER_ACTION_REQUIRED", "TOOL_PATH_UNAVAILABLE") and sent == "not_sent")
     )
     if op == "status" and reason == "REQUEST_NOT_FOUND" and rc == 2 and "turn" not in obj:
         evidence(obj["req"] == row["req"] and conv is None and obj["answer"] is None)
@@ -903,6 +905,7 @@ def inspect_result(row, op, rc, obj):
     return dict(
         code=code,
         reason=reason,
+        **({"message": error["message"]} if sent == "not_sent" and code == 8 else {}),
         sent=sent,
         run=run,
         replayed=obj["replayed"],
