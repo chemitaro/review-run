@@ -563,6 +563,7 @@ def _invoke_anthropic(
     resume_session_id: str | None,
 ) -> InvokeResult:
     env = os.environ.copy()
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     home_dir: Path | None = None
     if candidate.billing_tier == "api_credit":
         home_dir = cfg.review_dir / ".review-home" / "anthropic"
@@ -653,6 +654,8 @@ def _invoke_openai(
         cfg.codex_cmd, "exec",
         "-m", candidate.model,
         "-c", f"model_reasoning_effort={candidate.effort}",
+        "-c", "memories.use_memories=false",
+        "-c", "memories.generate_memories=false",
         "-s", "read-only",
         "-C", str(cfg.repo_root),
     ]

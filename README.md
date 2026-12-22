@@ -1,6 +1,7 @@
 # review-run
 
 固定した仕様書を使う、ベンダー非依存の統合レビュー CLI（`spec` / `code` / `quality-gate`）。
+Codex と Claude Code の新規・再開レビューでは、両課金経路でローカルの自動メモリの読み込みと生成を無効にします。
 
 ## Gemini Web の専用経路
 

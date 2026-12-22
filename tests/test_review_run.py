@@ -38,6 +38,7 @@ rec = {{
     "prompt_full": prompt_in,
     "has_api_key": bool(os.environ.get("ANTHROPIC_API_KEY")),
     "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+    "disable_memory": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
     "bare": "--bare" in args,
     "resume": args[args.index("--resume") + 1] if "--resume" in args else None,
 }}
@@ -424,7 +425,14 @@ def test_api_backend_is_recorded_for_the_official_route(tmp_path, capsys, monkey
         assert data["backend"] == backend
         assert [(attempt["backend"], attempt["billing_tier"]) for attempt in data["attempts"]] == [(backend, tier)]
     calls = tmp_path / {"claude": "calls.jsonl", "codex": "codex.jsonl"}[backend]
-    assert json.loads(calls.read_text())["has_api_key"] is (tier == "api_credit")
+    call = json.loads(calls.read_text())
+    assert call["has_api_key"] is (tier == "api_credit")
+    if backend == "claude":
+        assert call["disable_memory"] == "1"
+    else:
+        assert call["args"][5:9] == [
+            "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false",
+        ]
 
 
 def test_missing_models_and_input_error_precede_unavailable_api(tmp_path, capsys, monkeypatch):
@@ -515,8 +523,10 @@ def test_codex_resume_command_and_isolated_output(tmp_path, capsys):
         json.loads(line)["args"]
         for line in (tmp_path / "codex.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert resumed[:11] == [
+    assert fresh[:-3] == resumed[:-5]
+    assert resumed[:-3] == [
         "exec", "-m", "test", "-c", "model_reasoning_effort=medium",
+        "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false",
         "-s", "read-only", "-C", str(tmp_path), "resume", "unlisted",
     ]
     assert resumed[-3] == fresh[-3] == "-o"
@@ -1626,9 +1636,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.8.6"
+    assert capsys.readouterr().out.strip() == "review-run 0.8.7"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.8.6"
+    assert metadata["project"]["version"] == "0.8.7"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
@@ -1763,6 +1773,7 @@ def test_end_to_end_flows() -> None:
             assert (wb_dir / "round-2.json").is_file()
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 2
+            assert calls[1]["disable_memory"] == "1"
             assert calls[1]["resume"] == "sess-anthropic-001", calls[1]
             assert "再レビュー指示" in calls[1]["prompt_head"], calls[1]["prompt_head"]
             meta2 = json.loads((wb_dir / "round-2.meta.json").read_text(encoding="utf-8"))
