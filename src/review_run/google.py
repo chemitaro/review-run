@@ -573,7 +573,7 @@ def summary(cfg, series, row):
         follow_up=row.get("follow_up", []),
         phase=row["phase"],
         error=row.get("rejected") or row.get("reason", "recover_required"),
-        detail=row.get("rejection_detail"),
+        detail=row.get("rejection_detail") or (row["attempts"][-1].get("message") if row.get("attempts") else None),
         **({"next_action": "backup"} if row.get("reason") == "model_mismatch" else {}),
         recoverable=series.state["pending"] is not None,
         state=str(series.path / "state.json"),

@@ -3124,3 +3124,16 @@ def test_google_real_contract_publish_deadline(repo, cli, tmp_path, monkeypatch,
         monkeypatch.setattr(google.web, "invoke", invoke)
     next_args, _ = ready(repo, cli, tmp_path)
     assert cli(*next_args)["validated_count"] == 1
+
+
+@pytest.mark.parametrize("reason", ["USER_ACTION_REQUIRED", "TOOL_PATH_UNAVAILABLE"])
+def test_dc_path_failure(repo, cli, tmp_path, reason):
+    args, _ = ready(repo, cli, tmp_path)
+    control = failure(8, reason, "not_sent")
+    message = "bridge timeout: gemini-web-cli dc check"
+    control["error"].update(message=message, phase="connecting")
+    (tmp_path / "control").write_text(json.dumps(control))
+    info = cli(*args, rc=20)
+    assert info["error"] == reason and info["sent"] == "not_sent"
+    assert not info["recoverable"] and info["detail"] == message
+    assert json.loads(Path(info["failed_run"]).read_text())["detail"] == message
