@@ -470,7 +470,41 @@ def browser_lease(queue, request, kind):
     return 0, dict(browser=1, released=True)
 
 
+def public_report(ticket):
+    """Read the last atomic snapshot without expiring leases or emitting diagnostics."""
+    unavailable = 20, {"error": "report_unavailable"}
+    reasons = (None, "cancelled", "queue_timeout", "owner_died", "orphaned", "stale",
+               "not_sent", "invalid", "committed", "model_mismatch", "stalled", "abandoned")
+    try:
+        if not ticket or str(uuid.UUID(ticket, version=4)) != ticket:
+            return unavailable
+        state = strict((home() / "review-owners.json").read_bytes())
+        item = state[ticket]
+        wait_id = item["id"]
+        if wait_id in state or str(uuid.UUID(wait_id, version=4)) != wait_id:
+            return unavailable
+        kind, phase = item.get("kind"), item["phase"]
+        if kind not in (None, "spec", "code", "quality-gate") or item.get("browser"):
+            return unavailable
+        if phase not in ("waiting", "held", "running", "done"):
+            return unavailable
+        outcome = item.get("outcome")
+        reason = item.get("closed", outcome)
+        if reason not in reasons or outcome not in reasons:
+            return unavailable
+        start, deadline = item["start"], item["deadline"]
+        if not all(type(t) in (float, int) and math.isfinite(t) for t in (start, deadline)):
+            return unavailable
+        return 0, dict(wait_id=wait_id, kind=kind, state=phase, reason=reason,
+                       outcome=outcome, start=start, deadline=deadline)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError):
+        return unavailable
+
+
 def command(args):
+    if args.action == "report":
+        return public_report(args.ticket)
+
     from types import SimpleNamespace
     from .backends.gemini_web import checked_review_dir, fingerprint
     from .contracts import resolve_contract_dir
