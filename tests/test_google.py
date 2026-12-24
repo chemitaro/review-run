@@ -3137,3 +3137,29 @@ def test_dc_path_failure(repo, cli, tmp_path, reason):
     assert info["error"] == reason and info["sent"] == "not_sent"
     assert not info["recoverable"] and info["detail"] == message
     assert json.loads(Path(info["failed_run"]).read_text())["detail"] == message
+
+
+@pytest.mark.parametrize("value", [
+    "$?", '"$?"', "$(printenv SAMPLE_VAR)",
+    '"$(dc exec -T sample printenv SAMPLE_VAR 2>/dev/null || true)"',
+    '"$(docker compose exec -T sample printenv SAMPLE_VAR)"',
+])
+def test_env_read(value):
+    check_sensitive("-    PASSWORD=" + value, False)
+
+
+@pytest.mark.parametrize("value", [
+    "sample-literal", '"sample-literal"', "${SAMPLE:-sample-literal}",
+    '"${SAMPLE:-sample-literal}"', "$?extra", '"$?extra"', "'$?'",
+    "$(echo sample-literal)", '"$(printf sample-literal)"',
+    "$(printenv SAMPLE <<<sample-literal)", "$(printenv SAMPLE)extra",
+    '"extra$(printenv SAMPLE)"', "$(printenv SAMPLE || echo sample-literal)",
+    "$(dc exec -T sample printenv SAMPLE 2>sample-literal)",
+])
+@pytest.mark.parametrize("prefix", ["", "-"])
+def test_env_literal(prefix, value):
+    check_sensitive(prefix + "PASSWORD=" + value, True)
+
+
+def test_shell_read_is_not_a_general_placeholder():
+    check_sensitive('password="$(printenv SAMPLE)"extra', True)

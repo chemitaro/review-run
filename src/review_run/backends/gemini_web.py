@@ -125,6 +125,12 @@ _NUMBER = re.compile(
 _FIXED_REFERENCE = '"file:〈専用ディレクトリ〉/client-key"'.encode()
 
 
+_SHELL_READ = re.compile(
+    rb'("?)(?:\$\?|\$\((?:(?:dc|docker compose) exec -T [a-zA-Z0-9_][a-zA-Z0-9_.-]* )?'
+    rb'printenv ' + _NAME + rb'(?: 2>/dev/null)?(?: \|\| true)?\))\1'
+)
+
+
 def _quoted_value(raw, opening):
     start = opening.end()
     quote = opening[1] or opening[2]
@@ -135,6 +141,11 @@ def _quoted_value(raw, opening):
         if raw.startswith(quote, pos):
             if pos + 1 - opening.start() == len(_FIXED_REFERENCE) and raw[opening.start():pos + 1] == _FIXED_REFERENCE:
                 return False
+            if _SHELL_READ.fullmatch(raw, opening.start(), pos + len(quote)):
+                # Only an env assignment already checked as a whole line above.
+                assignment = _ENV_ASSIGNMENT.match(raw, raw.rfind(b"\n", 0, opening.start()) + 1)
+                if assignment and assignment.end() == opening.start():
+                    return False
             return pos > start and not _PLACEHOLDER.fullmatch(raw, start, pos)
         if raw[pos] == 92:  # backslash
             pos += 1
@@ -166,7 +177,8 @@ def _sensitive_env(raw):
     for line in raw.splitlines():
         match = _ENV_ASSIGNMENT.match(line)
         if match and any(word in match[1] for word in _ENV_WORDS):
-            if line[match.end():].strip(b" \t") not in (b"", b"''", b'""'):
+            value = line[match.end():].rstrip(b" \t")
+            if not _SHELL_READ.fullmatch(value) and value.lstrip(b" \t") not in (b"", b"''", b'""'):
                 return True
     return False
 
