@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 from . import __version__
@@ -119,8 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
-    queue = sub.add_parser("queue", help="Hold or release new Gemini starts, inspect queue status, manage tickets or read metrics.")
-    queue.add_argument("action", choices=("hold", "release-hold", "register", "status", "gate", "cancel", "metrics", "browser"))
+    queue = sub.add_parser("queue", help="Hold or release new Gemini starts, inspect queue status, manage tickets, read metrics or use report --ticket for a shareable snapshot.")
+    queue.add_argument("action", choices=("hold", "release-hold", "register", "status", "gate", "cancel", "metrics", "browser", "report"))
     queue.add_argument("--request-id")
     queue.add_argument("--kind", choices=("task", "chat", "deep-research", "quality-gate", "spec", "code"))
     queue.add_argument("--repo")
@@ -380,6 +381,14 @@ def cmd_pin(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    # argparse echoes invalid values. Keep even malformed report requests private.
+    if argv[:2] == ["queue", "report"]:
+        options = argv[2:]
+        if not (options in (["-h"], ["--help"])
+                or len(options) == 1 and options[0].startswith("--ticket=")
+                or len(options) == 2 and options[0] == "--ticket" and not options[1].startswith("-")):
+            argv = argv[:2]
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.subcmd == "snapshot":
