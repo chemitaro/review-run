@@ -57,7 +57,7 @@ review-run が取得のたびに `$GEMINI_WEB_CLI_HOME/queue-limits.json` を読
 
 #### 報告に貼れる予約状態（0.8.8 以降）
 
-報告・PR・連絡には次のコマンドの標準出力だけを使います。登録、個別状態、ゲート、取消の応答には秘密の ticket が含まれるので、コマンドの実行履歴や制御用の応答を転記しません。
+報告・PR・連絡には次のコマンドの標準出力だけを使います。コマンドの実行履歴や制御用の応答は転記しません。
 
 ```sh
 review-run queue report --ticket "$ticket"
@@ -69,12 +69,14 @@ review-run queue report --ticket "$ticket"
 
 #### レビュー予約の例
 
-並行レビューでは通常担当を止めず、その起動と同時に次を実行します。準備・承認には両方とも `--queue-ticket "$ticket"` を追加します。登録時の ticket はローカルでだけ保管し、ログやPRに載せません。
+0.8.9 以降は、登録・個別状態・ゲート・取消・承認・回収の応答と、新しく作る manifest の `ticket` 欄にはローカルの予約 ID を使います。秘密値は本人所有の `$GEMINI_WEB_CLI_HOME/review-owners.json`（0600）に残り、同じ台帳を読める本人だけが ID で予約を操作できます。匿名の `id`（報告の `wait_id`）は操作に使えません。旧版で発行済みの秘密値も入力として受け付けます。旧版は新しい ID を読めないため、一連の操作に使う版をそろえてください。
+
+並行レビューでは通常担当の起動と同時に登録します。シェルの実行トレースを切り、登録結果の `ticket` をそのまま使います。準備・承認には両方とも `--queue-ticket "$ticket"` を追加します。
 
 ```sh
 dir=.workbench/spec-review/demo/gemini
-review-run queue register --kind spec --repo . --review-dir "$dir" --expected-sha "$(git rev-parse HEAD)"
-# 出力の ticket を使って別プロセスで preview、検査、承認を進める
+ticket=$(review-run queue register --kind spec --repo . --review-dir "$dir" --expected-sha "$(git rev-parse HEAD)" | jq -er '.ticket') || exit 1
+# 別プロセスで preview、検査、承認を進める
 review-run queue status --review-dir "$dir" --ticket "$ticket"
 # 追加担当のとき、通常担当がそろった時点で残り予算を待つ
 review-run queue gate --review-dir "$dir" --ticket "$ticket"

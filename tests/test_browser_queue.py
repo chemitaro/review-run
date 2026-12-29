@@ -226,7 +226,8 @@ def test_hold_control_ticket_and_arguments(tmp_path, monkeypatch, capsys):
         control(home, action)
         status = control(home, "status", *options, "--ticket", key)
         assert status["hold"] is (action == "hold")
-        assert status["ticket"] == key and status["phase"] == "waiting"
+        assert key not in json.dumps(status) and status["phase"] == "waiting"
+        assert q.status(status["ticket"], str(path))["id"] == status["id"]
     for args in (options, ["--ticket", key], ["--ticket", ""], ["--review-dir", ""],
                  [*options, "--ticket", ""]):
         control(home, "status", *args, rc=64)

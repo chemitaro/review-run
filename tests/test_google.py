@@ -1552,6 +1552,76 @@ def test_snapshot_pin_direct_approval_joins_fifo_and_rechecks_after_wait(repo, c
     assert rq.metrics(rq.home() / "review-queue.jsonl")["acquired"] == 2
 
 
+def test_queue_controls_pass_a_local_reference_without_printing_the_private_ticket(repo, capsys):
+    from review_run.cli import main
+    from review_run.review_queue import home
+
+    ledger = home() / "review-owners.json"
+    options = ["--repo", str(repo.repo_root), "--review-dir", str(repo.review_dir)]
+
+    def queue(action, *args, rc=0):
+        assert main(["queue", action, *args]) == rc
+        out, err = capsys.readouterr()
+        assert not any(key in out + err for key in json.loads(ledger.read_text()))
+        return json.loads(out)
+
+    result = queue("register", *options, "--kind", "spec", "--expected-sha", git(repo.repo_root, "rev-parse", "HEAD"))
+    assert ledger.stat().st_mode & 0o777 == 0o600
+    key, = json.loads(ledger.read_text())
+    ref = result["ticket"]
+    assert ref and ref != result["id"]
+    for value in (ref, key):
+        status = queue("status", *options, "--ticket", value)
+        assert status["ticket"] == ref and status["phase"] == "waiting"
+        report = queue("report", "--ticket", value)
+        assert report["wait_id"] == result["id"] and "ticket" not in report
+    assert queue("cancel", *options, "--ticket", result["id"], rc=20)["error"] == "wrong_series"
+    assert queue("cancel", *options, "--ticket", ref)["gemini"] == "cancelled"
+    assert queue("gate", *options, "--ticket", ref)["gemini"] == "cancelled"
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_google_keeps_ticket_out_of_preview_approval_and_recovery(repo, cli, tmp_path, registered):
+    from review_run.review_queue import Queue, home
+
+    queue = Queue(home())
+    series = str(repo.review_dir)
+    options = []
+    if registered:
+        # Old callers may pass an already-issued private key to both steps.
+        options = ["--queue-ticket", queue.register(series, git(repo.repo_root, "rev-parse", "HEAD"))]
+    args, manifest = ready(repo, cli, tmp_path, *options)
+    result = cli(*args)
+    recovered = cli("recover")
+    key, = json.loads((home() / "review-owners.json").read_text())
+    assert not any(key in json.dumps(value) for value in (manifest, result, recovered))
+    assert not any(key in path.read_text() for path in repo.review_dir.rglob("*.json"))
+    assert result["ticket"] == recovered["ticket"]
+    assert queue.gate(result["ticket"], series)["gemini"] == "committed"
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_local_ticket_needs_its_private_ledger_and_matching_series(repo, capsys, monkeypatch, tmp_path):
+    from review_run.cli import main
+    from review_run.review_queue import home
+
+    root = str(repo.repo_root)
+    args = ["--repo", root, "--review-dir", str(repo.review_dir)]
+    assert main(["queue", "register", *args, "--expected-sha", git(root, "rev-parse", "HEAD")]) == 0
+    ref = json.loads(capsys.readouterr().out)["ticket"]
+    ledger = home() / "review-owners.json"
+    original = ledger.read_bytes()
+    other = [*args[:-1], str(repo.review_dir.parent / "other" / "gemini")]
+    assert main(["queue", "cancel", *other, "--ticket", ref]) == 20
+    with monkeypatch.context() as mp:
+        mp.setenv("GEMINI_WEB_CLI_HOME", str(tmp_path / "another-home"))
+        assert main(["queue", "cancel", *args, "--ticket", ref]) == 20
+    ledger.chmod(0o644)
+    assert main(["queue", "cancel", *args, "--ticket", ref]) == 20
+    assert main(["queue", "report", "--ticket", ref]) == 20
+    assert bool(ledger.read_bytes() == original)
+
+
 def test_queue_ticket_gates_one_preview_and_cannot_be_replayed(repo, cli, tmp_path, capsys):
     from review_run.cli import main
 
@@ -2243,6 +2313,7 @@ def test_snapshot_metrics_stale_detail(repo, cli, tmp_path, canonical, source):
     {"control": repo.packet_path, "catalog": canonical, "note": note}[source].write_text("tampered")
     info = cli(*args, rc=20)
     assert info["gemini"] == "stale"
+    assert not any(ticket in text for text in (json.dumps(info), Path(info["failed_run"]).read_text()))
     assert json.loads(Path(info["failed_run"]).read_bytes())["detail"] == source + "_changed"
     assert metrics(home() / "review-queue.jsonl")["stale"] == 1
     assert not (tmp_path / "calls").exists()
