@@ -163,6 +163,32 @@ def registration_id(ticket, pin):
     return str(uuid.UUID(bytes=tag[:16], version=4))
 
 
+def ticket_ref(key):
+    """A local reservation ID, independent of the wait ID in the public log."""
+    if not key or key.startswith("local:"):
+        return key
+    return "local:" + hashlib.sha256(key.encode()).hexdigest()
+
+
+def ticket_key(state, value):
+    # Existing callers can still present the private key. New callers pass the
+    # ticket field unchanged and only the local owner ledger resolves it.
+    if not value or not value.startswith("local:"):
+        return value
+    return next((key for key in state if ticket_ref(key) == value), None)
+
+
+def read_ledger(path):
+    # Resolve local IDs only from the owner's private file, checked on the open descriptor.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe queue ledger")
+        return stream.read()
+
+
 class Queue:
     def __init__(self, directory, clock=time.time):
         self.home = Path(directory)
@@ -229,7 +255,13 @@ class Queue:
     def edit(self, *, blocking=True, only=None):
         path = self.home / "review-owners.json"
         with self.locked(blocking=blocking):
-            state = json.loads(path.read_bytes()) if path.exists() else {}
+            try:
+                state = json.loads(read_ledger(path))
+            except FileNotFoundError:
+                state = {}
+            if only is not None:
+                only = ticket_key(state, only)
+                require(only is not None, "wrong_series", 20)
             before = json.dumps(state)
             self.events = []
             for key, item in state.items():
@@ -292,11 +324,13 @@ class Queue:
 
     @staticmethod
     def lookup(state, key, series):
+        key = ticket_key(state, key)
         require(key in state and state[key]["series"] == series, "wrong_series", 20)
         return state[key]
 
     def bind_review(self, key, series, head, kind, *, pin=None):
         with self.edit() as state:
+            key = ticket_key(state, key)
             item = self.lookup(state, key, series)
             require(item["phase"] == "waiting", item.get("outcome", "not_waiting"), 20)
             if pin is not None:
@@ -476,9 +510,10 @@ def public_report(ticket):
     reasons = (None, "cancelled", "queue_timeout", "owner_died", "orphaned", "stale",
                "not_sent", "invalid", "committed", "model_mismatch", "stalled", "abandoned")
     try:
+        state = strict(read_ledger(home() / "review-owners.json"))
+        ticket = ticket_key(state, ticket)
         if not ticket or str(uuid.UUID(ticket, version=4)) != ticket:
             return unavailable
-        state = strict((home() / "review-owners.json").read_bytes())
         item = state[ticket]
         wait_id = item["id"]
         if wait_id in state or str(uuid.UUID(wait_id, version=4)) != wait_id:
@@ -549,7 +584,7 @@ def command(args):
             info = queue.report(item)
             if args.action == "status":
                 info["hold"] = item["hold"]
-        return 0, dict(info, ticket=key)
+        return 0, dict(info, ticket=ticket_ref(key))
     except Stop as exc:
         return exc.code, dict(error=str(exc))
     except (OSError, ValueError, KeyError, TypeError):

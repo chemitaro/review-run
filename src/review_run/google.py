@@ -320,7 +320,10 @@ def load_snapshot(cfg, state):
     manifest = snapshot.verify(parent, token)
     with snapshot.folder(parent, mode=0o700) as fd:
         index = strict(snapshot.get(fd, "index.json"))
-    require(index == dict(token=token, generation=digest(encode(state)), ticket=cfg.queue_ticket)
+    # A previously sealed preview may still be bound to the old, private key.
+    bound = manifest["candidate"]["ticket"]
+    require(bound in (cfg.queue_ticket, review_queue.ticket_ref(cfg.queue_ticket))
+            and index == dict(token=token, generation=digest(encode(state)), ticket=bound)
             and manifest["series"] == state["uuid"], "stale_preview", 20)
     fixed = manifest["fixed"]
     require(cfg.kind == fixed["kind"] and cfg.expected_sha in (None, fixed["tree"]["head"]),
@@ -406,7 +409,7 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
         previous=previous,
         generation=digest(encode(state)),
         arguments=cfg.google_arguments,
-        ticket=cfg.queue_ticket,
+        ticket=review_queue.ticket_ref(cfg.queue_ticket) if cfg.preview else manifest["candidate"]["ticket"],
         contract_dir=str(cfg.contract_dir),
         expected_sha=cfg.expected_sha,
         model="neon",
@@ -447,7 +450,7 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
         request_hash=web.request_hash(prompt, conv, turn),
     )
     if ticket:
-        row["queue_ticket"] = row["original_ticket"] = ticket
+        row["queue_ticket"] = row["original_ticket"] = review_queue.ticket_ref(ticket)
     state["rounds"].append(row)
     state["pending"] = n
     series.save()
@@ -1050,10 +1053,10 @@ def queued_approval(cfg, series):
             root.mkdir(exist_ok=True)
             failure = root / f"stale-{uuid.uuid4().hex}.json"
             write(failure, encode(dict(reason="stale", detail=info["error"], token=cfg.approve_input,
-                                       ticket=key, time=time.time(),
+                                       ticket=review_queue.ticket_ref(key), time=time.time(),
                                        **({"diagnostic": info["diagnostic"]} if "diagnostic" in info else {}))))
             info["failed_run"] = str(failure)
-        return rc, dict(info, ticket=key, gemini=result["gemini"])
+        return rc, dict(info, ticket=review_queue.ticket_ref(key), gemini=result["gemini"])
     return queued_result(queue, series, row, advance(cfg, series, start=True))
 
 
@@ -1074,7 +1077,7 @@ def queued_result(queue, series, row, result):
         queue.finish(key, path, "stalled")
     elif not series.state["pending"] and queue.status(key, path)["phase"] == "running":
         queue.finish(key, path, "model_mismatch" if row.get("reason") == "model_mismatch" else row["phase"])
-    return rc, dict(info, ticket=key, gemini=queue.report(queue.status(key, path))["gemini"])
+    return rc, dict(info, ticket=review_queue.ticket_ref(key), gemini=queue.report(queue.status(key, path))["gemini"])
 
 
 def execute(cfg):
@@ -1108,7 +1111,7 @@ def reserve_recovery(queue, series, row, item):
             queue.close(key, path, reason)
         else:
             require(acquired["phase"] == "running", "not_owner", 20)
-        row["queue_ticket"] = key
+        row["queue_ticket"] = review_queue.ticket_ref(key)
         series.save()
     except BaseException:
         if queue.status(key, path)["phase"] == "running":

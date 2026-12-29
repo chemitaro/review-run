@@ -624,7 +624,7 @@ def preview(cfg, data, candidate, *, owner=None, snapshots=None):
             require(queue.status(cfg.queue_ticket, str(cfg.review_dir))["phase"] == "waiting", "stale", 20)
     with snapshot.folder(parent, mode=0o700) as fd:
         snapshot.put(fd, "index.tmp", encode(dict(token=result["sha256"], generation=candidate.get("generation"),
-                                                  ticket=cfg.queue_ticket)))
+                                                  ticket=candidate.get("ticket"))))
         snapshot.move(fd, "index.tmp", "index.json")
     return result
 
