@@ -141,6 +141,8 @@ spec・code・quality-gate とも、成功した preview の HEAD が判定対�
 
 配布は識別行などを含め1組16 MiB、単一4 MiB、一覧256件、変更パス延べ512件までです。系列4組、共有ホーム32組、同時作成は全体で4件までです。1組20 MiB を確保し同一ボリュームに1 GiB を残します。snapshot_busy や snapshot_space なら list と gc で確認し、snapshot_limit なら対象範囲を見直します。snapshot_io なら書き込み先を確認します。未承認分は予約取消・失効、世代更新、または24時間で回収対象になります。確認中に失効した場合は再準備します。
 
+0.8.11 からは、本文が200,000文字を超える資料を行の境目で複数の写しに分け、一覧に `part`・`parts`・`start_line`（元の資料での開始行）を載せます。256件と16 MiB は分けた後の写しで数え、単一4 MiB は分ける前の資料で数えます。1行だけで200,000文字を超える資料は分けず、送信前に `snapshot_limit`（`diagnostic` の `check` は `line_length`）で止まります。
+
 ```sh
 review-run snapshot list
 review-run snapshot gc --repo . --review-dir "$review_dir"

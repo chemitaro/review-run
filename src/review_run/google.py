@@ -1,6 +1,7 @@
 """Google review series, distinct from the retrying provider loop."""
 
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -237,21 +238,23 @@ def canonical_evidence(row, *, save=False, discard=False):
     require(digest(encode(manifest)) == row["token"], "invalid_prior", 20)
     docs = manifest["fixed"]["bindings"]["spec_bindings"]
     bodies = {}
+    copies = web.source_copies(manifest["files"])
     for i, doc in enumerate(docs):
         if "canonical_head" not in doc:
             continue
-        entry = manifest["files"][i]
         name = f"canonical-{i}.txt"
         with snapshot.folder(directory(row).parent, mode=0o700) as fd:
             if save:
-                raw = verified(Path(entry["path"]), entry["sha256"])
-                body = raw.partition(b"\n")[2].rpartition(b"\n")[0]
+                body = b"".join(
+                    verified(Path(entry["path"]), entry["sha256"]).partition(b"\n")[2].rpartition(b"\n")[0]
+                    for entry in copies[i]
+                )
                 snapshot.put(fd, name, body)
                 os.fsync(fd)
             if discard and name not in os.listdir(fd):
                 continue
             body = snapshot.get(fd, name)
-            require(entry["source"] == doc["real_path"] and digest(body) == doc["sha256"], "invalid_prior", 20)
+            require(copies[i][0]["source"] == doc["real_path"] and digest(body) == doc["sha256"], "invalid_prior", 20)
             if discard:
                 os.unlink(name, dir_fd=fd)
                 os.fsync(fd)
@@ -291,6 +294,13 @@ def compare_canonical(cfg, state, data):
             label = f"canonical-round-{n}.json"
             require(label not in data.files, "ambiguous_patch", 20)
             raw = encode(dict(previous_round=n, changes=changes))
+            if len(raw.decode()) > web.COPY_CHARS:
+                # One JSON line cannot be split. List the document lines on separate lines.
+                for change in changes:
+                    for key in ("before", "after"):
+                        if change[key] is not None:
+                            change[key] = re.findall(r"[^\n]*\n|[^\n]+", change[key])
+                raw = json.dumps(dict(previous_round=n, changes=changes), ensure_ascii=False, indent=0).encode()
             data.files[label] = raw
             data.fixed.setdefault("canonical_comparisons", {})[label] = dict(
                 head=catalog.head, sha256=digest(raw)
@@ -647,8 +657,9 @@ def observe(series, row, op):
 def snapshot_bindings(row):
     bindings = row["manifest"]["fixed"]["bindings"]
     docs = [
-        dict(doc, delivery="snapshot", snapshot_path=entry["path"])
-        for doc, entry in zip(bindings["spec_bindings"], row["manifest"]["files"])
+        dict(doc, delivery="snapshot", snapshot_path=copies[0]["path"],
+             **({"snapshot_paths": [c["path"] for c in copies]} if len(copies) > 1 else {}))
+        for doc, copies in zip(bindings["spec_bindings"], web.source_copies(row["manifest"]["files"]))
     ]
     return dict(bindings, spec_bindings=docs)
 
