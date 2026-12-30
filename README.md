@@ -130,6 +130,8 @@ spec・code・quality-gate とも、成功した preview の HEAD が判定対�
 **入力拒否の診断（0.8.2）**　preview と承認時に `unsafe_input`、`unsafe_path`、`untracked_input` で止まったら、標準出力 JSON の `diagnostic` を確認してください。同じオブジェクトを標準エラーに1行の JSON で出し、既存の stale 失敗記録にも加えます。標準エラーに書けなくても拒否します。入力契約の不備やブラウザ障害は対象外です。
 
 - `check` は最初に失敗した検査です。`utf8`、`env_assignment`、`private_key`、`known_token`、`secret_assignment`、`nul`、`unsafe_path`、`untracked_input` のいずれかです。
+  試験ファイル（`tests`・`test`・`__tests__`・`e2e` 配下、または `test_*.py`・`*_test.py`・`conftest.py`・`*.test.*`・`*.spec.*`）では、引用符付きの `secret_assignment` は最初の文字列が16文字以上で英字と数字を両方含む場合に限ります。
+  環境変数、秘密鍵、既知のトークン、引用符のない値の検査は試験ファイルでも同じです。
 - `source` の `before` は変更前（削除を含む）、`after` は変更後です。ほかに `packet`、`campaign`、`document`（authority を含む）、`patch`、`note`、`copy`、`prompt`、名前の検査を示す `path` があります。
 - `path` はリポジトリまたは登録済みカタログからの相対パスか生成物名です。所在不明、危険な名前、ASCII 英数字と `._-` 以外を含む要素、英数字32文字以上の連続、全体が256文字を超える場合などは `[redacted]` になります。通常の名前にも非公開情報が含まれ得るので、保存する場合は標準出力・標準エラーとも非公開で扱ってください。
 

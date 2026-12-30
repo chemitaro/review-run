@@ -3234,3 +3234,50 @@ def test_env_literal(prefix, value):
 
 def test_shell_read_is_not_a_general_placeholder():
     check_sensitive('password="$(printenv SAMPLE)"extra', True)
+
+
+@pytest.mark.parametrize("source", ["before", "after"])
+@pytest.mark.parametrize("path", [
+    "tests/a", "lib/test/a", "__tests__/a", "e2e/a", "test_a.py", "a_test.py",
+    "conftest.py", "a.test.ts", "a.spec.js",
+])
+def test_fixture_paths(path, source):
+    from review_run.backends.gemini_web import text_only
+
+    for value in (b'"b" * 43', b"'fake'", b'"' + b"a" * 14 + b'1"',
+                  b'"' + b"a" * 20 + b'" + "1"', b'"' + b"1" * 20 + b'"'):
+        text_only(b"token = " + value, 20, path, source)
+
+
+@pytest.mark.parametrize("source", ["before", "after"])
+def test_fixture_guards(source):
+    from review_run.backends.gemini_web import Stop, text_only
+
+    def rejected(path, raw, check="secret_assignment"):
+        with pytest.raises(Stop) as caught:
+            text_only(raw, 20, path, source)
+        assert caught.value.code == 20
+        assert caught.value.diagnostic == dict(path=path or "[redacted]", source=source, check=check)
+
+    for path in ("", "src/a.py", "contest/a.py", "tests"):
+        rejected(path, b"token = " + b'"b" * 43')
+    path = "tests/a.py"
+    for quote in (b'"', b"'''", b'"""', b"`"):
+        for middle in (b"a", b"\n"):
+            rejected(path, b"password: str = " + quote + b"a" * 14 + middle + b"1" + quote)
+    rejected(path, b"secret = " + b"1-" + b"a" * 14)
+    rejected(path, b"ghp_" + b"a" * 17, "known_token")
+    rejected(path, b"-----BEGIN " + b"PRIVATE KEY-----", "private_key")
+    rejected(path, b"DB_PASSWORD" + b"=x", "env_assignment")
+
+
+def test_fixture_mixed_patch(repo, cli):
+    root = repo.repo_root
+    fixture = root / "test_sample.py"
+    for letter in ("a", "b"):
+        fixture.write_text("token = " + '"' + letter + '" * 43')
+        (root / "prod.py").write_text(letter)
+        git(root, "add", "test_sample.py", "prod.py")
+        git(root, "commit", "-qm", "change")
+    code_packet(repo)
+    cli("--preview")
