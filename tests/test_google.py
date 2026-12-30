@@ -1977,13 +1977,14 @@ def test_snapshot_input_sealed(repo, cli, kind):
 @pytest.mark.parametrize("delta", [-1, 0, 1])
 def test_snapshot_limit_file(repo, cli, delta):
     doc = repo.repo_root / "doc.md"
-    doc.write_bytes(b"a" * (4 * 1024**2 - 66 + delta))
+    body = (b"a" * 99 + b"\n") * 41942
+    doc.write_bytes(body + b"a" * (4 * 1024**2 - 66 + delta - len(body)))
     git(repo.repo_root, "commit", "-qam", "size")
     info = cli("--preview", rc=20 if delta > 0 else 0)
     if delta > 0:
-        assert info["error"] == "snapshot_limit"
+        assert info["error"] == "snapshot_limit" and "diagnostic" not in info
     else:
-        assert Path(info["files"][0]["path"]).stat().st_size == 4 * 1024**2 + delta
+        assert sum(Path(f["path"]).stat().st_size - 66 for f in info["files"]) + 66 == 4 * 1024**2 + delta
 
 
 def test_snapshot_limit_slots(repo, cli, tmp_path):
@@ -3281,3 +3282,171 @@ def test_fixture_mixed_patch(repo, cli):
         git(root, "commit", "-qm", "change")
     code_packet(repo)
     cli("--preview")
+
+
+def commit_doc(repo, text):
+    (repo.repo_root / "doc.md").write_bytes(text.encode())
+    git(repo.repo_root, "commit", "-qam", "long")
+
+
+def copied(entries):
+    return [Path(f["path"]).read_bytes().partition(b"\n")[2].rpartition(b"\n")[0].decode() for f in entries]
+
+
+def lines_of(size, char="a", newline="\n"):
+    row = char * (100 - len(newline)) + newline
+    return row * (size // 100) + char * (size % 100)
+
+
+@pytest.mark.parametrize("char", ["a", "日"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("size,parts", [(200_000, 1), (200_001, 2), (267_138, 2), (400_001, 3)])
+def test_split_copies(repo, cli, char, newline, size, parts):
+    text = lines_of(size, char, newline)
+    assert len(text) == size
+    commit_doc(repo, text)
+    entries = json.loads(Path(cli("--preview")["manifest"]).read_bytes())["files"]
+    bodies = copied(entries)
+    assert len(entries) == parts and "".join(bodies) == text
+    assert all(len(body) <= 200_000 for body in bodies)
+    assert {(f["source"], f["role"]) for f in entries} == {("doc.md", "spec")}
+    if parts == 1:
+        assert entries[0].keys() == {"id", "source", "role", "path", "sha256"}
+        return
+    assert all(body.endswith(newline) for body in bodies[:-1])
+    assert [f["id"] for f in entries] == list(range(parts))
+    assert [(f["part"], f["parts"]) for f in entries] == [(i + 1, parts) for i in range(parts)]
+    assert [f["start_line"] for f in entries] == [1 + 2000 * i for i in range(parts)]
+    marks = [line for f in entries for line in Path(f["path"]).read_text().split("\n")[::len(
+        Path(f["path"]).read_text().split("\n")) - 1]]
+    assert len(set(marks)) == 2 * parts and len({f["sha256"] for f in entries}) == parts
+
+
+def test_split_only_at_line_feeds(repo, cli):
+    # Other separators do not advance the source line number.
+    text = ("a\r\u2028\f" * 20 + "\n") * 3000
+    commit_doc(repo, text)
+    entries = cli("--preview")["files"]
+    bodies = copied(entries)
+    assert "".join(bodies) == text and len(bodies) == 2
+    assert entries[1]["start_line"] == bodies[0].count("\n") + 1
+
+
+def test_split_prompt(repo, cli):
+    commit_doc(repo, lines_of(267_138))
+    prompt = Path(cli("--preview")["prompt"]).read_text()
+    assert "part 順に続けて読み" in prompt and "start_line - 1 を足した" in prompt
+    assert '"part":2,"parts":2,"start_line":2001' in prompt
+
+
+@pytest.mark.parametrize("missing", [None, 0, 1, "error"])
+def test_split_read_incomplete(repo, cli, tmp_path, missing):
+    commit_doc(repo, lines_of(267_138))
+    preview = cli("--preview")
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()))
+    assert len(obj["reads"]) == 2
+    if missing == "error":
+        obj["read_errors"] = [dict(id=1, reason="timeout")]
+    elif missing is not None:
+        del obj["reads"][missing]
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=0 if missing is None else 20)
+    if missing is None:
+        binding = info["spec_bindings"][0]
+        assert binding["snapshot_path"] == preview["files"][0]["path"]
+        assert binding["snapshot_paths"] == [f["path"] for f in preview["files"]]
+    else:
+        assert info["error"] == "read_incomplete"
+
+
+def test_split_long_line_stops_before_sending(repo, cli, tmp_path):
+    commit_doc(repo, "a\n" + "b" * 200_000)
+    assert len(cli("--preview")["files"]) == 2
+    commit_doc(repo, "a\n" + "b" * 200_000 + "\n")
+    info = cli("--preview", rc=20)
+    assert info["error"] == "snapshot_limit"
+    assert info["diagnostic"] == dict(check="line_length", path="doc.md", source="copy")
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("name,shown", [
+    ("private name.md", "[redacted]"),
+    ("/private/main/spec-dock/.canonical/issue/design.md", "issue/design.md"),
+])
+def test_split_long_line_name(repo, name, shown):
+    from review_run.backends import gemini_web as web
+
+    data = web.collect(repo)
+    data.files[name] = b"b" * 200_001
+    with pytest.raises(web.Stop, match="snapshot_limit") as caught:
+        web.preview(repo, data, {"n": 1})
+    assert caught.value.diagnostic == dict(check="line_length", path=shown, source="copy")
+
+
+@pytest.mark.parametrize("extra", [254, 255])
+def test_split_counts_copies(repo, extra):
+    from review_run.backends import gemini_web as web
+
+    data = web.collect(repo)
+    data.files.clear()
+    data.files["doc.md"] = lines_of(200_001).encode()
+    data.files.update((f"f{i}", b"x") for i in range(extra))
+    if extra == 254:
+        assert len(web.preview(repo, data, {"n": 1})["files"]) == 256
+    else:
+        with pytest.raises(web.Stop, match="snapshot_limit"):
+            web.preview(repo, data, {"n": 1})
+
+
+def test_split_checks_secrets_before_splitting(repo):
+    from review_run.backends import gemini_web as web
+
+    head = lines_of(199_989) + "\npassword =\n"
+    assert len(head) == 200_001
+    head = head[1:]
+    raw = (head + '"synthetic-value-1"\n').encode()
+    # Neither half is rejected alone: the assignment crosses the boundary.
+    assert not web._sensitive(raw[:200_000]) and not web._sensitive(raw[200_000:])
+    data = web.collect(repo)
+    data.files["doc.md"] = raw
+    with pytest.raises(web.Stop, match="unsafe_input") as caught:
+        web.preview(repo, data, {"n": 1})
+    assert caught.value.diagnostic == dict(check="secret_assignment", path="read-0.txt", source="copy")
+
+
+def test_split_canonical_and_older_manifest(repo, cli, canonical, tmp_path):
+    from review_run.backends.gemini_web import digest, encode
+    from review_run.google import canonical_evidence, snapshot_bindings
+
+    # Splitting the first document must not shift the documents after it.
+    commit_doc(repo, lines_of(267_138))
+    text = lines_of(300_000, "日")
+    canonical.write_text(text)
+    git(canonical.parent, "commit", "-qam", "long")
+    pin_canonical(repo, canonical)
+    args, manifest = ready(repo, cli, tmp_path)
+    entries = manifest["files"]
+    assert [f["role"] for f in entries] == ["spec"] * 2 + ["requirement"] * 2
+    cli(*args)
+    assert (Path(manifest["prompt"]).parent.parent / "canonical-1.txt").read_text() == text
+    state = json.loads((repo.review_dir / "state.json").read_bytes())
+    assert snapshot_bindings(state["rounds"][0])["spec_bindings"][1]["snapshot_path"] == entries[2]["path"]
+
+    # A manifest from an older version has long, unsplit copies and no part fields.
+    row = state["rounds"][0]
+    old = row["manifest"]
+    old["files"] = [{k: v for k, v in f.items() if k not in ("part", "parts", "start_line")}
+                    for f in (entries[0], entries[2])]
+    row["token"] = digest(encode(old))
+    assert canonical_evidence(row) == {str(canonical): text.encode()}
+    assert [b["snapshot_path"] for b in snapshot_bindings(row)["spec_bindings"]] == [
+        entries[0]["path"], entries[2]["path"]]
+
+    # The next round compares against the joined text of the previous one.
+    canonical.write_text("short\n")
+    git(canonical.parent, "commit", "-qam", "short")
+    pin_canonical(repo, canonical)
+    entries = [f for f in cli("--preview")["files"] if f["source"] == "canonical-round-1.json"]
+    assert len(entries) == 2
+    change = json.loads("".join(copied(entries)))["changes"][0]
+    assert "".join(change["before"]) == text and change["after"] == ["short\n"]
