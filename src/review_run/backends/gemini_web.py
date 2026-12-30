@@ -9,7 +9,7 @@ import secrets
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from hashlib import sha256
 from pathlib import Path
@@ -131,13 +131,21 @@ _SHELL_READ = re.compile(
 )
 
 
-def _quoted_value(raw, opening):
+def _test_path(path):
+    *directories, name = path.split("/")
+    return any(part in {"tests", "test", "__tests__", "e2e"} for part in directories) or any(
+        fnmatchcase(name, pattern)
+        for pattern in ("test_*.py", "*_test.py", "conftest.py", "*.test.*", "*.spec.*")
+    )
+
+
+def _quoted_value(raw, opening, test_file):
     start = opening.end()
     quote = opening[1] or opening[2]
     # Another opening of this form after a key cannot be escaped, so it
     # closes this scan at the latest. Each of the five forms scans linearly.
     pos = start
-    while pos < len(raw) and raw[pos] not in b"\r\n":
+    while pos < len(raw) and (test_file or raw[pos] not in b"\r\n"):
         if raw.startswith(quote, pos):
             if pos + 1 - opening.start() == len(_FIXED_REFERENCE) and raw[opening.start():pos + 1] == _FIXED_REFERENCE:
                 return False
@@ -146,19 +154,24 @@ def _quoted_value(raw, opening):
                 assignment = _ENV_ASSIGNMENT.match(raw, raw.rfind(b"\n", 0, opening.start()) + 1)
                 if assignment and assignment.end() == opening.start():
                     return False
+            if test_file:
+                value = raw[start:pos]
+                if not (len(value.decode()) >= 16 and re.search(rb"[a-zA-Z]", value)
+                        and re.search(rb"[0-9]", value)):
+                    return False
             return pos > start and not _PLACEHOLDER.fullmatch(raw, start, pos)
         if raw[pos] == 92:  # backslash
             pos += 1
-            if pos == len(raw) or raw[pos] in b"\r\n":
+            if pos == len(raw) or (not test_file and raw[pos] in b"\r\n"):
                 return False
         pos += 1
     return False
 
 
-def _secret_value(raw, start):
+def _secret_value(raw, start, test_file):
     opening = _OPEN.match(raw, start)
     if opening:
-        return _quoted_value(raw, opening)
+        return _quoted_value(raw, opening, test_file)
     token = _BARE.match(raw, start)
     if not token:
         return False
@@ -196,18 +209,28 @@ def _check_env_values(obj, path, source):
                 raise Stop("unsafe_input", 20, diagnostic_for("env_assignment", path, source))
 
 
-def _sensitive_check(raw):
+def _sensitive_check(raw, path="", patch_paths=()):
     if _sensitive_env(raw):
         return "env_assignment"
     if _PRIVATE_KEY.search(raw):
         return "private_key"
     if _KNOWN_TOKEN.search(raw):
         return "known_token"
+    # Both Git diff calls use the same ordering. Keep the strict default
+    # if the patch cannot be mapped to the name-status entries.
+    sections = []
+    if patch_paths:
+        starts = [m.start() for m in re.finditer(rb"(?m)^diff --git ", raw)]
+        if len(starts) == len(patch_paths):
+            sections = list(zip(starts, patch_paths))[::-1]
+    test_file = _test_path(path)
     for key in _ASSIGNMENT.finditer(raw):
-        if _secret_value(raw, key.end()):
+        while sections and sections[-1][0] <= key.start():
+            test_file = _test_path(sections.pop()[1])
+        if _secret_value(raw, key.end(), test_file):
             return "secret_assignment"
         if key[1] == b":" and (typed := _TYPED.match(raw, key.end())):
-            if _secret_value(raw, typed.end()):
+            if _secret_value(raw, typed.end(), test_file):
                 return "secret_assignment"
     return None
 
@@ -227,12 +250,12 @@ def diagnostic_for(check, path="", source="path"):
     return dict(check=check, path=path, source=source)
 
 
-def text_only(raw, code, path="", source="path"):
+def text_only(raw, code, path="", source="path", original_path=None, patch_paths=()):
     try:
         raw.decode("utf-8")
     except UnicodeError:
         raise Stop("unsafe_input", code, diagnostic_for("utf8", path, source)) from None
-    if check := _sensitive_check(raw):
+    if check := _sensitive_check(raw, original_path or path, patch_paths):
         raise Stop("unsafe_input", 20, diagnostic_for(check, path, source))
     if b"\0" in raw:
         raise Stop("unsafe_input", code, diagnostic_for("nul", path, source))
@@ -392,6 +415,7 @@ class Inputs:
     fixed: dict
     files: dict[str, bytes]
     instructions: str
+    patch_paths: dict[str, list[str]] = field(default_factory=dict)
 
 
 def check_size(files):
@@ -484,6 +508,7 @@ def collect(cfg, previous=()):
     require(all(obj.get(k, v) == v for k, v in actual.items()), "binding_mismatch", 20)
     docs, files, catalog = collect_documents(cfg, refs, head)
     target = {k: digest(v) for k, v in files.items()}
+    patch_paths = {}
     ranges = []
     patches = set()
     changed_names = set()
@@ -523,7 +548,8 @@ def collect(cfg, previous=()):
         label = f"diff-{i}.patch" if i else "diff.patch"
         require(label not in files and label not in changed_names, "ambiguous_patch", 20)
         files[label] = git(root, *flags, start, head, "--") if names else b"Empty diff\n"
-        text_only(files[label], 20, label, "patch")
+        patch_paths[label] = names
+        text_only(files[label], 20, label, "patch", None, names)
         require(not re.search(rb"^Binary files .* differ$", files[label], re.M), "unsafe_change", 20)
         check_size(files)
         patches.add(label)
@@ -598,7 +624,7 @@ def collect(cfg, previous=()):
             + str(catalog.root) + "。原本は開かず一覧の写しだけを読む。"
         )
         fixed["instructions"] = digest(instructions.encode())
-    return Inputs(source, fixed, files, instructions)
+    return Inputs(source, fixed, files, instructions, patch_paths)
 
 
 def write(path, raw):
@@ -649,7 +675,7 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
         path = directory / f"read-{i}.txt"
         first, last = secrets.token_hex(16), secrets.token_hex(16)
         body = first.encode() + b"\n" + raw + b"\n" + last.encode()
-        text_only(raw, 20, path.name, "copy")
+        text_only(raw, 20, path.name, "copy", name, data.patch_paths.get(name, ()))
         emit(path.name, body)
         entries.append(dict(id=i, source=name, role="change", path=str(path), sha256=digest(body)))
     bindings = data.fixed["bindings"]["spec_bindings"]
