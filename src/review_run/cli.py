@@ -179,7 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
         const="latest",
         default=None,
         metavar="SESSION_ID",
-        help="Continue a previous reviewer session: bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. Omit for a fresh session (default).",
+        help="Bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. For a digest-rejected session, bare resume starts fresh and an explicit ID returns 64. Omit for a fresh session (default).",
     )
     sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject the prior P0/P1 findings from latest.meta.json and the author's response note. quality-gate passes the prior obligations on every route regardless of this flag.")
     for flag, action in REMOVED_RUN_OPTIONS.items():

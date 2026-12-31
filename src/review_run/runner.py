@@ -851,6 +851,16 @@ def _invoke_pi(
     return InvokeResult(payload=payload, session_id=run.session_id, usage=run.usage, home_dir=str(home), cli_exit_code=0)
 
 
+def session_was_rejected(review_dir: Path, session_id: str) -> bool:
+    for path in (review_dir / "failed-runs").glob("*.json"):
+        record = load_meta(path)
+        if record.get("reason_code") == "worktree_changed" and session_id in (
+            record.get("session_id"), record.get("resumed_session_id"),
+        ):
+            return True
+    return False
+
+
 def find_session_meta(review_dir: Path, session_id: str, latest: dict[str, Any] | None = None) -> dict[str, Any]:
     def round_number(path: Path) -> int:
         match = re.fullmatch(r"round-(\d+)\.meta\.json", path.name)
@@ -905,7 +915,8 @@ def resolve_resume(
     if cfg.resume_target == "latest":
         if route == previous_route:
             session_id = prev_meta.get("session_id")
-            return str(session_id) if session_id else None
+            if session_id and not session_was_rejected(cfg.review_dir, str(session_id)):
+                return str(session_id)
         return None
     if explicit_owner is None or route == previous_route:
         return cfg.resume_target
@@ -1060,6 +1071,8 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
     prev_meta = latest_meta
     explicit_owner = None
     if cfg.resume_target and cfg.resume_target != "latest":
+        if session_was_rejected(cfg.review_dir, cfg.resume_target):
+            return 64, {"ok": False, "error": "resume session was rejected after a worktree change; omit the ID"}
         session_meta = find_session_meta(
             cfg.review_dir, cfg.resume_target, (strict_latest or {}) if quality_gate else None,
         )
@@ -1302,6 +1315,7 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
         meta_record["requested_output_path"] = meta_record.pop("output_path")
         failed_run_path = save_failed_run(cfg.review_dir, {
             **meta_record, "error": error, "reason_code": "worktree_changed",
+            "resumed_session_id": resume_sid if resumed_used else None,
         })
         check_path = output_path.with_suffix(".check.json")
         try:
