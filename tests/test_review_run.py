@@ -839,14 +839,7 @@ def test_latest_named_output_outside_review_dir_is_allowed(tmp_path, capsys):
     assert (tmp_path / "calls.jsonl").is_file()
 
 
-def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
-    contract_dir = make_fake_contracts(tmp_path)
-    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
-    assert run_mock_review(tmp_path, *args) == 0
-    result = json.loads(capsys.readouterr().out)
-    latest_path = Path(result["meta_path"]).with_name("latest.meta.json")
-    original = latest_path.read_bytes()
-
+def change_digest_once(contract_dir):
     digest_script = contract_dir / "worktree-digest.py"
     digest_script.write_text(
         "from pathlib import Path\n"
@@ -855,9 +848,48 @@ def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
         "marker.touch()\n",
         encoding="utf-8",
     )
-    assert run_mock_review(tmp_path, *args, "--no-validate") == 20
-    assert "digest changed" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("mode", ["auto", "explicit", "no-validate"])
+def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys, mode):
+    contract_dir = make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    assert run_mock_review(tmp_path, *args) == 0
+    result = json.loads(capsys.readouterr().out)
+    latest_path = Path(result["meta_path"]).with_name("latest.meta.json")
+    original = latest_path.read_bytes()
+    output = latest_path.with_name("round-2.json")
+    extra = []
+    if mode == "explicit":
+        output = tmp_path / "custom.json"
+        extra = ["--output", str(output)]
+    elif mode == "no-validate":
+        extra = ["--no-validate"]
+
+    change_digest_once(contract_dir)
+    assert run_mock_review(tmp_path, *args, *extra) == 20
+    rejected = json.loads(capsys.readouterr().out)
+    assert "digest changed" in rejected["error"]
     assert latest_path.read_bytes() == original
+    assert not output.exists()
+    assert not output.with_suffix(".meta.json").exists()
+    failed = Path(rejected["failed_run_path"])
+    assert failed.parent == latest_path.parent / "failed-runs"
+    record = json.loads(failed.read_bytes())
+    assert record["error"] == rejected["error"]
+    assert record["session_id"] == "sess-anthropic-001"
+    assert "verdict" not in record
+    check = output.with_suffix(".check.json")
+    assert check.is_file()
+    assert Path(rejected["check_path"]) == check
+    diagnostic = json.loads(check.read_bytes())
+    assert diagnostic["valid"] is False
+    assert diagnostic["errors"] == [rejected["error"]]
+    assert diagnostic["status"] is None
+    assert run_mock_review(tmp_path, *args) == 0
+    retry = json.loads(capsys.readouterr().out)
+    assert retry["round"] == (2 if mode == "explicit" else 3)
+    assert json.loads(check.read_bytes()) == diagnostic
 
 
 def test_fresh_handoff_includes_only_prior_p0_p1_across_review_kinds(tmp_path, capsys):

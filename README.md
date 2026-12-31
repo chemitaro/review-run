@@ -244,6 +244,7 @@ review-run recover --repo . --review-dir "$review_dir" --abandon "$request_id" -
    - `.workbench` が存在しない場合は自己無視 `.gitignore` (`*`) 付きで安全に自動作成し、`git status` を汚しません。異常なパスは確実に弾きます。
 4. **JSON 正本出力 ＋ `validate-review.py` 自動検証**
    - 結果 `round-<n>.json`、メタデータ `round-<n>.meta.json`、検証結果 `round-<n>.check.json` を生成します。たとえば `--output result.json` の場合は `result.json`、`result.meta.json`、`result.check.json` です。`--no-validate` のときは検証結果を作りません。
+   - Claude・Codex・Pi の実行中に作業ツリーの digest が変わると、終了20で回答を退けます。結果と meta は出力せず、`latest.meta.json` は更新しません。`--no-validate` の場合も却下理由を `.check.json` の `errors` に記録します（`valid: false`）。自動採番では次の番号に進みます。標準出力の `failed_run_path` は `failed-runs/` 内の実行記録を指します。
    - Anthropic には、契約 schema のコピーから最上位の `$schema`・`$id` と各階層の条件キーワードを除き、必要な型を補ったものを渡します。結果の合否は `validate-review.py` が元の契約で判定します。変換できない schema はレビュアーを起動する前に exit 64 になります。
 
 ## 仕様書の入力
