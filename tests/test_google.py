@@ -526,6 +526,49 @@ def test_google_answer(repo, fake):
 
 
 @pytest.mark.parametrize("kind", ["spec", "code"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_google_real_contract_missing_score(repo, cli, tmp_path, kind, fail):
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    preview = cli("--preview")
+    assert "result に overall_confidence_score（0から1の数値）" in Path(preview["prompt"]).read_text()
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_text()), fail)
+    del obj["result"]["overall_confidence_score"]
+    (tmp_path / "body").write_text(fence(obj))
+    rc = 10 if fail else 0
+    info = cli("--approve-input", preview["sha256"], rc=rc)
+    assert info["validated"] is True and info["validation_exit_code"] == rc
+    assert [w["code"] for w in info["warnings"]] == ["missing_overall_confidence_score"]
+    assert json.loads(Path(info["output_path"]).read_text()) == obj["result"]
+    for path in (info["meta_path"], info["check_path"], repo.review_dir / "latest.meta.json"):
+        assert json.loads(Path(path).read_text())["warnings"] == info["warnings"]
+    assert cli("recover", rc=rc)["warnings"] == info["warnings"]
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_google_answer_missing_score_only(repo, fake, kind):
+    from review_run.google import Stop, validate
+
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    row = reserve(repo, fake)
+    obj = payload(repo, row["manifest"], True)
+    assert "warnings" not in validate(repo, row, fence(obj))[2]
+    result = obj["result"]
+    bare = {k: v for k, v in result.items() if k != "overall_confidence_score"}
+    bad = [{k: v for k, v in r.items() if k != key} for r in (result, bare) for key in bare]
+    bad += [dict(result, overall_confidence_score=v) for v in (None, "1", 2, True)]
+    bad += [dict(bare, extra=1), dict(bare, review_status="pass"), dict(bare, reviewed_sha="1" * 40)]
+    finding = {k: v for k, v in result["findings"][0].items() if k != "confidence_score"}
+    bad.append(dict(bare, findings=[finding]))
+    for value in bad:
+        with pytest.raises(Stop):
+            validate(repo, row, fence(dict(obj, result=value)))
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
 def test_google_answer_dispositions(repo, fake, kind):
     from review_run.google import Stop, validate
 

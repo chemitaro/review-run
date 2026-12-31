@@ -203,6 +203,12 @@ spec の再審査では再固定し、前回の検証済み回と直近の回答
 
 最終回答の証拠に不足が残れば終了20（read_incomplete）です。確定後の recover は結果を再表示するだけです。同じ会話で再確認する場合は、残りの質問枠があるときに限り、上記の --resume で再度 preview・承認し、次の turn で全資料を確認します。
 
+### 全体の確信度の欠落（0.8.12 以降）
+
+spec と code で Gemini の回答に `overall_confidence_score` だけがないときは、結果を捨てません。この値は合否に使わないため、他の項目をすべて契約どおりに検査し、判定に応じて終了0または10にします。結果の JSON には値を補わず欠けたまま残し、meta と check と標準出力の `warnings` に `missing_overall_confidence_score` を記録します。`null` や範囲外の値、他の項目の欠落は、これまでどおり終了20（validation_failed）です。
+
+契約の `validate-review.py` も、この項目だけの欠落を警告として扱います。対応前の古い契約の写しでは終了20になります。
+
 ### 中断と復帰
 
 ```sh

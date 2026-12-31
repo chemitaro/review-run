@@ -468,6 +468,14 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
     return row
 
 
+# No verdict depends on this score, so its absence alone must not discard a whole review.
+OPTIONAL_SCORE = "overall_confidence_score"
+MISSING_SCORE = dict(
+    code="missing_overall_confidence_score",
+    message="Gemini omitted overall_confidence_score. The result is published without it; everything else is valid.",
+)
+
+
 def validate(cfg, row, answer):
     try:
         match = re.fullmatch(r"```json\r?\n(.*?)\r?\n```", answer.strip(), re.S)
@@ -495,7 +503,9 @@ def validate(cfg, row, answer):
             snapshots[name] = directory / name
         with tempfile.TemporaryDirectory(dir=cfg.review_dir) as tmp:
             path = Path(tmp) / "result.json"
-            write(path, encode(result))
+            missing_score = cfg.kind in ("spec", "code") and OPTIONAL_SCORE not in result
+            # The contract requires the score. The stand-in reaches only this temporary file, never the outputs.
+            write(path, encode(dict(result, **{OPTIONAL_SCORE: 0}) if missing_score else result))
             code, _, raw = run_validate_review(
                 cfg.contract_dir,
                 cfg.kind,
@@ -515,6 +525,8 @@ def validate(cfg, row, answer):
             "validation_failed",
             20,
         )
+        if missing_score:
+            check["warnings"] = [MISSING_SCORE]
         return code, obj, check
     except (ValueError, TypeError, KeyError, OSError):
         raise Stop("invalid_answer") from None
@@ -683,7 +695,7 @@ def route_attempts(row):
     ]
 
 
-def metadata(cfg, row, code, proof, proof_hash):
+def metadata(cfg, row, code, proof, proof_hash, warnings):
     fixed = row["manifest"]["fixed"]
     return dict(
         round=row["n"],
@@ -716,6 +728,7 @@ def metadata(cfg, row, code, proof, proof_hash):
         request_hash=row["request_hash"],
         evidence_path=str(proof),
         evidence_sha256=proof_hash,
+        warnings=warnings,
     )
 
 
@@ -749,7 +762,7 @@ def commit_result(cfg, series, row, code, obj, check):
         proof = stage / "evidence.json"
         raw = encode({k: v for k, v in obj.items() if k != "result"})
         write(proof, raw)
-        meta = metadata(cfg, row, code, proof, digest(raw))
+        meta = metadata(cfg, row, code, proof, digest(raw), check.get("warnings", []))
         hashes = []
         for i, value in enumerate([obj["result"], meta, check]):
             write(stage / str(i), encode(value))

@@ -762,6 +762,7 @@ part と parts がある写しは1つの資料を分けたものなので、同�
 2. 一巡したら回答前に files の全 id と取得結果を照合する。未読・途中切れ・時間切れ・両端の識別行が揃わないものを不足とする。
 3. 不足した写しだけを、この同じ turn 内で各1回だけ、手順1と同じ順序・方法で読み直す。再試行はそこで終える。
 出力は json コードブロック1つのみ。キーは result（上記 schema）、dispositions、reads、read_errors の4つ。
+kind が spec か code なら、result に overall_confidence_score（0から1の数値）を必ず入れる。
 reads は今回読めた写しの {id, first, last}（先頭と末尾の識別子）を一覧順に各1件。推測で補わない。
 読み直し後も残る不足だけを read_errors に全件記載し、なければ []。
 dispositions は gate では []、他は prior の順に {obligation_id, kind, status, evidence, current_index}。
