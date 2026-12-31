@@ -495,7 +495,7 @@ def validate(cfg, row, answer):
             20,
         )
         result = obj["result"]
-        check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
+        corrected_kind = check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
         directory = Path(row["manifest"]["prompt"]).parent
         snapshots = {}
         for name, h in row["snapshots"].items():
@@ -527,6 +527,11 @@ def validate(cfg, row, answer):
         )
         if missing_score:
             check["warnings"] = [MISSING_SCORE]
+        if corrected_kind:
+            check.setdefault("warnings", []).append(dict(
+                code="corrected_disposition_kind",
+                message="Gemini returned an incorrect disposition kind. Restored it from the prior obligations.",
+            ))
         return code, obj, check
     except (ValueError, TypeError, KeyError, OSError):
         raise Stop("invalid_answer") from None
@@ -536,7 +541,7 @@ def check_dispositions(kind, obligations, obj):
     ds = obj["dispositions"]
     if kind == "quality-gate":
         require(ds == [], "invalid_dispositions", 20)
-        return
+        return False
     findings = obj["result"]["findings"]
     used = set()
     unchanged = []
@@ -546,7 +551,7 @@ def check_dispositions(kind, obligations, obj):
             isinstance(item, dict)
             and item.keys() == {"obligation_id", "kind", "status", "evidence", "current_index"}
             and item["obligation_id"] == prior_item["obligation_id"]
-            and item["kind"] == "finding"
+            and isinstance(item["kind"], str)
             and isinstance(item["evidence"], str)
             and item["evidence"].strip(),
             "invalid_dispositions",
@@ -569,6 +574,13 @@ def check_dispositions(kind, obligations, obj):
     old = [o["value"] for o in obligations]
     for f in old:
         require(unchanged.count(f) == min(old.count(f), findings.count(f)), "unchanged_blocker", 20)
+
+    corrected = False
+    for item, prior_item in zip(ds, obligations):
+        if item["kind"] != prior_item["kind"]:
+            item["kind"] = prior_item["kind"]
+            corrected = True
+    return corrected
 
 
 def directory(row):

@@ -766,6 +766,7 @@ kind が spec か code なら、result に overall_confidence_score（0から1�
 reads は今回読めた写しの {id, first, last}（先頭と末尾の識別子）を一覧順に各1件。推測で補わない。
 読み直し後も残る不足だけを read_errors に全件記載し、なければ []。
 dispositions は gate では []、他は prior の順に {obligation_id, kind, status, evidence, current_index}。
+dispositions の kind は前の指摘の kind（常に "finding"）をそのまま写す。
 status は closed/disproved/superseded/still_open。今回の SHA に基づく根拠を書き、still_open だけ今回の P0/P1 の0始まり添字、他は null。
 gate の処分は result.prior_obligation_dispositions に全件記載。今回の依頼は次の JSON。"""
 
