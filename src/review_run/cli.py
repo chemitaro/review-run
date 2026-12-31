@@ -216,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pin.add_argument("--dir", action="append", default=[], metavar="DIR", help="Directory of specification files (repeatable)")
     sp_pin.add_argument("--format", default="packet", metavar="{packet,authority-paths}", help="Output format (default: packet)")
     sp_pin.add_argument("--packet", metavar="FILE", help="JSON packet to update (required for packet format)")
-    sp_pin.add_argument("--replace", action="store_true", help="Replace the packet documents instead of appending")
+    sp_pin.add_argument("--replace", action="store_true", help="Replace documents and refresh existing HEAD and worktree bindings")
     sp_pin.add_argument("--dry-run", action="store_true", help="Print the resulting packet without writing it")
     return p
 

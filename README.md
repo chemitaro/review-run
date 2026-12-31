@@ -281,6 +281,8 @@ review-run run --kind spec --repo . --slug demo --packet packet.json
 
 `--dir` は直下の `requirement`、`design`、`plan`、`spec` の `.cue`・`.md` を列挙します。対象外のファイルは標準エラーに表示します。文書を個別に指定するときは `--doc decision=notes/decision.md` のように役割を付けます。既存の JSON packet には `documents` を追記し、`--replace` を指定すると一覧を置き換えます。`--dry-run` は書き込む予定の JSON を標準出力に出します。
 
+`--replace` は既存の `expected_sha` を HEAD に更新します。`worktree` が `clean`・`dirty` の場合は、契約の `worktree-digest.py` で状態を取り直し、変更があれば `worktree_digest` を設定し、なければ削除します。契約の場所は `REVIEW_CONTRACT_DIR` で指定できます。packet 自身の書き込みで状態が変わらないよう、状態を記録する packet は Git が無視する `.workbench/` か作業ツリー外に置いてください。旧形式の `worktree` の絶対パスは保ちます。
+
 quality-gate では次の出力を campaign の `authority_paths` に設定し、`review-run run --kind quality-gate --repo . --slug demo --campaign campaign.json` を実行します。
 
 ```sh
