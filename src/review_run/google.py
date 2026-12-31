@@ -472,8 +472,7 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
 OPTIONAL_SCORE = "overall_confidence_score"
 MISSING_SCORE = dict(
     code="missing_overall_confidence_score",
-    message="Gemini omitted overall_confidence_score. The result is published without it; everything else is valid. "
-            "Running validate-review.py directly on the result exits 20 for this reason only.",
+    message="Gemini omitted overall_confidence_score. The result is published without it; everything else is valid.",
 )
 
 

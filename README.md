@@ -207,7 +207,7 @@ spec の再審査では再固定し、前回の検証済み回と直近の回答
 
 spec と code で Gemini の回答に `overall_confidence_score` だけがないときは、結果を捨てません。この値は合否に使わないため、他の項目をすべて契約どおりに検査し、判定に応じて終了0または10にします。結果の JSON には値を補わず欠けたまま残し、meta と check と標準出力の `warnings` に `missing_overall_confidence_score` を記録します。`null` や範囲外の値、他の項目の欠落は、これまでどおり終了20（validation_failed）です。
 
-契約の schema はこの項目を必須としているため、この結果に `validate-review.py` を直接実行すると終了20になります。
+契約の `validate-review.py` も、この項目だけの欠落を警告として扱います。対応前の古い契約の写しでは終了20になります。
 
 ### 中断と復帰
 
