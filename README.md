@@ -283,6 +283,8 @@ review-run run --kind spec --repo . --slug demo --packet packet.json
 
 `--replace` は既存の `expected_sha` を HEAD に更新します。`worktree` が `clean`・`dirty` の場合は、契約の `worktree-digest.py` で状態を取り直し、変更があれば `worktree_digest` を設定し、なければ削除します。契約の場所は `REVIEW_CONTRACT_DIR` で指定できます。packet 自身の書き込みで状態が変わらないよう、状態を記録する packet は Git が無視する `.workbench/` か作業ツリー外に置いてください。旧形式の `worktree` の絶対パスは保ちます。
 
+既存の `output_path` が `round-<n>.json` の場合、`--replace` は同じディレクトリで次に使う番号に更新します。Claude・Codex・Pi は結果と check の最大番号の次、Gemini は台帳の次の番号です。独自のファイル名はそのまま残し、出力先を省略した packet には追加しません。`run` の保存先は `--output` が優先し、省略時はレビュー先で自動採番します。Gemini は packet に `output_path` があると保存先との一致も確認します。
+
 quality-gate では次の出力を campaign の `authority_paths` に設定し、`review-run run --kind quality-gate --repo . --slug demo --campaign campaign.json` を実行します。
 
 ```sh

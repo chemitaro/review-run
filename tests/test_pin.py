@@ -103,6 +103,51 @@ def test_pin_replace_does_not_invalidate_its_own_digest(tmp_path, capsys, monkey
     assert packet.read_bytes() == original
 
 
+@pytest.mark.parametrize("rejected", [False, True])
+def test_pin_replace_matches_run_auto_numbering(tmp_path, capsys, rejected):
+    make_fake_contracts(tmp_path)
+    doc = tmp_path / "spec.md"
+    doc.write_text("Revised", encoding="utf-8")
+    commit_fixture(tmp_path, doc.name)
+    review = tmp_path.with_name(tmp_path.name + "-review")
+    review.mkdir()
+    first = review / "round-1.json"
+    first.write_text("{}", encoding="utf-8")
+    if rejected:
+        (review / "round-2.check.json").write_text('{"valid":false}', encoding="utf-8")
+    packet = tmp_path / "packet.json"
+    original = {"output_path": str(first), "documents": []}
+    packet.write_text(json.dumps(original), encoding="utf-8")
+    args = ["pin", "--repo", str(tmp_path), "--packet", str(packet), "--doc", "spec=spec.md", "--replace"]
+    assert main([*args, "--dry-run"]) == 0, capsys.readouterr()
+    draft = json.loads(capsys.readouterr().out)
+    assert json.loads(packet.read_bytes()) == original
+    assert draft["output_path"] == str(review / ("round-3.json" if rejected else "round-2.json"))
+    for _ in range(2):
+        assert main(args) == 0, capsys.readouterr()
+        capsys.readouterr()
+        assert json.loads(packet.read_bytes()) == draft
+    assert run_mock_review(
+        tmp_path, "--packet", str(packet), "--provider", "anthropic", "--billing", "sub-only", "--model", "test",
+    ) == 0, capsys.readouterr()
+    assert json.loads(capsys.readouterr().out)["output_path"] == draft["output_path"]
+
+
+def test_pin_preserves_custom_output_and_legacy_worktree_path(tmp_path, capsys):
+    (tmp_path / "spec.md").write_text("Revised", encoding="utf-8")
+    head = commit_fixture(tmp_path, "spec.md")
+    packet = tmp_path / "packet.json"
+    custom = str(tmp_path / "spec-1.json")
+    original = {"worktree": str(tmp_path), "expected_sha": "0" * 40, "output_path": custom}
+    packet.write_text(json.dumps(original), encoding="utf-8")
+    args = ["pin", "--repo", str(tmp_path), "--packet", str(packet), "--doc", "spec=spec.md"]
+    assert main(args) == 0, capsys.readouterr()
+    appended = json.loads(packet.read_bytes())
+    assert all(appended[key] == value for key, value in original.items())
+    assert main([*args, "--replace"]) == 0, capsys.readouterr()
+    assert json.loads(packet.read_bytes()) == {**appended, "expected_sha": head}
+
+
 def test_pin_directory_order_and_dry_run_replacement(tmp_path, capsys):
     folder = tmp_path / "specs"
     folder.mkdir()

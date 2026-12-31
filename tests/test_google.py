@@ -849,6 +849,31 @@ def ready(repo, cli, tmp_path, *args, fail=False):
     return ["--approve-input", preview["sha256"], *args], m
 
 
+def test_pin_replace_matches_google_round_after_unpublished_answer(repo, cli, tmp_path, capsys):
+    from review_run.cli import main
+
+    first = repo.review_dir / "round-1.json"
+    packet = json.loads(repo.packet_path.read_text())
+    packet["output_path"] = str(first)
+    repo.packet_path.write_text(json.dumps(packet))
+    args, manifest = ready(repo, cli, tmp_path)
+    answer = payload(repo, manifest)
+    answer["read_errors"] = ["incomplete"]
+    (tmp_path / "body").write_text(fence(answer))
+    assert cli(*args, rc=20)["error"] == "read_incomplete"
+    assert not first.exists()
+    ledger = repo.review_dir / "state.json"
+    before = ledger.read_bytes()
+
+    assert main(["pin", "--repo", str(repo.repo_root), "--packet", str(repo.packet_path),
+                 "--doc", "spec=doc.md", "--replace"]) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert ledger.read_bytes() == before
+    assert json.loads(repo.packet_path.read_text())["output_path"] == str(repo.review_dir / "round-2.json")
+    preview = cli("--preview", "--resume")
+    assert json.loads(Path(preview["manifest"]).read_text())["candidate"]["n"] == 2
+
+
 @pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
 def test_google_real_contract_skill_inputs(repo, cli, tmp_path, kind):
     repo.kind = kind

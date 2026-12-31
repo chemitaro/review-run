@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .contracts import get_worktree_digest, resolve_contract_dir
+from .runner import next_round_output
 from .spec_loader import (
     DOCUMENT_ROLES, BindingError, InputError, check_packet_version, packet_document_entries,
     read_document, read_git_blob, read_strict_json, resolve_document, valid_document_path, worktree_head,
@@ -85,6 +86,26 @@ def _refresh_worktree(contents: dict[str, Any], repo_root: Path, head: str, pack
         contents["worktree_digest"] = digest
     else:
         contents.pop("worktree_digest", None)
+
+
+def _refresh_output(contents: dict[str, Any]) -> None:
+    output = contents.get("output_path")
+    if not isinstance(output, str) or not re.fullmatch(r"round-[1-9]\d*\.json", Path(output).name):
+        return
+    review_dir = Path(output).parent
+    if os.path.lexists(review_dir / "snapshot-series"):
+        # Google counts reservations even when they never produced a result file.
+        from .google import Series, Stop
+
+        try:
+            state = Series(review_dir).state
+            number = len(state["rounds"]) + 1
+        except (Stop, KeyError, TypeError, ValueError) as exc:
+            raise InputError("cannot determine next round from Google review series") from exc
+        next_output = review_dir / f"round-{number}.json"
+    else:
+        _, next_output = next_round_output(review_dir)
+    contents["output_path"] = str(next_output)
 
 
 def _write_packet(path: Path, contents: dict[str, Any]) -> None:
@@ -171,6 +192,7 @@ def pin_documents(
     contents["documents"] = [*existing, *added]
     if replace:
         _refresh_worktree(contents, repo_root, head, packet_path)
+        _refresh_output(contents)
     if dry_run:
         return contents
     _write_packet(packet_path, contents)
