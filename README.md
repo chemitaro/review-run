@@ -209,6 +209,10 @@ spec と code で Gemini の回答に `overall_confidence_score` だけがない
 
 契約の `validate-review.py` も、この項目だけの欠落を警告として扱います。対応前の古い契約の写しでは終了20になります。
 
+### 再審査の指摘の種類（0.8.13 以降）
+
+spec と code の再審査で `dispositions` の `kind` が別の文字列なら、他の検査に通った場合に限り、保存する証跡では前の指摘の `"finding"` に戻します。補正が複数件でも meta と check と標準出力の `warnings` に `corrected_disposition_kind` を1つ記録します。`kind` の欠落や文字列以外の値は引き続き無効です。
+
 ### 中断と復帰
 
 ```sh

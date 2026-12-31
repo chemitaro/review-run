@@ -582,21 +582,36 @@ def test_google_answer_dispositions(repo, fake, kind):
     row["manifest"]["candidate"]["prior"] = row["prior"]
     a, b = payload(repo, row["manifest"])["dispositions"]
     opened = dict(a, status="still_open", current_index=0)
+    wrong = dict(opened, kind=kind)
     for ds in [
+        [wrong, {k: v for k, v in b.items() if k != "kind"}],
+        [wrong, dict(b, kind=None)],
+        [wrong, dict(b, kind=1)],
+        [wrong, dict(b, obligation_id="unknown")],
         [],
-        [a, b],
-        [opened],
-        [opened, opened],
-        [b, opened],
-        [opened, dict(b, evidence=" ")],
-        [opened, dict(b, status="bad")],
-        [opened, dict(b, current_index=0)],
-        [opened, dict(b, status="still_open", current_index=0)],
-        [dict(opened, current_index=True), b],
-        [dict(opened, current_index=-1), b],
+        [dict(a, kind=kind), b],
+        [wrong],
+        [wrong, wrong],
+        [b, wrong],
+        [wrong, dict(b, evidence=" ")],
+        [wrong, dict(b, status="bad")],
+        [wrong, dict(b, current_index=0)],
+        [wrong, dict(b, status="still_open", current_index=0)],
+        [dict(wrong, current_index=True), b],
+        [dict(wrong, current_index=-1), b],
     ]:
         with pytest.raises(Stop):
             validate(repo, row, fence(dict(obj, dispositions=ds)))
+    mixed = dict(obj, result=obj["result"].copy(), dispositions=[wrong, dict(b, kind="other")])
+    code, normalized, check = validate(repo, row, fence(mixed))
+    assert code == 10
+    assert normalized["dispositions"] == [opened, b]
+    assert [w["code"] for w in check["warnings"]] == ["corrected_disposition_kind"]
+    del mixed["result"]["overall_confidence_score"]
+    assert [w["code"] for w in validate(repo, row, fence(mixed))[2]["warnings"]] == [
+        "missing_overall_confidence_score",
+        "corrected_disposition_kind",
+    ]
     for status in ("closed", "disproved", "superseded"):
         assert validate(repo, row, fence(dict(obj, dispositions=[opened, dict(b, status=status)])))[0] == 10
 
