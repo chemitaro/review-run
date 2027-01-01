@@ -153,7 +153,7 @@ spec・code・quality-gate とも、成功した preview の HEAD が判定対�
 
 - 束の中の各資料は、`id`・`source`（分割した資料は `part`・`parts`・`start_line` も）を書いた1行、先頭の識別行、本文、末尾の識別行の順に並びます。一覧では同じ束の資料が同じ `path` と `sha256`（束全体の値）を持ち、`first_line`・`last_line` が束の中の両端の識別行の行番号を示します。
 - 読了の証明（`reads` の `id`・`first`・`last`）は、束の中でも資料ごとに必要です。1件でも欠ければ `read_incomplete`（終了20）です。
-- 0.8.19 からは、Gemini の写し間違いを減らすため、識別行を32文字から8文字に短くしました。先頭は a〜f、残りは16進数で、1組の中で重複しません。資料ごとに2つとも一致することを求める検査は変わりません。
+- 0.8.19 からは、Gemini が識別行を写し間違えても、1文字の置換・欠け・余分のどれか1つなら一致とみなします。meta・check・標準出力の `warnings` に `accepted_read_mark_typo` と、資料の `id`・`first`/`last` の別を記録します（値は出しません）。32桁の識別行を1文字違いまで偶然に書くことは事実上できないため、読了の証明は弱まりません。2文字以上の違い、別の識別行、1文字違いで複数の識別行に近い値は、これまでどおり無効です。
 - 指摘の位置は、束の中の行番号から `first_line` を引いた、元の資料の行番号で報告させます。分割した資料では `start_line - 1` も足します。
 - Gemini は1回の依頼で約120回までしかツールを呼べません（実測で113回と116回で停止）。0.8.19 からは、束ねた後のファイルが90件を超える審査も断らず、同じ会話の複数の依頼に分けます（下記）。0.8.16〜0.8.18 の `read_limit` はなくなりました。
 
@@ -161,7 +161,7 @@ spec・code・quality-gate とも、成功した preview の HEAD が判定対�
 
 - preview は全回の依頼文を固定し、`prompts` に並べます。承認前に全部を確認します。承認は1回で全回分です。
 - 途中の回は読取りと気づきの記録（`notes`）だけを求め、最後の回で範囲全体の判定を1つ返させます。読了の証明は回ごとに検査し、最後に全資料分を合わせてもう一度検査します。途中で1件でも欠ければ次を送らず `read_incomplete`（終了20）です。
-- 全回を1つの予約と1つの枠で続けます。2回目以降の送信も `starts_per_hour` と `min_start_interval_seconds` に数え、空くまで待ちます。**期限は延びません。** 1ファイルの読取りは15秒前後かかるため、分割する審査では登録の前（予約しない場合は承認の前）に `REVIEW_RUN_GEMINI_WAIT_SECONDS` を、例えば 5400 に増やしてください。既定の1800秒では足りないおそれがあります。
+- 全回を1つの予約と1つの枠で続けます。2回目以降の送信も `starts_per_hour` と `min_start_interval_seconds` に数え、空くまで待ちます。登録から採用までの期限は、分割の回数が決まった時点（予約済みなら preview、予約なしなら承認）で既定の1800秒×回数に自動で延びます。登録時に `REVIEW_RUN_GEMINI_WAIT_SECONDS` を指定した予約は、その値のままです。枠を待つ時間もこの期限に含みます。
 - 回の間に期限切れや取消になれば `queue_timeout`・`cancelled`、2回目以降が失敗すれば Gemini 側の理由で終了20（未取得）です。結果の `split` が止まった回（`number`）と総数（`total`）を示します。成功時は `requests` に各回の依頼 ID と通番を残します。
 - `recover` は止まった回の回答を回収するだけで、次の回を送りません。最後の回なら、枠を手放していない限り（停滞や所有者の終了の後は従来どおり遅着）判定まで進みます。途中の回なら `split_interrupted` で終えるので、新しく preview・承認します。
 - 分割した各回も会話の最大3問に数えます。`--resume` で3問を超える場合は、preview が `invalid_resume`（終了64、`diagnostic` の `check` は `conversation_turns`）で止まります。`--resume` を外せば新しい会話で審査でき、前回の義務も引き継ぎます。
@@ -240,7 +240,7 @@ spec と code で Gemini の回答に `overall_confidence_score` だけがない
 **無効の診断（0.8.18 以降）**　次の2つの終了20では、標準出力と失敗記録の `diagnostic` に理由を載せます。回答の本文と識別行の値は出しません。
 
 - `validation_failed`：`check` は `validation`、`errors` は誤りのあった欄（`field`）と種類（`problem`）です。種類は `missing`、`unexpected`（契約にない欄。名前は出さず、親の位置だけ）、`type`、`value`、`range`、`length`、`format`、`mismatch`、`contradiction`、`invalid` です。
-- `read_incomplete`：`check` は `reads`、`total` は全件数、`mismatched` は合わなかった件数、`items` は資料の `id` と種類です。種類は `missing`（欠け）、`duplicate`（重複）、`order`（順序違い）、`read_error`（Gemini が未読と申告）と、`first`・`last`（先頭・末尾の識別行の違い）です。識別行の違いは `typo`（1文字の置換・欠け・余分）、`other_mark`（別の識別行）、`unknown`（その他）に分けます。一覧にない id があれば `unexpected` に件数を出します。
+- `read_incomplete`：`check` は `reads`、`total` は全件数、`mismatched` は合わなかった件数、`items` は資料の `id` と種類です。種類は `missing`（欠け）、`duplicate`（重複）、`order`（順序違い）、`read_error`（Gemini が未読と申告）と、`first`・`last`（先頭・末尾の識別行の違い）です。識別行の違いは `other_mark`（別の識別行）、`ambiguous`（1文字違いで複数の識別行に近い）、`unknown`（その他）に分けます。一覧にない id があれば `unexpected` に件数を出します。
 
 spec と code の再審査で `dispositions` の `kind` が別の文字列なら、他の検査に通った場合に限り、保存する証跡では前の指摘の `"finding"` に戻します。補正が複数件でも meta と check と標準出力の `warnings` に `corrected_disposition_kind` を1つ記録します。`kind` の欠落や文字列以外の値は引き続き無効です。
 

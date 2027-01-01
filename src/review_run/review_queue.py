@@ -75,6 +75,7 @@ def exited(pid):
 
 
 ORPHAN_LIMIT = 1800
+DEFAULT_WAIT = 1800  # From registration to the verdict, for each question of a review.
 
 
 def record_json(path):
@@ -294,9 +295,11 @@ class Queue:
                 except OSError:
                     print("review queue: metrics unavailable", file=sys.stderr)
 
-    def register(self, series, head, *, kind=None, recovery=False, browser=None, pin=None, original_deadline=None):
+    def register(self, series, head, *, kind=None, recovery=False, browser=None, pin=None, original_deadline=None,
+                 questions=1):
         key = str(uuid.uuid4())
-        limit = int(os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800"))
+        explicit = os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS")
+        limit = DEFAULT_WAIT * questions if explicit is None else int(explicit)
         require(limit > 0, "invalid_queue_timeout")
         with self.edit() as state:
             now = self.clock()
@@ -310,6 +313,8 @@ class Queue:
                 start=now,
                 deadline=now + limit,
             )
+            if explicit is None:
+                item["questions"] = questions
             if original_deadline is not None:
                 # Recovery may wait for a browser even after the verdict deadline.
                 item["wait_deadline"] = item["deadline"]
@@ -329,7 +334,7 @@ class Queue:
         require(key in state and state[key]["series"] == series, "wrong_series", 20)
         return state[key]
 
-    def bind_review(self, key, series, head, kind, *, pin=None):
+    def bind_review(self, key, series, head, kind, *, pin=None, questions=1):
         with self.edit() as state:
             key = ticket_key(state, key)
             item = self.lookup(state, key, series)
@@ -341,6 +346,10 @@ class Queue:
             require(item["head"] == head, "worktree_changed", 20)
             require(item.get("kind") in (None, kind), "wrong_kind", 20)
             item["kind"] = kind
+            # Each question of a split review adds one default budget. A caller who chose the budget
+            # has no "questions" here and keeps it.
+            if item.get("questions", questions) != questions:
+                item.update(questions=questions, deadline=item["start"] + DEFAULT_WAIT * questions)
 
     def notify(self, item):
         if not item.get("notified") and self.clock() - item["start"] >= 300:

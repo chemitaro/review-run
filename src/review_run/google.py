@@ -467,7 +467,7 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
             and manifest["snapshots"] == {k: digest(v) for k, v in snapshots.items()},
             "stale_preview", 20)
     if inspect_only:
-        return candidate
+        return dict(head=candidate["head"], questions=len(manifest.get("followups", [])) + 1)
     prompt = verified(Path(manifest["prompt"]), manifest["prompt_hash"]).decode()
     row = dict(
         candidate,
@@ -557,26 +557,30 @@ def parse_answer(answer):
     return strict(match[1].encode())
 
 
-def read_diagnostic(expected, obj):
+def within_one(a, b):
+    """Whether one replaced, lost or added character at most separates two marks."""
+    i = next((n for n, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return a[i + 1:] == b[i + 1:] or a[i + 1:] == b[i:] or a[i:] == b[i + 1:]
+
+
+def mark_problem(mark, right, marks):
+    """Compare a returned mark with the right one. Only a typo still proves the reading."""
+    if mark == right:
+        return None
+    if not isinstance(mark, str):
+        return "unknown"
+    if mark in marks:
+        return "other_mark"
+    if not within_one(mark, right):
+        return "unknown"
+    return "ambiguous" if any(within_one(mark, m) for m in marks if m != right) else "typo"
+
+
+def read_diagnostic(expected, obj, marks):
     """Say which documents lack a proof and how, without any mark, text or free-form words."""
     def rows(value):
         return [r for r in value if isinstance(r, dict) and type(r.get("id")) is int] if isinstance(value, list) else []
 
-    def differs(mark, right):
-        if mark == right:
-            return None
-        if not isinstance(mark, str):
-            return "unknown"
-        if mark in marks:
-            return "other_mark"
-        # One character replaced, lost or added. An unread mark never comes this close by chance.
-        pairs = ((right[i + 1:], mark[i:], mark[i + 1:], right[i:]) for i in range(len(right))
-                 if mark[:i] == right[:i])
-        if any(r1 in (m0, m1) or m1 == r0 for r1, m0, m1, r0 in pairs) or mark[:-1] == right:
-            return "typo"
-        return "unknown"
-
-    marks = {e[k] for e in expected for k in ("first", "last")}
     ids = [e["id"] for e in expected]
     reads = rows(obj["reads"])
     reported = {r["id"] for r in rows(obj["read_errors"])}
@@ -592,8 +596,8 @@ def read_diagnostic(expected, obj):
         elif len(found) > 1:
             item["duplicate"] = True
         for key in ("first", "last"):
-            if found and (kind := differs(found[0].get(key), e[key])):
-                item[key] = kind
+            if found and (problem := mark_problem(found[0].get(key), e[key], marks)) not in (None, "typo"):
+                item[key] = problem
         if at != e["id"]:
             item["order"] = True
         if e["id"] in reported:
@@ -605,26 +609,37 @@ def read_diagnostic(expected, obj):
                 **({"unexpected": extra} if extra else {}))
 
 
-def check_reads(files, obj):
+def check_reads(files, obj, number=None):
+    """Check the reading proof of all documents, or of one question. Return the accepted typos."""
     expected = []
     for item in files:
         lines = web.copy_lines(item)
         expected.append(dict(id=item["id"], first=lines[0], last=lines[-1]))
-    if not (
-        obj["read_errors"] == []
-        and isinstance(obj["reads"], list)
-        and len(expected) == len(obj["reads"])
-        and all(type(r["id"]) is int and r == e for r, e in zip(obj["reads"], expected))
-    ):
-        raise Stop("read_incomplete", 20, read_diagnostic(expected, obj))
+    # A typo must be clear among the marks of the whole review, not only of this question.
+    marks = {e[key] for e in expected for key in ("first", "last")}
+    if number is not None:
+        expected = [e for e, item in zip(expected, files) if item["request"] == number]
+    reads = obj["reads"]
+    typos = []
+    valid = obj["read_errors"] == [] and isinstance(reads, list) and len(expected) == len(reads)
+    for r, e in zip(reads, expected) if valid else ():
+        if not (isinstance(r, dict) and r.keys() == e.keys() and type(r["id"]) is int and r["id"] == e["id"]):
+            valid = False
+            break
+        problems = {key: mark_problem(r[key], e[key], marks) for key in ("first", "last")}
+        valid = valid and set(problems.values()) <= {None, "typo"}
+        if wrong := [key for key, problem in problems.items() if problem]:
+            typos.append(dict(id=e["id"], marks=wrong))
+    if not valid:
+        raise Stop("read_incomplete", 20, read_diagnostic(expected, obj, marks))
+    return typos
 
 
 def partial_reads(row):
     """Check the reading proof of a question that carries no verdict."""
     try:
         obj = parse_answer(row["answer"])
-        number, _ = progress(row)
-        check_reads([f for f in row["manifest"]["files"] if f["request"] == number], obj)
+        check_reads(row["manifest"]["files"], obj, progress(row)[0])
         return obj["reads"]
     except (ValueError, TypeError, KeyError, OSError):
         raise Stop("invalid_answer") from None
@@ -638,7 +653,7 @@ def validate(cfg, row, answer):
         if row.get("parts"):
             require(isinstance(obj["reads"], list), "read_incomplete", 20)
             obj["reads"] = [r for part in row["parts"] for r in part["reads"]] + obj["reads"]
-        check_reads(row["manifest"]["files"], obj)
+        typos = check_reads(row["manifest"]["files"], obj)
         result = obj["result"]
         corrected_kind = check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
         directory = Path(row["manifest"]["prompt"]).parent
@@ -674,6 +689,12 @@ def validate(cfg, row, answer):
             raise Stop("validation_failed", 20, validation_diagnostic(cfg.contract_dir, cfg.kind, check))
         if missing_score:
             check["warnings"] = [MISSING_SCORE]
+        if typos:
+            check.setdefault("warnings", []).append(dict(
+                code="accepted_read_mark_typo",
+                message="Gemini miscopied one character of a reading mark. Each mark still identifies its document.",
+                items=typos,
+            ))
         if null_reason:
             check.setdefault("warnings", []).append(CORRECTED_REASON)
         if corrected_kind:
@@ -1255,11 +1276,12 @@ def queued_approval(cfg, series):
             item = queue.status(key, path)
             require(item["phase"] == "waiting" and not item.get("recovery") and not item.get("browser"),
                     item.get("outcome", "not_waiting"), 20)
-        head = prepare_input(cfg, series, key, inspect_only=True)["head"]
+        planned = prepare_input(cfg, series, key, inspect_only=True)
+        head, questions = planned["head"], planned["questions"]
         if key:
-            queue.bind_review(key, path, head, cfg.kind)
+            queue.bind_review(key, path, head, cfg.kind, questions=questions)
         else:
-            key = queue.register(path, head, kind=cfg.kind)
+            key = queue.register(path, head, kind=cfg.kind, questions=questions)
         item = queue.wait(key, path)
         row = prepare(cfg, series, key)
         require(not item["head"] or item["head"] == row["head"], "worktree_changed", 20)

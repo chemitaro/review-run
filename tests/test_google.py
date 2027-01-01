@@ -2209,13 +2209,13 @@ def test_snapshot_input_sealed(repo, cli, kind):
 def test_snapshot_limit_file(repo, cli, delta):
     doc = repo.repo_root / "doc.md"
     body = (b"a" * 99 + b"\n") * 41942
-    doc.write_bytes(body + b"a" * (4 * 1024**2 - 18 + delta - len(body)))
+    doc.write_bytes(body + b"a" * (4 * 1024**2 - 66 + delta - len(body)))
     git(repo.repo_root, "commit", "-qam", "size")
     info = cli("--preview", rc=20 if delta > 0 else 0)
     if delta > 0:
         assert info["error"] == "snapshot_limit" and "diagnostic" not in info
     else:
-        assert sum(Path(f["path"]).stat().st_size - 18 for f in info["files"]) + 18 == 4 * 1024**2 + delta
+        assert sum(Path(f["path"]).stat().st_size - 66 for f in info["files"]) + 66 == 4 * 1024**2 + delta
 
 
 def test_snapshot_limit_slots(repo, cli, tmp_path):
@@ -3794,31 +3794,14 @@ def test_bundle_read_incomplete(repo, cli, tmp_path, missing):
         assert info["error"] == "read_incomplete"
 
 
-def test_marks_are_short_and_never_look_like_numbers(repo):
-    info = bundle_preview(repo, {f"f{i}": b"x\n" for i in range(200)})
-    marks = [r[k] for r in payload_reads(info["files"]) for k in ("first", "last")]
-    # Gemini miscopied one of 396 long marks. A number would also lose its quotes or leading zeros.
-    assert len(set(marks)) == 400 and all(re.fullmatch("[a-f][0-9a-f]{7}", m) for m in marks)
-    prompt = Path(info["prompt"]).read_text()
-    assert not any(f'"{m}"' in prompt for m in marks)
-
-
-def payload_reads(files):
-    reads = []
-    for f in files:
-        rows = Path(f["path"]).read_bytes().decode().split("\n")
-        reads.append(dict(id=f["id"], first=rows[f.get("first_line", 1) - 1],
-                          last=rows[f.get("last_line", len(rows)) - 1]))
-    return reads
-
-
 def typo(mark):
     return mark[:3] + ("0" if mark[3] != "0" else "1") + mark[4:]
 
 
 @pytest.mark.parametrize("case,items", [
-    ("typo", [dict(id=1, first="typo")]),
-    ("short", [dict(id=1, last="typo")]),
+    ("two", [dict(id=1, first="unknown")]),
+    ("two_lost", [dict(id=1, last="unknown")]),
+    ("typo_and_missing", [dict(id=0, missing=True)]),
     ("other", [dict(id=1, first="other_mark", last="other_mark")]),
     ("invented", [dict(id=2, last="unknown")]),
     ("missing", [dict(id=0, missing=True)]),
@@ -3833,10 +3816,13 @@ def test_read_mismatch_diagnostic(repo, cli, tmp_path, case, items):
     obj = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()))
     reads = obj["reads"]
     marks = [r[k] for r in reads for k in ("first", "last")]
-    if case == "typo":
+    if case == "two":
+        reads[1]["first"] = typo(reads[1]["first"])[:-1]
+    elif case == "two_lost":
+        reads[1]["last"] = reads[1]["last"][:-2]
+    elif case == "typo_and_missing":
         reads[1]["first"] = typo(reads[1]["first"])
-    elif case == "short":
-        reads[1]["last"] = reads[1]["last"][:-1]
+        del reads[0]
     elif case == "other":
         reads[1].update(first=reads[2]["first"], last=reads[0]["last"])
     elif case == "invented":
@@ -3860,6 +3846,43 @@ def test_read_mismatch_diagnostic(repo, cli, tmp_path, case, items):
     saved = Path(info["failed_run"]).read_text()
     assert json.loads(saved)["diagnostic"] == found
     assert not any(m in saved or m in json.dumps(info) for m in marks)
+
+
+@pytest.mark.parametrize("edit", [
+    typo, lambda m: m[1:], lambda m: m[:9] + m[10:], lambda m: m[:-1], lambda m: "x" + m, lambda m: m[:7] + "f" + m[7:],
+    lambda m: m + "0",
+])
+@pytest.mark.parametrize("fail", [False, True])
+def test_read_mark_typo_is_accepted(repo, cli, tmp_path, edit, fail):
+    commit_docs(repo, {"a.md": "a\n", "b.md": "b\n", "c.md": "c\n"})
+    preview = cli("--preview")
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()), fail)
+    marks = [r[k] for r in obj["reads"] for k in ("first", "last")]
+    assert all(re.fullmatch("[0-9a-f]{32}", m) for m in marks)
+    obj["reads"][1]["first"] = edit(marks[2])
+    obj["reads"][2].update(first=edit(marks[4]), last=edit(marks[5]))
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=10 if fail else 0)
+    assert info["validated"] and json.loads(Path(info["output_path"]).read_bytes()) == obj["result"]
+    warning, = info["warnings"]
+    assert warning["code"] == "accepted_read_mark_typo"
+    assert warning["items"] == [dict(id=1, marks=["first"]), dict(id=2, marks=["first", "last"])]
+    assert not any(m in json.dumps(info) for r in obj["reads"] for m in (r["first"], r["last"]))
+
+
+def test_mark_problem():
+    from review_run.google import mark_problem
+
+    right, other = "a" * 32, "b" * 32
+    near = "a" * 31 + "c"
+    assert mark_problem(right, right, {right, near}) is None
+    assert mark_problem("a" * 31 + "d", right, {right, other}) == "typo"
+    assert mark_problem("a" * 31 + "d", right, {right, near}) == "ambiguous"
+    assert mark_problem(near, right, {right, near}) == "other_mark"
+    # A transposition changes two characters, and a shift loses one and adds another.
+    mark = "0123456789abcdef" * 2
+    for bad in ("10" + mark[2:], mark[1:] + "0", mark[:-2], mark + "00", "", None, 1, [mark]):
+        assert mark_problem(bad, mark, {mark, other}) == "unknown"
 
 
 def test_bundle_tampered(repo, cli, tmp_path):
@@ -3948,6 +3971,51 @@ def test_split_review(repo, cli, tmp_path, monkeypatch):
     state = json.loads((tmp_path / "u1/review-owners.json").read_bytes())
     assert [(v["phase"], v["outcome"], len(v["restarts"])) for v in state.values()] == [("done", "committed", 2)]
     assert cli("--preview", "--resume", rc=64)["error"] == "invalid_resume"
+
+
+def test_split_typo_is_reported_once(repo, cli, tmp_path, monkeypatch):
+    args, *_ = split_ready(repo, cli, tmp_path, monkeypatch)
+    for n in (1, 3):
+        path = tmp_path / f"body-{n}"
+        obj = json.loads(path.read_text()[8:-4])
+        obj["reads"][0]["last"] = typo(obj["reads"][0]["last"])
+        path.write_text(fence(obj))
+    warning, = cli(*args)["warnings"]
+    assert warning["items"] == [dict(id=0, marks=["last"]), dict(id=2, marks=["last"])]
+
+
+@pytest.mark.parametrize("wait", [None, "1800", "300"])
+@pytest.mark.parametrize("reserved", [False, True])
+@pytest.mark.parametrize("texts", [1, 3])
+def test_split_extends_deadline(repo, cli, tmp_path, monkeypatch, wait, reserved, texts):
+    from review_run.review_queue import Queue, home
+
+    monkeypatch.delenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", raising=False)
+    if wait:
+        monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", wait)
+    commit_docs(repo, {f"{n}.md": lines_of(150_000, n) for n in "abc"[:texts]})
+    options = []
+    if reserved:
+        head = git(repo.repo_root, "rev-parse", "HEAD")
+        options = ["--queue-ticket", Queue(home()).register(str(repo.review_dir), head, kind="spec")]
+        monkeypatch.delenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", raising=False)  # The registration keeps its choice.
+
+    def budget():
+        item, = json.loads((tmp_path / "u1/review-owners.json").read_bytes()).values()
+        return round(item["deadline"] - item["start"])
+
+    monkeypatch.setattr("review_run.backends.gemini_web.MAX_READS", 1)
+    preview = cli("--preview", *options)
+    expected = int(wait) if wait else 1800 * texts
+    if reserved:
+        assert budget() == expected  # A gate waiting on this ticket sees the new deadline at once.
+    final = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()))
+    for n in range(1, texts + 1):
+        obj = dict(final, reads=[final["reads"][n - 1]])
+        (tmp_path / f"body-{n}").write_text(fence(
+            obj if n == texts else dict(reads=obj["reads"], read_errors=[], notes=[])))
+    assert cli("--approve-input", preview["sha256"], *options)["validated"]
+    assert budget() == expected
 
 
 @pytest.mark.parametrize("part", [1, 2, 3])
