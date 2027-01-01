@@ -22,6 +22,19 @@ sys.path.insert(0, str(SRC_DIR))
 from review_run.cli import main  # noqa: E402
 
 
+def assert_claude_limits(call):
+    args = call["args"]
+    assert "--restricted" in args and "--strict-mcp-config" in args
+    assert "--mcp-config" not in args and "--bare" not in args
+    assert args[args.index("--tools") + 1] == "Read,Grep,Glob,Bash"
+    assert args[args.index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert args[args.index("--permission-mode") + 1] == "dontAsk"
+    settings = json.loads(args[args.index("--settings") + 1])
+    hook, = settings["hooks"]["PreToolUse"]
+    assert hook["matcher"] == "Bash"
+    assert "試験や計算を動かさない" in call["prompt_full"]
+
+
 def make_mock_claude(tmp: Path, mode_file: Path, log_file: Path) -> Path:
     script = tmp / "mock-claude"
     script.write_text(
@@ -431,6 +444,7 @@ def test_api_backend_is_recorded_for_the_official_route(tmp_path, capsys, monkey
     assert call["has_api_key"] is (tier == "api_credit")
     if backend == "claude":
         assert call["disable_memory"] == "1"
+        assert_claude_limits(call)
     else:
         assert call["args"][5:9] == [
             "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false",
@@ -1332,12 +1346,13 @@ def test_quality_gate_uses_campaign_authorities(tmp_path, capsys, scenario, reas
     assert_spec_input_rejected(tmp_path, capsys, *args, error=reason, with_spec=False)
 
 
-def test_packet_hash_mismatch_retains_exit_20(tmp_path, capsys):
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_packet_hash_mismatch_retains_exit_20(tmp_path, capsys, kind):
     make_fake_contracts(tmp_path)
     document = tmp_path / "requirement.md"
     document.write_text("R1", encoding="utf-8")
     packet = write_packet(tmp_path / "packet.json", {"path": document.name, "role": "spec", "sha256": "0" * 64})
-    assert_spec_input_rejected(tmp_path, capsys, "--packet", str(packet), error="SHA-256 mismatch", code=20)
+    assert_spec_input_rejected(tmp_path, capsys, "--kind", kind, "--packet", str(packet), error="SHA-256 mismatch", code=20)
 
 
 def commit_fixture(repo: Path, *paths: str) -> str:
@@ -1431,6 +1446,34 @@ def test_document_binding_accepts_committed_file_and_content_pinned_external_sym
     assert external_entry["real_path"] == str(external.resolve()) and external_entry["pin"] == "sha256"
     assert external_entry["path"] == str(alias) and external_entry["git_blob"] is None
     assert "Externally pinned requirement" in (tmp_path / "calls.jsonl").read_text(encoding="utf-8")
+
+
+def assert_binding_notice(prompt):
+    for term in ("review-run が起動前に照合済み", "Git blob", "指定の SHA-256", "同じバイト列",
+                 "再計算は不要", "計算できなくても照合失敗ではない", "repository", "branch",
+                 "expected_sha", "worktree", "中止して報告"):
+        assert term in prompt
+
+
+@pytest.mark.parametrize("kind", ["code", "quality-gate"])
+def test_notice_for_bound_inputs_of_other_reviews(tmp_path, capsys, kind):
+    make_fake_contracts(tmp_path)
+    assert run_mock_review(tmp_path, "--kind", kind, "--provider", "anthropic",
+                           "--billing", "sub-only", "--model", "test") == 0, capsys.readouterr()
+    assert_binding_notice(json.loads((tmp_path / "calls.jsonl").read_text())["prompt_full"])
+
+
+@pytest.mark.parametrize("limit", ["1", "4"])
+def test_document_notice_for_inline_or_snapshot(tmp_path, capsys, limit):
+    make_fake_contracts(tmp_path)
+    doc = tmp_path / "spec.md"
+    doc.write_text("x" * 2048)
+    packet = write_packet(tmp_path / "packet.json", content_ref(doc))
+    assert run_mock_review(tmp_path, "--packet", str(packet), "--inline-limit-kb", limit,
+                           "--provider", "anthropic", "--billing", "sub-only", "--model", "test") == 0
+    prompt = json.loads((tmp_path / "calls.jsonl").read_text())["prompt_full"]
+    assert (doc.read_text() in prompt) == (limit == "4")
+    assert_binding_notice(prompt)
 
 
 def test_delivery_preserves_inline_utf8_and_snapshots_binary(tmp_path, capsys):
@@ -1557,9 +1600,11 @@ def test_resume_binding_uses_only_accepted_v2_evidence(tmp_path, capsys, previou
     capsys.readouterr()
     calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
     assert calls[0]["resume"] == "accepted-test-session"
+    assert_claude_limits(calls[0])
     prompt = calls[0]["prompt_full"]
     assert "Updated body for change" in prompt and "Original body for add" in prompt and "Original body for role" in prompt
     if previous_version == 2 and validation_code in (0, 10):
+        assert_binding_notice(prompt)
         assert "Original body for same" not in prompt
         assert f"前回から変更なし（sha256={prior_refs[0]['sha256']}、本文を省略）" in prompt
         removed = prompt.split("### 現在の根拠ではない文書", 1)[1]
@@ -1714,9 +1759,9 @@ def test_release_version_matches_package_metadata(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "review-run 0.8.14"
+    assert capsys.readouterr().out.strip() == "review-run 0.8.15"
     metadata = tomllib.loads((SRC_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == "0.8.14"
+    assert metadata["project"]["version"] == "0.8.15"
     assert "SpecDock" not in metadata["project"]["description"]
 
 
@@ -1836,7 +1881,7 @@ def test_end_to_end_flows() -> None:
 
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             assert len(calls) == 1
-            assert calls[0]["has_api_key"] is True and calls[0]["bare"] is True
+            assert calls[0]["has_api_key"] is True and calls[0]["bare"] is False
             assert "共通レビュー規約" in calls[0]["prompt_head"], calls[0]["prompt_head"]
             assert ".review-home/anthropic" in (calls[0]["config_dir"] or "")
             assert calls[0]["resume"] is None

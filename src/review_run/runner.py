@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -464,13 +465,14 @@ def build_prompt(
         render_prior_obligations(prior_context.obligations, prior_context.details) if prior_context else ""
     )
 
+    static_rule = "試験や計算を動かさない。確かめられない点は、確かめ方と一緒に指摘へ書く。"
     if is_resuming:
         resume_tpl = load_prompt_file("re-review-resume.md").format(
             prev_sha=prev_sha,
             expected_sha=expected_sha,
         )
         sections = [
-            resume_tpl,
+            resume_tpl, static_rule,
             f"## 実行対象\n- kind: `{cfg.kind}`\n- repository: `{cfg.repo_root}`\n- expected_sha: `{expected_sha}`\n- previous_sha: `{prev_sha}`",
         ]
         if response_text:
@@ -494,7 +496,7 @@ def build_prompt(
         f"- contract_dir: `{cfg.contract_dir}`\n"
         f"- output_schema: `{schema_file}`"
     )
-    sections = [common_role, kind_guide, binding_block]
+    sections = [common_role, static_rule, kind_guide, binding_block]
 
     if method_file.is_file():
         sections.append(f"## 詳細契約メソッド ({method_file.name})\n{method_file.read_text(encoding='utf-8').strip()}")
@@ -555,6 +557,22 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _claude_tool_args(review_dir: Path) -> list[str]:
+    command = shlex.join(["node", str(PACKAGE_ROOT / "claude_git.mjs")])
+    # Claude treats hook exit 2 as blocking, including when Node cannot start.
+    hook = {"type": "command", "command": command + " || exit 2"}
+    settings = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}
+    args = [
+        "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk",
+        "--tools", "Read,Grep,Glob,Bash", "--allowedTools", "Read,Grep,Glob",
+        "--settings", json.dumps(settings),
+    ]
+    snapshots = review_dir / "spec-snapshot"
+    if snapshots.is_dir() and not snapshots.is_symlink():
+        args.extend(["--add-dir", str(snapshots.resolve())])
+    return args
+
+
 def _invoke_anthropic(
     cfg: RunConfig,
     candidate: Candidate,
@@ -565,11 +583,15 @@ def _invoke_anthropic(
 ) -> InvokeResult:
     env = os.environ.copy()
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    env.pop("CLAUDE_CODE_SIMPLE", None)
     home_dir: Path | None = None
     if candidate.billing_tier == "api_credit":
         home_dir = cfg.review_dir / ".review-home" / "anthropic"
         home_dir.mkdir(parents=True, exist_ok=True)
         env["CLAUDE_CONFIG_DIR"] = str(home_dir)
+        # --bare skips settings hooks, including the Git guard.
+        for key in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"):
+            env.pop(key, None)
         env["ANTHROPIC_API_KEY"] = api_key
     else:
         # Subscription tier: explicitly strip API keys so OAuth subscription is used cleanly
@@ -579,8 +601,7 @@ def _invoke_anthropic(
     cmd = [
         cfg.claude_cmd,
         "-p",
-        "--allowedTools",
-        "Read,Grep,Glob",
+        *_claude_tool_args(cfg.review_dir),
         "--output-format",
         "json",
         "--json-schema",
@@ -590,10 +611,7 @@ def _invoke_anthropic(
         "--effort",
         candidate.effort,
     ]
-    if candidate.billing_tier == "api_credit":
-        cmd.append("--bare")
-    else:
-        cmd.extend(["--permission-mode", "plan"])
+
     if resume_session_id:
         cmd.extend(["--resume", resume_session_id])
 
