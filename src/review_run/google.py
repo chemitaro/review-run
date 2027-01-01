@@ -504,19 +504,66 @@ def parse_answer(answer):
     return strict(match[1].encode())
 
 
+def read_diagnostic(expected, obj):
+    """Say which documents lack a proof and how, without any mark, text or free-form words."""
+    def rows(value):
+        return [r for r in value if isinstance(r, dict) and type(r.get("id")) is int] if isinstance(value, list) else []
+
+    def differs(mark, right):
+        if mark == right:
+            return None
+        if not isinstance(mark, str):
+            return "unknown"
+        if mark in marks:
+            return "other_mark"
+        # One character replaced, lost or added. An unread mark never comes this close by chance.
+        pairs = ((right[i + 1:], mark[i:], mark[i + 1:], right[i:]) for i in range(len(right))
+                 if mark[:i] == right[:i])
+        if any(r1 in (m0, m1) or m1 == r0 for r1, m0, m1, r0 in pairs) or mark[:-1] == right:
+            return "typo"
+        return "unknown"
+
+    marks = {e[k] for e in expected for k in ("first", "last")}
+    ids = [e["id"] for e in expected]
+    reads = rows(obj["reads"])
+    reported = {r["id"] for r in rows(obj["read_errors"])}
+    given = [r["id"] for r in reads]
+    # Compare the order only when every document appears once.
+    order = given if sorted(given) == ids else ids
+    items = []
+    for e, at in zip(expected, order):
+        found = [r for r in reads if r["id"] == e["id"]]
+        item = {}
+        if not found:
+            item["missing"] = True
+        elif len(found) > 1:
+            item["duplicate"] = True
+        for key in ("first", "last"):
+            if found and (kind := differs(found[0].get(key), e[key])):
+                item[key] = kind
+        if at != e["id"]:
+            item["order"] = True
+        if e["id"] in reported:
+            item["read_error"] = True
+        if item:
+            items.append(dict(id=e["id"], **item))
+    extra = len([i for i in given if i not in ids])
+    return dict(check="reads", source="copy", total=len(expected), mismatched=len(items), items=items,
+                **({"unexpected": extra} if extra else {}))
+
+
 def check_reads(files, obj):
     expected = []
     for item in files:
         lines = web.copy_lines(item)
         expected.append(dict(id=item["id"], first=lines[0], last=lines[-1]))
-    require(
+    if not (
         obj["read_errors"] == []
         and isinstance(obj["reads"], list)
         and len(expected) == len(obj["reads"])
-        and all(type(r["id"]) is int and r == e for r, e in zip(obj["reads"], expected)),
-        "read_incomplete",
-        20,
-    )
+        and all(type(r["id"]) is int and r == e for r, e in zip(obj["reads"], expected))
+    ):
+        raise Stop("read_incomplete", 20, read_diagnostic(expected, obj))
 
 
 def partial_reads(row):
@@ -657,6 +704,7 @@ def summary(cfg, series, row):
         error=row.get("rejected") or row.get("reason", "recover_required"),
         detail=row.get("rejection_detail") or (row["attempts"][-1].get("message") if row.get("attempts") else None),
         **({"next_action": "backup"} if row.get("reason") == "model_mismatch" else {}),
+        **({"diagnostic": row["diagnostic"]} if row.get("diagnostic") else {}),
         **(dict(split=dict(zip(("number", "total"), progress(row)))) if len(requests(row)) > 1 else {}),
         recoverable=series.state["pending"] is not None,
         state=str(series.path / "state.json"),
@@ -1085,6 +1133,8 @@ def advance(cfg, series, start=False, abandon=None, reason=None, queue=None):
         return publish(cfg, series, row)
     except (Stop, OSError) as exc:
         reason = str(exc) if isinstance(exc, Stop) else "publication_failed"
+        if reason == "read_incomplete":
+            row["diagnostic"] = exc.diagnostic
         if reason == "queue_closed" and "part" in row:
             return failed(cfg, series, row, reason, "invalid")
         if reason == "queue_closed" or (start and not row["attempts"] and row.get("rejected")):

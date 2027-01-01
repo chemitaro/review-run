@@ -661,6 +661,18 @@ COPY_CHARS = 200_000
 # A review that needs more reads is split into several questions of one conversation, never refused.
 MAX_READS = 90
 MAX_TURNS = 3
+# Gemini copies two marks per document into its answer. With 32 characters it miscopied about one mark
+# in 500, and a single slip rejects the whole review. Guessing both short marks is still a 1 in 2**61 chance.
+MARK_CHARS = 8
+
+
+def new_mark(used):
+    """Return an unused mark. It starts with a letter, so that JSON never turns it into a number."""
+    while True:
+        mark = secrets.choice("abcdef") + secrets.token_hex(MARK_CHARS)[:MARK_CHARS - 1]
+        if mark not in used:
+            used.add(mark)
+            return mark
 
 
 def split_copy(name, raw):
@@ -767,16 +779,17 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
         emit(name, raw)
     entries = []
     copies = []
+    marks = set()
     bindings = data.fixed["bindings"]["spec_bindings"]
     for i, (name, raw) in enumerate(data.files.items()):
         # Check the whole source first, so that no boundary can hide a value.
         text_only(raw, 20, f"read-{len(entries)}.txt", "copy", name, data.patch_paths.get(name, ()))
-        require(len(raw) + 66 <= 4 * MIB, "snapshot_limit", 20)  # two 32-character marks and their LFs
+        require(len(raw) + 2 * (MARK_CHARS + 1) <= 4 * MIB, "snapshot_limit", 20)  # two marks and their LFs
         parts = split_copy(name, raw)
         require(len(entries) + len(parts) <= 256, "snapshot_limit", 20)
         role = bindings[i]["role"] if i < len(bindings) else "change"
         for part, (line, piece) in enumerate(parts, 1):
-            first, last = secrets.token_hex(16), secrets.token_hex(16)
+            first, last = new_mark(marks), new_mark(marks)
             entry = dict(id=len(entries), source=name, role=role)
             if len(parts) > 1:
                 entry.update(part=part, parts=len(parts), start_line=line)

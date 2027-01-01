@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -2110,13 +2111,13 @@ def test_snapshot_input_sealed(repo, cli, kind):
 def test_snapshot_limit_file(repo, cli, delta):
     doc = repo.repo_root / "doc.md"
     body = (b"a" * 99 + b"\n") * 41942
-    doc.write_bytes(body + b"a" * (4 * 1024**2 - 66 + delta - len(body)))
+    doc.write_bytes(body + b"a" * (4 * 1024**2 - 18 + delta - len(body)))
     git(repo.repo_root, "commit", "-qam", "size")
     info = cli("--preview", rc=20 if delta > 0 else 0)
     if delta > 0:
         assert info["error"] == "snapshot_limit" and "diagnostic" not in info
     else:
-        assert sum(Path(f["path"]).stat().st_size - 66 for f in info["files"]) + 66 == 4 * 1024**2 + delta
+        assert sum(Path(f["path"]).stat().st_size - 18 for f in info["files"]) + 18 == 4 * 1024**2 + delta
 
 
 def test_snapshot_limit_slots(repo, cli, tmp_path):
@@ -3693,6 +3694,74 @@ def test_bundle_read_incomplete(repo, cli, tmp_path, missing):
         assert info["validated"]
     else:
         assert info["error"] == "read_incomplete"
+
+
+def test_marks_are_short_and_never_look_like_numbers(repo):
+    info = bundle_preview(repo, {f"f{i}": b"x\n" for i in range(200)})
+    marks = [r[k] for r in payload_reads(info["files"]) for k in ("first", "last")]
+    # Gemini miscopied one of 396 long marks. A number would also lose its quotes or leading zeros.
+    assert len(set(marks)) == 400 and all(re.fullmatch("[a-f][0-9a-f]{7}", m) for m in marks)
+    prompt = Path(info["prompt"]).read_text()
+    assert not any(f'"{m}"' in prompt for m in marks)
+
+
+def payload_reads(files):
+    reads = []
+    for f in files:
+        rows = Path(f["path"]).read_bytes().decode().split("\n")
+        reads.append(dict(id=f["id"], first=rows[f.get("first_line", 1) - 1],
+                          last=rows[f.get("last_line", len(rows)) - 1]))
+    return reads
+
+
+def typo(mark):
+    return mark[:3] + ("0" if mark[3] != "0" else "1") + mark[4:]
+
+
+@pytest.mark.parametrize("case,items", [
+    ("typo", [dict(id=1, first="typo")]),
+    ("short", [dict(id=1, last="typo")]),
+    ("other", [dict(id=1, first="other_mark", last="other_mark")]),
+    ("invented", [dict(id=2, last="unknown")]),
+    ("missing", [dict(id=0, missing=True)]),
+    ("duplicate", [dict(id=1, missing=True), dict(id=2, duplicate=True)]),
+    ("reported", [dict(id=1, read_error=True)]),
+    ("order", [dict(id=0, order=True), dict(id=1, order=True)]),
+    ("extra", []),
+])
+def test_read_mismatch_diagnostic(repo, cli, tmp_path, case, items):
+    commit_docs(repo, {"a.md": "a\n", "b.md": "b\n", "c.md": "c\n"})
+    preview = cli("--preview")
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()))
+    reads = obj["reads"]
+    marks = [r[k] for r in reads for k in ("first", "last")]
+    if case == "typo":
+        reads[1]["first"] = typo(reads[1]["first"])
+    elif case == "short":
+        reads[1]["last"] = reads[1]["last"][:-1]
+    elif case == "other":
+        reads[1].update(first=reads[2]["first"], last=reads[0]["last"])
+    elif case == "invented":
+        reads[2]["last"] = "zzzzzzzz"
+    elif case == "missing":
+        del reads[0]
+    elif case == "duplicate":
+        reads[1] = dict(reads[2])
+    elif case == "reported":
+        obj["read_errors"] = [dict(id=1, reason="timeout")]
+    elif case == "order":
+        reads[:2] = reads[1::-1]
+    else:
+        reads.append(dict(id=7, first="x", last="y"))
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=20)
+    assert info["error"] == "read_incomplete"
+    found = info["diagnostic"]
+    assert found == dict(check="reads", source="copy", total=3, mismatched=len(items), items=items,
+                         **(dict(unexpected=1) if case == "extra" else {}))
+    saved = Path(info["failed_run"]).read_text()
+    assert json.loads(saved)["diagnostic"] == found
+    assert not any(m in saved or m in json.dumps(info) for m in marks)
 
 
 def test_bundle_tampered(repo, cli, tmp_path):
