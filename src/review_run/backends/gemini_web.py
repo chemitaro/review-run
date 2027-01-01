@@ -830,6 +830,7 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
                 instructions["already_read"] = [
                     dict(id=e["id"], source=e["source"]) for g in groups[:-1] for e in g
                 ]
+        template = template.replace("{example}", example(cfg.kind))
         guidance = "" if candidate.get("conv") or number > 1 else "過去の会話に頼らず、"
         body = (
             (data.instructions + "\n" + template.replace("{guidance}", guidance) + "\n" + encode(instructions).decode())
@@ -868,12 +869,40 @@ part と parts がある写しは1つの資料を分けたものなので、同�
 VERDICT = """出力は json コードブロック1つのみ。キーは result（上記 schema）、dispositions、reads、read_errors の4つ。
 kind が spec か code なら、result に overall_confidence_score（0から1の数値）を必ず入れる。
 同じく、result の review_status_reason は合格でも理由を文字列で書く。null や空文字にしない。
+{example}
 reads は今回読めた写しの {id, first, last}（先頭と末尾の識別子）を一覧順に各1件。束の中の資料も id ごとに1件とする。推測で補わない。
 読み直し後も残る不足だけを read_errors に全件記載し、なければ []。
 dispositions は gate では []、他は prior の順に {obligation_id, kind, status, evidence, current_index}。
 dispositions の kind は前の指摘の kind（常に "finding"）をそのまま写す。
 status は closed/disproved/superseded/still_open。今回の SHA に基づく根拠を書き、still_open だけ今回の P0/P1 の0始まり添字、他は null。
 gate の処分は result.prior_obligation_dispositions に全件記載。今回の依頼は次の JSON。"""
+# One complete entry per list. The tests hold the field names against the contract. Gemini must replace every value.
+LOW = dict(title="[P2] 仮の題名（見本）", body="仮の本文（見本）", confidence_score=0.5, priority=2)
+EXAMPLE_PATH = "見本の場所/仮のファイル名.txt"
+EXAMPLES = {
+    "spec": dict(findings=dict(
+        LOW, artifact_location=dict(repository_relative_path=EXAMPLE_PATH, section_or_line="仮の節名（見本）"))),
+    "code": dict(findings=dict(
+        LOW, code_location=dict(repository_relative_path=EXAMPLE_PATH, line_range=dict(start=1, end=2)))),
+    "quality-gate": dict(
+        findings=dict(
+            id="FQG-EXAMPLE-PLACEHOLDER", severity="P2", perspective="仮の観点ID（見本）", title="仮の題名（見本）",
+            location=EXAMPLE_PATH + ":1", evidence="仮の根拠（見本）", impact="仮の影響（見本）",
+            root_cause="仮の原因（見本）", recommendation="仮の推奨（見本）"),
+        perspectives=dict(id="仮の観点ID（見本）", status="complete", summary="仮の確認結果（見本）"),
+    ),
+}
+
+
+def example(kind):
+    lines = [f"見本 result.{name}[]: {encode(item).decode().strip()}" for name, item in EXAMPLES[kind].items()]
+    return "\n".join([
+        "次の見本は result の配列に入れる1件の完全な形。欄の名前はこのとおりに全部書き、別の名前、追加、省略は不可。"
+        "値はすべて仮なので、写さず実際の値に置き換える。見本の値が残る回答は無効。指摘がなければ findings は []。",
+        *lines,
+    ])
+
+
 # A split review reads in every question and judges only in the last one.
 PARTIAL = """この審査は資料が多いため、同じ会話の{total}回の依頼に分けた。今回は{number}回目で、今回の files の読取りだけを行う。判定はまだ出さない。上の schema と出力の指示は最後の回で使う。
 出力は json コードブロック1つのみ。キーは reads、read_errors、notes の3つ。

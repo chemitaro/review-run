@@ -237,9 +237,16 @@ spec と code で Gemini の回答に `overall_confidence_score` だけがない
 
 0.8.18 からは、spec と code の合格で指摘が0件のとき、`review_status_reason` が `null` でも結果を捨てません。合否・指摘・読了の証明は変えず、この欄にだけ review-run が補ったと分かる固定の文を入れ、`warnings` に `corrected_null_review_status_reason` を記録します。不合格、指摘がある回答、説明に「未確認」などの語がある回答、欄の欠落や空文字は、これまでどおり終了20です。
 
+**見本と欄の名前（0.8.21 以降）**　依頼文に、指摘1件（quality-gate は観点1件も）の完全な見本を、契約と同じ欄の名前と仮の値で載せます。見本の値が残る回答は終了20（validation_failed）です。欄の名前だけが違う次の回答は、契約の名前に直し、`warnings` に `corrected_field_name` と、場所（`field`）・元の名前（`from`）・直した名前（`to`）を記録します。値、合否、重大度、行番号は変えず、直した後に契約のすべての検査を行います。
+
+- code の `code_location` で、`repository_relative_path` の代わりに `absolute_file_path` があり、値が一覧にある資料の相対パスと一致するとき（差分と回答メモは除く）
+- quality-gate の `perspectives` で、`id` の代わりに `perspective` か `name` があり、値がキャンペーンの同じ順番の観点と一致するとき
+
+どちらも、その場所で欠けた必須の欄が1つ、契約にない欄が1つのときだけです。ほかの名前や、ほかの誤りが重なる回答は、これまでどおり終了20です。
+
 **無効の診断（0.8.18 以降）**　次の2つの終了20では、標準出力と失敗記録の `diagnostic` に理由を載せます。回答の本文と識別行の値は出しません。
 
-- `validation_failed`：`check` は `validation`、`errors` は誤りのあった欄（`field`）と種類（`problem`）です。種類は `missing`、`unexpected`（契約にない欄。名前は出さず、親の位置だけ）、`type`、`value`、`range`、`length`、`format`、`mismatch`、`contradiction`、`invalid` です。
+- `validation_failed`：`check` は `validation`、`errors` は誤りのあった欄（`field`）と種類（`problem`）です。種類は `missing`、`unexpected`（契約にない欄。名前は出さず、親の位置だけ）、`type`、`value`、`range`、`length`、`format`、`mismatch`、`contradiction`、`invalid`、`example`（依頼文の見本の値が残っている。0.8.21 以降）です。
 - `read_incomplete`：`check` は `reads`、`total` は全件数、`mismatched` は合わなかった件数、`items` は資料の `id` と種類です。種類は `missing`（欠け）、`duplicate`（重複）、`order`（順序違い）、`read_error`（Gemini が未読と申告）と、`first`・`last`（先頭・末尾の識別行の違い）です。識別行の違いは `other_mark`（別の識別行）、`ambiguous`（1文字違いで複数の識別行に近い）、`unknown`（その他）に分けます。一覧にない id があれば `unexpected` に件数を出します。
 
 spec と code の再審査で `dispositions` の `kind` が別の文字列なら、他の検査に通った場合に限り、保存する証跡では前の指摘の `"finding"` に戻します。補正が複数件でも meta と check と標準出力の `warnings` に `corrected_disposition_kind` を1つ記録します。`kind` の欠落や文字列以外の値は引き続き無効です。

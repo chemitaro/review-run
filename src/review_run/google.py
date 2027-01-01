@@ -523,6 +523,70 @@ def null_pass_reason(kind, result):
     )
 
 
+# Only names that Gemini really used, as (wrong name, contract name): the location of a code finding, and a
+# perspective of a quality gate.
+MISNAMED = {
+    "code": [("absolute_file_path", "repository_relative_path")],
+    "quality-gate": [("perspective", "id"), ("name", "id")],
+}
+
+
+def correct_field_names(cfg, manifest, campaign, result):
+    """Rename a field when its meaning is certain. Values stay as they are; the contract check follows."""
+    names = MISNAMED.get(cfg.kind)
+    items = result.get("findings" if cfg.kind == "code" else "perspectives") if isinstance(result, dict) else None
+    if not names or not isinstance(items, list):
+        return []
+    schema = strict(schema_path_for(cfg.contract_dir, cfg.kind).read_bytes())
+    if cfg.kind == "code":
+        node = schema.get("$defs", {}).get("code_location", {})
+        fixed = manifest["fixed"]
+        # Diffs and the response note are listed copies, but not places in the reviewed tree.
+        other = {label for *_, label in fixed["ranges"]}
+        if note := fixed["response_note"]:
+            other.add(os.path.relpath(note["path"], cfg.repo_root))
+        sources = {f["source"] for f in manifest["files"]} - other
+    else:
+        node = schema.get("properties", {}).get("perspectives", {}).get("items", {})
+        active = strict(campaign.read_bytes())["active_perspectives"]
+    corrected = []
+    for i, item in enumerate(items):
+        place = f"perspectives[{i}]"
+        if cfg.kind == "code":
+            place = f"findings[{i}].code_location"
+            item = item.get("code_location") if isinstance(item, dict) else None
+        if not isinstance(item, dict):
+            continue
+        missing = set(node.get("required", [])) - item.keys()
+        extra = item.keys() - node.get("properties", {}).keys()
+        for wrong, right in names:
+            if missing != {right} or extra != {wrong}:
+                continue
+            value = item[wrong]
+            if isinstance(value, str) and (
+                value in sources and not value.startswith("/") if cfg.kind == "code" else active[i:i + 1] == [value]
+            ):
+                item[right] = item.pop(wrong)
+                corrected.append({"field": place, "from": wrong, "to": right})
+    return corrected
+
+
+def copied_example(kind, result):
+    """Find values of the prompt's example that came back as if they were a real entry."""
+    def walk(shown, value, place):
+        if isinstance(shown, dict):
+            for key, item in shown.items():
+                yield from walk(item, value.get(key) if isinstance(value, dict) else None, f"{place}.{key}")
+        elif isinstance(shown, str) and isinstance(value, str) and not re.fullmatch(r"P\d|complete", shown):
+            # The path stays an example with any line number, and the title with any priority.
+            if (web.EXAMPLE_PATH in shown and web.EXAMPLE_PATH in value
+                    or re.sub(r"^\[P\d\] ", "", shown) == re.sub(r"^\[P\d\] ", "", value).strip()):
+                yield dict(field=place, problem="example")
+
+    return [error for name, shown in web.EXAMPLES[kind].items()
+            for i, item in enumerate(result[name]) for error in walk(shown, item, f"{name}[{i}]")]
+
+
 def validation_diagnostic(contract_dir, kind, check):
     """Name the rejected fields and the kind of each error. Messages can quote the answer, so drop them."""
     known = set(strict(schema_path_for(contract_dir, kind).read_bytes()).get("properties", {}))
@@ -655,12 +719,14 @@ def validate(cfg, row, answer):
             obj["reads"] = [r for part in row["parts"] for r in part["reads"]] + obj["reads"]
         typos = check_reads(row["manifest"]["files"], obj)
         result = obj["result"]
-        corrected_kind = check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
         directory = Path(row["manifest"]["prompt"]).parent
         snapshots = {}
         for name, h in row["snapshots"].items():
             verified(directory / name, h)
             snapshots[name] = directory / name
+        # The dispositions compare findings with earlier ones, so the names come first.
+        renamed = correct_field_names(cfg, row["manifest"], snapshots.get("campaign.json"), result)
+        corrected_kind = check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
         with tempfile.TemporaryDirectory(dir=cfg.review_dir) as tmp:
             path = Path(tmp) / "result.json"
             null_reason = null_pass_reason(cfg.kind, result)
@@ -687,6 +753,8 @@ def validate(cfg, row, answer):
             and check["status"] == ("pass" if code == 0 else "fail")
         ):
             raise Stop("validation_failed", 20, validation_diagnostic(cfg.contract_dir, cfg.kind, check))
+        if copied := copied_example(cfg.kind, result):
+            raise Stop("validation_failed", 20, dict(check="validation", source="result", errors=copied))
         if missing_score:
             check["warnings"] = [MISSING_SCORE]
         if typos:
@@ -697,6 +765,12 @@ def validate(cfg, row, answer):
             ))
         if null_reason:
             check.setdefault("warnings", []).append(CORRECTED_REASON)
+        if renamed:
+            check.setdefault("warnings", []).append(dict(
+                code="corrected_field_name",
+                message="Gemini used another name for a contract field. review-run renamed it and kept its value.",
+                items=renamed,
+            ))
         if corrected_kind:
             check.setdefault("warnings", []).append(dict(
                 code="corrected_disposition_kind",
