@@ -191,9 +191,9 @@ code は --kind code と専用の packet、quality-gate は --kind quality-gate 
 2. 同じコマンドの --preview だけを `--approve-input <表示されたsha256>` に置き換えます。制御資料や引数を変える場合は再準備します。結果は0が合格、10が検証済み不合格、20が未取得です。最新の検証済み結果は latest.meta.json に対応します。途中の単独ファイルは使いません。
 3. 再評価は変更を commit し、再 pin 後、準備と承認の両方に --resume を付けます。任意の明示 ID は使えず、直近の回答の会話だけを最大3問まで継続できます。review-response.md を review-dir に置くか --response-note で指定します。自動検出は --no-response-note で止まります。新しい会話に移る場合は --resume を外します。読取不備で20でも回答済みの位置は進み、最後の0/10の義務は新会話にも引き継ぎます。通常2回と回復判断の管理は呼出し側が担います。
 
-### SpecDock の正本を含める（0.3.3 以降）
+### SpecDock の正本を含める（0.3.3 以降、code は 0.8.17 以降）
 
-Google の spec の `documents` と quality-gate の `authority_paths` では、対象と同じ clone の main checkout にある `spec-dock/.canonical` も使えます。開発用の linked worktree からも指定できます。code、回答メモ、packet、campaign の置き場所には例外がありません。
+Google の spec・code の `documents` と quality-gate の `authority_paths` では、対象と同じ clone の main checkout にある `spec-dock/.canonical` も使えます。開発用の linked worktree からも指定できます。回答メモ、packet、campaign の置き場所には例外がありません。code の審査対象は正本を渡しても変わらず、対象 repo の清浄な HEAD と `range` の差分に固定します。
 
 1. `spec-dock canonical status --offline --json` で catalog の登録先と head を確認します。review-run 自体は Git の worktree 登録、ブランチ `spec-dock/canonical`、共通 Git ディレクトリ、追跡済みの `.spec-dock-canonical.json`（format 1）を照合します。
 2. 下の例で scope を実際の正本ディレクトリに置き換えます。対象は requirement、design、plan、spec の .md と .cue だけです。各文書には実体の絶対パスと SHA-256 が必須です。リンク、隠しディレクトリ、秘密名、バイナリ、非 UTF-8、未追跡、正本 HEAD の通常 blob と異なる内容は送れません。SpecDock の保存が終わってから固定してください。
@@ -208,7 +208,7 @@ review-run pin --repo . --dir "$scope" --packet .workbench/packet.json
 review-run pin --repo . --dir "$scope" --format authority-paths
 ```
 
-spec の再審査では再固定し、前回の検証済み回と直近の回答済み回から変更・追加・除外した正本の旧新本文も確認します。比較用の写しも送信対象です。旧版を送れないときは承認しません。gate の campaign は固定です。authority の変更には別の campaign と未解決事項の引き継ぎが必要です。
+spec と code の再審査では再固定し、前回の検証済み回と直近の回答済み回から変更・追加・除外した正本の旧新本文も確認します。比較用の写しも送信対象です。旧版を送れないときは承認しません。gate の campaign は固定です。authority の変更には別の campaign と未解決事項の引き継ぎが必要です。
 
 ### 資料の読み落とし
 
