@@ -359,6 +359,14 @@ def render_spec_section(docs: list[BoundDoc], prev_meta: dict[str, Any], is_resu
     current = {(doc.ref.role, doc.ref.path) for doc in docs}
     lines = ["## 参照仕様書（正本・固定済み）"]
 
+    if docs:
+        lines.append(
+            "今回の参照仕様書は、expected_sha の Git blob または指定の SHA-256 と review-run が起動前に照合済み。"
+            "写しがある場合は照合したものと同じバイト列です。本文を省略した文書も今回照合しています。"
+            "SHA-256 の再計算は不要で、計算できなくても照合失敗ではない。"
+            "repository・branch・expected_sha・worktree を確認し、文書を含め実際に不一致を見つけたら中止して報告してください。"
+        )
+
     for d in docs:
         if previous.get((d.ref.role, d.ref.path)) == d.sha256:
             lines.append(f"- `{d.ref.path}` ({d.ref.role}): 前回から変更なし（sha256={d.sha256}、本文を省略）")

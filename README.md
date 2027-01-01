@@ -3,6 +3,12 @@
 固定した仕様書を使う、ベンダー非依存の統合レビュー CLI（`spec` / `code` / `quality-gate`）。
 Codex と Claude Code の新規・再開レビューでは、両課金経路でローカルの自動メモリの読み込みと生成を無効にします。
 
+## Claude Code の読み取り制限（0.8.15 以降）
+
+新規・再開とも Claude Code 2.1.248 以上、Node.js 24 以上、Git 2.45 以上を使用します。両課金経路で `--restricted` と `--strict-mcp-config` を指定し、利用者・プロジェクトの設定や MCP サーバーを読み込みません。管理者の設定は適用されます。ファイルの読み取りと検索に加え、単独の `git diff --stat` などを使えます。Bash の入力は PreToolUse で検査し、許可した Git 操作だけを Pi と共通の引数検査・時間制限・出力制限付きで実行します。パイプや複合コマンドは使えません。
+
+spec・code の packet の documents と quality-gate の campaign の authority_paths は、起動前に Git blob または指定の SHA-256 と照合します。審査役は本文を省略した再開でも再計算不要です。実際に不一致を見つけたら審査を中止して報告します。
+
 ## Gemini Web の専用経路
 
 `--provider google` を明示したときだけ、Gemini Web の Task を購読枠で使います。auto、API 課金、自動再送、他候補への切替はありません。全体または Google の billing が api-only なら終了3です。モデルは `--model neon` または設定例の指定が必要です。既定の backend は gemini-web です。defaults.provider に google、Google の api_backend・effort、別モデル、別 backend、明示の --effort、--no-validate は終了64です。
