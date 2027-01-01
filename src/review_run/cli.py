@@ -179,7 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
         const="latest",
         default=None,
         metavar="SESSION_ID",
-        help="Continue a previous reviewer session: bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. Omit for a fresh session (default).",
+        help="Bare `--resume` continues latest.meta.json in review-dir; `--resume <SESSION_ID>` continues that exact session. For a digest-rejected session, bare resume starts fresh and an explicit ID returns 64. Omit for a fresh session (default).",
     )
     sp_run.add_argument("--with-prior", action="store_true", help="On a fresh session, inject the prior P0/P1 findings from latest.meta.json and the author's response note. quality-gate passes the prior obligations on every route regardless of this flag.")
     for flag, action in REMOVED_RUN_OPTIONS.items():
@@ -216,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pin.add_argument("--dir", action="append", default=[], metavar="DIR", help="Directory of specification files (repeatable)")
     sp_pin.add_argument("--format", default="packet", metavar="{packet,authority-paths}", help="Output format (default: packet)")
     sp_pin.add_argument("--packet", metavar="FILE", help="JSON packet to update (required for packet format)")
-    sp_pin.add_argument("--replace", action="store_true", help="Replace the packet documents instead of appending")
+    sp_pin.add_argument("--replace", action="store_true", help="Replace documents and refresh existing HEAD, worktree and round-N.json output bindings")
     sp_pin.add_argument("--dry-run", action="store_true", help="Print the resulting packet without writing it")
     return p
 

@@ -145,12 +145,12 @@ def write_json(path: Path, record: dict[str, Any], *, exclusive: bool = False) -
         stream.write(contents)
 
 
-def save_failed_run(review_dir: Path, attempts: list[dict[str, Any]], bindings: dict[str, Any]) -> Path:
+def save_failed_run(review_dir: Path, record: dict[str, Any]) -> Path:
     failed_dir = review_dir / "failed-runs"
     failed_dir.mkdir(exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = failed_dir / f"{timestamp}-{uuid4().hex[:12]}.json"
-    write_json(path, {"attempts": attempts, **bindings}, exclusive=True)
+    write_json(path, record, exclusive=True)
     return path
 
 
@@ -238,7 +238,8 @@ def next_round_output(review_dir: Path) -> tuple[int, Path]:
     existing = sorted(review_dir.glob("round-*.json"))
     max_n = 0
     for p in existing:
-        m = re.fullmatch(r"round-(\d+)\.json", p.name)
+        # A digest rejection reserves its number with a check alone.
+        m = re.fullmatch(r"round-(\d+)(?:\.check)?\.json", p.name)
         if m:
             max_n = max(max_n, int(m.group(1)))
     n = max_n + 1
@@ -850,6 +851,16 @@ def _invoke_pi(
     return InvokeResult(payload=payload, session_id=run.session_id, usage=run.usage, home_dir=str(home), cli_exit_code=0)
 
 
+def session_was_rejected(review_dir: Path, session_id: str) -> bool:
+    for path in (review_dir / "failed-runs").glob("*.json"):
+        record = load_meta(path)
+        if record.get("reason_code") == "worktree_changed" and session_id in (
+            record.get("session_id"), record.get("resumed_session_id"),
+        ):
+            return True
+    return False
+
+
 def find_session_meta(review_dir: Path, session_id: str, latest: dict[str, Any] | None = None) -> dict[str, Any]:
     def round_number(path: Path) -> int:
         match = re.fullmatch(r"round-(\d+)\.meta\.json", path.name)
@@ -904,7 +915,8 @@ def resolve_resume(
     if cfg.resume_target == "latest":
         if route == previous_route:
             session_id = prev_meta.get("session_id")
-            return str(session_id) if session_id else None
+            if session_id and not session_was_rejected(cfg.review_dir, str(session_id)):
+                return str(session_id)
         return None
     if explicit_owner is None or route == previous_route:
         return cfg.resume_target
@@ -1059,6 +1071,8 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
     prev_meta = latest_meta
     explicit_owner = None
     if cfg.resume_target and cfg.resume_target != "latest":
+        if session_was_rejected(cfg.review_dir, cfg.resume_target):
+            return 64, {"ok": False, "error": "resume session was rejected after a worktree change; omit the ID"}
         session_meta = find_session_meta(
             cfg.review_dir, cfg.resume_target, (strict_latest or {}) if quality_gate else None,
         )
@@ -1243,7 +1257,7 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
             continue
 
     if payload is None or chosen is None:
-        failed_run_path = save_failed_run(cfg.review_dir, attempts, bindings)
+        failed_run_path = save_failed_run(cfg.review_dir, {"attempts": attempts, **bindings})
         return 20, {
             "ok": False, "exit_code": 20, "error": "review execution failed: all candidates failed",
             "attempts": attempts, "failed_run_path": str(failed_run_path),
@@ -1295,6 +1309,26 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
         "validation_exit_code": None,
         "prior_obligations": prior_context.meta_record() if prior_context else None,
     }
+    digest_after = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
+    if digest_before and digest_after and digest_before != digest_after:
+        error = "worktree digest changed during read-only review; result rejected"
+        meta_record["requested_output_path"] = meta_record.pop("output_path")
+        failed_run_path = save_failed_run(cfg.review_dir, {
+            **meta_record, "error": error, "reason_code": "worktree_changed",
+            "resumed_session_id": resume_sid if resumed_used else None,
+        })
+        check_path = output_path.with_suffix(".check.json")
+        try:
+            write_json(check_path, {
+                "kind": cfg.kind, "valid": False, "status": None, "errors": [error],
+            }, exclusive=True)
+        except FileExistsError:
+            return 64, {"ok": False, "error": f"output companion path already exists: {check_path}"}
+        return 20, {
+            "ok": False, "exit_code": 20, "error": error, "failed_run_path": str(failed_run_path),
+            "check_path": str(check_path), "validated": False, **route_summary,
+        }
+
     meta_path = output_path.with_suffix(".meta.json")
     try:
         write_json(output_path, payload, exclusive=cfg.output_path is not None)
@@ -1305,13 +1339,6 @@ def _execute_review(cfg: RunConfig, stack: ExitStack) -> tuple[int, dict[str, An
     except FileExistsError:
         output_path.unlink()
         return 64, {"ok": False, "error": f"output companion path already exists: {meta_path}"}
-
-    digest_after = get_worktree_digest(cfg.contract_dir, cfg.repo_root)
-    if digest_before and digest_after and digest_before != digest_after:
-        return 20, {
-            "ok": False, "exit_code": 20, "error": "worktree digest changed during read-only review; result rejected",
-            **route_summary,
-        }
 
     exit_code = 0
     check_path: Path | None = None

@@ -567,7 +567,8 @@ def test_pi_digest_rejects_result_without_advancing_latest(tmp_path, monkeypatch
     assert "worktree digest changed" in rejected["error"]
     assert tracked.read_text() == "changed during Pi review"
     assert latest.read_bytes() == accepted
-    assert not latest.with_name("round-2.check.json").exists()
+    check = json.loads(latest.with_name("round-2.check.json").read_bytes())
+    assert check["valid"] is False and check["errors"] == [rejected["error"]]
 
 
 def test_pi_api_credit_fallback_is_shown_in_summary_meta_and_stderr(tmp_path, monkeypatch, capsys, clock):

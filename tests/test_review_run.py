@@ -92,6 +92,8 @@ out = {{
 }}
 if mode == "unstructured":
     out["result"] = json.dumps(out.pop("structured_output"))
+if mode == "rotate-session":
+    out["session_id"] = "rotated-session"
 print(json.dumps(out))
 """,
         encoding="utf-8",
@@ -839,14 +841,7 @@ def test_latest_named_output_outside_review_dir_is_allowed(tmp_path, capsys):
     assert (tmp_path / "calls.jsonl").is_file()
 
 
-def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
-    contract_dir = make_fake_contracts(tmp_path)
-    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
-    assert run_mock_review(tmp_path, *args) == 0
-    result = json.loads(capsys.readouterr().out)
-    latest_path = Path(result["meta_path"]).with_name("latest.meta.json")
-    original = latest_path.read_bytes()
-
+def change_digest_once(contract_dir):
     digest_script = contract_dir / "worktree-digest.py"
     digest_script.write_text(
         "from pathlib import Path\n"
@@ -855,9 +850,92 @@ def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys):
         "marker.touch()\n",
         encoding="utf-8",
     )
-    assert run_mock_review(tmp_path, *args, "--no-validate") == 20
-    assert "digest changed" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("mode", ["auto", "explicit", "no-validate"])
+def test_changed_digest_rejects_review_before_updating_latest(tmp_path, capsys, mode):
+    contract_dir = make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    assert run_mock_review(tmp_path, *args) == 0
+    result = json.loads(capsys.readouterr().out)
+    latest_path = Path(result["meta_path"]).with_name("latest.meta.json")
+    original = latest_path.read_bytes()
+    output = latest_path.with_name("round-2.json")
+    extra = []
+    if mode == "explicit":
+        output = tmp_path / "custom.json"
+        extra = ["--output", str(output)]
+    elif mode == "no-validate":
+        extra = ["--no-validate"]
+
+    change_digest_once(contract_dir)
+    assert run_mock_review(tmp_path, *args, *extra) == 20
+    rejected = json.loads(capsys.readouterr().out)
+    assert "digest changed" in rejected["error"]
     assert latest_path.read_bytes() == original
+    assert not output.exists()
+    assert not output.with_suffix(".meta.json").exists()
+    failed = Path(rejected["failed_run_path"])
+    assert failed.parent == latest_path.parent / "failed-runs"
+    record = json.loads(failed.read_bytes())
+    assert record["error"] == rejected["error"]
+    assert record["session_id"] == "sess-anthropic-001"
+    assert "verdict" not in record
+    check = output.with_suffix(".check.json")
+    assert check.is_file()
+    assert Path(rejected["check_path"]) == check
+    diagnostic = json.loads(check.read_bytes())
+    assert diagnostic["valid"] is False
+    assert diagnostic["errors"] == [rejected["error"]]
+    assert diagnostic["status"] is None
+    assert run_mock_review(tmp_path, *args) == 0
+    retry = json.loads(capsys.readouterr().out)
+    assert retry["round"] == (2 if mode == "explicit" else 3)
+    assert json.loads(check.read_bytes()) == diagnostic
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_digest_rejection_prevents_reusing_session_but_keeps_accepted_prior(tmp_path, capsys, rotate):
+    contract_dir = make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test", "--kind", "quality-gate")
+    assert run_mock_review(tmp_path, *args) == 0
+    first = json.loads(capsys.readouterr().out)
+    prior = Path(first["output_path"])
+    session = json.loads(Path(first["meta_path"]).read_bytes())["session_id"]
+    prior.with_name("review-response.md").write_text("Read the accepted prior", encoding="utf-8")
+    if rotate:
+        (tmp_path / "mode.txt").write_text("rotate-session", encoding="utf-8")
+    change_digest_once(contract_dir)
+    assert run_mock_review(tmp_path, *args, "--resume") == 20
+    assert "digest changed" in json.loads(capsys.readouterr().out)["error"]
+
+    assert run_mock_review(tmp_path, *args, "--resume") == 0
+    retry = json.loads(capsys.readouterr().out)
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assert [call["resume"] for call in calls] == [None, session, None]
+    assert retry["resumed"] is False
+    assert "Read the accepted prior" in calls[-1]["prompt_full"]
+    assert "# Test requirements" in calls[-1]["prompt_full"]
+    assert json.loads(Path(retry["meta_path"]).read_bytes())["prior_obligations"]["source_path"] == str(prior)
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_explicit_resume_of_digest_rejected_session_stops_before_launch(tmp_path, capsys, reused):
+    contract_dir = make_fake_contracts(tmp_path)
+    args = ("--provider", "anthropic", "--billing", "sub-only", "--model", "test")
+    if reused:
+        assert run_mock_review(tmp_path, *args) == 0
+        capsys.readouterr()
+    change_digest_once(contract_dir)
+    flags = ["--resume"] if reused else ["--output", str(tmp_path / "custom.json")]
+    assert run_mock_review(tmp_path, *args, *flags) == 20
+    assert "digest changed" in json.loads(capsys.readouterr().out)["error"]
+    calls = tmp_path / "calls.jsonl"
+    before = calls.read_bytes()
+
+    assert run_mock_review(tmp_path, *args, "--resume", "sess-anthropic-001") == 64
+    assert "rejected" in json.loads(capsys.readouterr().out)["error"]
+    assert calls.read_bytes() == before
 
 
 def test_fresh_handoff_includes_only_prior_p0_p1_across_review_kinds(tmp_path, capsys):

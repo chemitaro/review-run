@@ -239,11 +239,13 @@ review-run recover --repo . --review-dir "$review_dir" --abandon "$request_id" -
 2. **既定は常にフレッシュ起動、`--resume [SESSION_ID]` で明示的に継続**
    - 引数なしで実行すると常に新しい白紙レビュアーで起動します（別のレビューへ誤って前回セッションを引き継ぐ事故を防止）。
    - `--resume` を付けるとレビューディレクトリ内の `latest.meta.json` の最新セッションを継続し、`--resume <session_id>` で特定のセッションIDからの継続も指定できます。
+   - Claude・Codex・Pi で作業ツリーの変更により回答を退けたセッションは、同じレビュー先の `failed-runs/` の記録から判別します。`--resume` はその会話を再利用せず、最後の有効な結果をもとに新しい会話で再開します。退けたIDを明示すると起動前に終了64になります。旧版の記録に却下理由が残っていない場合は判別できません。
    - 枠やバックエンドが切り替わった場合や通常の継続ができない場合は、前回の P0/P1 と著者回答メモを新しいセッションに引き継ぎます。
 3. **安全な `.workbench` 自動解決（`use-workbench ensure` 連携）**
    - `.workbench` が存在しない場合は自己無視 `.gitignore` (`*`) 付きで安全に自動作成し、`git status` を汚しません。異常なパスは確実に弾きます。
 4. **JSON 正本出力 ＋ `validate-review.py` 自動検証**
    - 結果 `round-<n>.json`、メタデータ `round-<n>.meta.json`、検証結果 `round-<n>.check.json` を生成します。たとえば `--output result.json` の場合は `result.json`、`result.meta.json`、`result.check.json` です。`--no-validate` のときは検証結果を作りません。
+   - Claude・Codex・Pi の実行中に作業ツリーの digest が変わると、終了20で回答を退けます。結果と meta は出力せず、`latest.meta.json` は更新しません。`--no-validate` の場合も却下理由を `.check.json` の `errors` に記録します（`valid: false`）。自動採番では次の番号に進みます。標準出力の `failed_run_path` は `failed-runs/` 内の実行記録を指します。
    - Anthropic には、契約 schema のコピーから最上位の `$schema`・`$id` と各階層の条件キーワードを除き、必要な型を補ったものを渡します。結果の合否は `validate-review.py` が元の契約で判定します。変換できない schema はレビュアーを起動する前に exit 64 になります。
 
 ## 仕様書の入力
@@ -278,6 +280,10 @@ review-run run --kind spec --repo . --slug demo --packet packet.json
 ```
 
 `--dir` は直下の `requirement`、`design`、`plan`、`spec` の `.cue`・`.md` を列挙します。対象外のファイルは標準エラーに表示します。文書を個別に指定するときは `--doc decision=notes/decision.md` のように役割を付けます。既存の JSON packet には `documents` を追記し、`--replace` を指定すると一覧を置き換えます。`--dry-run` は書き込む予定の JSON を標準出力に出します。
+
+`--replace` は既存の `expected_sha` を HEAD に更新します。`worktree` が `clean`・`dirty` の場合は、契約の `worktree-digest.py` で状態を取り直し、変更があれば `worktree_digest` を設定し、なければ削除します。契約の場所は `REVIEW_CONTRACT_DIR` で指定できます。packet 自身の書き込みで状態が変わらないよう、状態を記録する packet は Git が無視する `.workbench/` か作業ツリー外に置いてください。旧形式の `worktree` の絶対パスは保ちます。
+
+既存の `output_path` が `round-<n>.json` の場合、`--replace` は同じディレクトリで次に使う番号に更新します。Claude・Codex・Pi は結果と check の最大番号の次、Gemini は台帳の次の番号です。独自のファイル名はそのまま残し、出力先を省略した packet には追加しません。`run` の保存先は `--output` が優先し、省略時はレビュー先で自動採番します。Gemini は packet に `output_path` があると保存先との一致も確認します。
 
 quality-gate では次の出力を campaign の `authority_paths` に設定し、`review-run run --kind quality-gate --repo . --slug demo --campaign campaign.json` を実行します。
 
