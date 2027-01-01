@@ -352,7 +352,7 @@ def collect_documents(cfg, refs, head):
         path = root / ref.path
         canonical = not path.is_relative_to(root) or path.is_relative_to(root / CATALOG)
         if canonical:
-            require(cfg.kind in ("spec", "quality-gate") and ref.sha256 and Path(ref.path).is_absolute(),
+            require(ref.sha256 and Path(ref.path).is_absolute(),
                     "unsafe_path")
             catalog = catalog or Canonical.registered(root)
             path = catalog.document(ref.path)

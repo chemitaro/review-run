@@ -368,7 +368,7 @@ def prepare_input(cfg, series, ticket, owner=None, *, inspect_only=False):
             previous.append(state["answered_sha"])
     if cfg.preview:
         data = web.collect(cfg, previous)
-        if state and cfg.kind == "spec":
+        if state and cfg.kind != "quality-gate":
             compare_canonical(cfg, state, data)
         if cfg.campaign_path:
             data.fixed["authority_map"] = {

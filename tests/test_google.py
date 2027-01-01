@@ -1445,7 +1445,7 @@ def pin_canonical(repo, doc):
     src.write_text(json.dumps(obj))
 
 
-@pytest.mark.parametrize("kind", ["spec", "quality-gate"])
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
 def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
     repo.kind = kind
     if kind == "code":
@@ -1470,8 +1470,11 @@ def test_google_real_contract_canonical(repo, cli, canonical, tmp_path, kind):
     assert len((tmp_path / "sends").read_text().splitlines()) == 1
 
 
+@pytest.mark.parametrize("kind", ["spec", "code"])
 @pytest.mark.parametrize("resume", [True, False])
-def test_google_snapshot_recover_real_contract_canonical_compare(repo, cli, canonical, tmp_path, resume):
+def test_google_snapshot_recover_real_contract_canonical_compare(repo, cli, canonical, tmp_path, resume, kind):
+    if kind == "code":
+        code_packet(repo)
     pin_canonical(repo, canonical)
     args, first = ready(repo, cli, tmp_path)
     cli(*args)
@@ -1497,9 +1500,12 @@ def test_google_snapshot_recover_real_contract_canonical_compare(repo, cli, cano
     assert len((tmp_path / "sends").read_text().splitlines()) == 2
 
 
+@pytest.mark.parametrize("kind", ["spec", "code"])
 @pytest.mark.parametrize("change", ["revision", "bytes", "link", "marker"])
 @pytest.mark.parametrize("when", ["approve", "recover"])
-def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, when, change):
+def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, when, change, kind):
+    if kind == "code":
+        code_packet(repo)
     pin_canonical(repo, canonical)
     args, _ = ready(repo, cli, tmp_path)
     if when == "recover":
@@ -1530,16 +1536,18 @@ def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, 
     assert not (repo.review_dir / "latest.meta.json").exists()
 
 
+@pytest.mark.parametrize("kind", ["spec", "code"])
 @pytest.mark.parametrize(
     "case",
     [
-        "code",
         "no-pin",
         "relative",
         "wrong-pin",
         "untracked",
         "dirty",
         "foreign",
+        "clone",
+        "unmanaged",
         "report.md",
         "secret-dir/spec.md",
         ".runtime/spec.md",
@@ -1549,7 +1557,9 @@ def test_google_real_contract_canonical_changed(repo, cli, canonical, tmp_path, 
         "branch",
     ],
 )
-def test_google_real_contract_snapshot_input_canonical_rejected(repo, cli, canonical, tmp_path, case):
+def test_google_real_contract_snapshot_input_canonical_rejected(repo, cli, canonical, tmp_path, case, kind):
+    if kind == "code":
+        code_packet(repo)
     catalog = canonical.parents[1]
     doc = canonical
     if case.endswith(".md") or case == "untracked":
@@ -1567,8 +1577,15 @@ def test_google_real_contract_snapshot_input_canonical_rejected(repo, cli, canon
         doc.symlink_to(canonical)
     elif case == "branch":
         git(catalog, "branch", "-m", "other")
-    elif case == "code":
-        code_packet(repo)
+    elif case == "clone":
+        other = tmp_path / "clone"
+        git(tmp_path, "clone", "-q", str(repo.repo_root), str(other))
+        catalog = other / "spec-dock/.canonical"
+        git(other, "worktree", "add", "-q", str(catalog), "spec-dock/canonical")
+        doc = catalog / canonical.relative_to(canonical.parents[1])
+    elif case == "unmanaged":
+        doc = repo.packet_path.with_name("design.md")
+        doc.write_text("text")
     if case.endswith(".md") or case in ("binary", "nonutf8", "symlink"):
         git(catalog, "add", "-f", str(doc))
         git(catalog, "commit", "-qm", "fixture")
@@ -1586,7 +1603,8 @@ def test_google_real_contract_snapshot_input_canonical_rejected(repo, cli, canon
     assert not (tmp_path / "calls").exists()
 
 
-def test_google_real_contract_canonical_linked(repo, cli, canonical, tmp_path):
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_google_real_contract_canonical_linked(repo, cli, canonical, tmp_path, kind):
     linked = tmp_path / "development"
     git(repo.repo_root, "worktree", "add", "-qb", "dev", str(linked))
     repo.repo_root = linked
@@ -1595,10 +1613,40 @@ def test_google_real_contract_canonical_linked(repo, cli, canonical, tmp_path):
     packet = repo.packet_path.read_bytes()
     repo.packet_path = linked / ".workbench/packet.json"
     repo.packet_path.write_bytes(packet)
+    if kind == "code":
+        code_packet(repo)
     pin_canonical(repo, canonical)
-    args, _ = ready(repo, cli, tmp_path)
+    args, manifest = ready(repo, cli, tmp_path)
+    assert manifest["fixed"]["tree"]["branch"] == "dev"
     assert cli(*args)["validated"]
     cli("--preview", "--response-note", str(canonical), rc=64)
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_google_real_contract_canonical_recovered(repo, cli, canonical, tmp_path, kind):
+    if kind == "code":
+        code_packet(repo)
+    pin_canonical(repo, canonical)
+    args, _ = ready(repo, cli, tmp_path)
+    (tmp_path / "control").write_text(json.dumps(failure(10, "ANSWER_EXTRACTION_FAILED", "sent")))
+    cli(*args, rc=20)
+    (tmp_path / "control").write_text("{}")
+    git(canonical.parent, "commit", "--allow-empty", "-qm", "other change")
+    assert cli("recover")["validated_count"] == 1
+    assert len((tmp_path / "sends").read_text().splitlines()) == 1
+
+
+def test_google_code_target_stays_in_repo(repo, cli, canonical, tmp_path):
+    code_packet(repo)
+    plain = json.loads(Path(cli("--preview")["manifest"]).read_bytes())
+    pin_canonical(repo, canonical)
+    _, manifest = ready(repo, cli, tmp_path)
+    assert manifest["fixed"]["ranges"] == plain["fixed"]["ranges"]
+    assert manifest["fixed"]["tree"] == plain["fixed"]["tree"]
+    added = [f["source"] for f in manifest["files"] if f["source"] not in plain["fixed"]["sources"]]
+    assert added == [str(canonical)]
+    (repo.repo_root / "doc.md").write_text("dirty")
+    assert cli("--preview", rc=20)["error"] == "worktree_changed"
 
 
 @pytest.mark.parametrize("source", ["note", "packet", "campaign"])
@@ -2384,10 +2432,13 @@ def test_snapshot_input_registration_branch(repo, cli, capsys, tmp_path):
     assert not (tmp_path / "calls").exists()
 
 
+@pytest.mark.parametrize("kind", ["spec", "code"])
 @pytest.mark.parametrize("source", ["control", "catalog", "note"])
-def test_snapshot_metrics_stale_detail(repo, cli, tmp_path, canonical, source):
+def test_snapshot_metrics_stale_detail(repo, cli, tmp_path, canonical, source, kind):
     from review_run.review_queue import Queue, home, metrics
 
+    if kind == "code":
+        code_packet(repo)
     if source == "catalog":
         pin_canonical(repo, canonical)
     note = repo.review_dir / "review-response.md"
@@ -2861,8 +2912,7 @@ def test_sensitive_inspection_order(repo, canonical, monkeypatch, kind):
         changes.append(b"Empty diff\n")
     elif kind == "quality-gate":
         changes = [b".workbench/\n", subprocess.check_output(["git", "diff", "HEAD~", "HEAD"], cwd=root)]
-    if kind != "code":
-        pin_canonical(repo, canonical)
+    pin_canonical(repo, canonical)
     note = repo.review_dir / "review-response.md"
     if kind == "spec":
         repo.response_note = note = repo.review_dir / "explicit.md"
@@ -2879,7 +2929,7 @@ def test_sensitive_inspection_order(repo, canonical, monkeypatch, kind):
     expected = [
         ((repo.packet_path or repo.campaign_path).read_bytes(), 20),
         ((root / "doc.md").read_bytes(), 64),
-        *([(canonical.read_bytes(), 64)] if kind != "code" else []),
+        (canonical.read_bytes(), 64),
         *((raw, 20) for raw in changes), (note.read_bytes(), 64),
     ]
     assert seen == expected
@@ -3502,19 +3552,23 @@ def test_split_checks_secrets_before_splitting(repo):
     assert caught.value.diagnostic == dict(check="secret_assignment", path="read-0.txt", source="copy")
 
 
-def test_split_canonical_and_older_manifest(repo, cli, canonical, tmp_path):
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_split_canonical_and_older_manifest(repo, cli, canonical, tmp_path, kind):
     from review_run.backends.gemini_web import digest, encode
     from review_run.google import canonical_evidence, snapshot_bindings
 
     # Splitting the first document must not shift the documents after it.
     commit_doc(repo, lines_of(267_138))
+    if kind == "code":
+        code_packet(repo)
     text = lines_of(300_000, "日")
     canonical.write_text(text)
     git(canonical.parent, "commit", "-qam", "long")
     pin_canonical(repo, canonical)
     args, manifest = ready(repo, cli, tmp_path)
     entries = manifest["files"]
-    assert [f["role"] for f in entries] == ["spec"] * 2 + ["requirement"] * 2
+    assert [f["role"] for f in entries[:4]] == ["spec"] * 2 + ["requirement"] * 2
+    assert all(f["role"] == "change" for f in entries[4:])
     cli(*args)
     assert (Path(manifest["prompt"]).parent.parent / "canonical-1.txt").read_text() == text
     state = json.loads((repo.review_dir / "state.json").read_bytes())
@@ -3652,7 +3706,10 @@ def test_bundle_tampered(repo, cli, tmp_path):
     assert not (tmp_path / "calls").exists()
 
 
-def test_bundle_canonical_evidence(repo, cli, canonical, tmp_path):
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_bundle_canonical_evidence(repo, cli, canonical, tmp_path, kind):
+    if kind == "code":
+        code_packet(repo)
     pin_canonical(repo, canonical)
     args, manifest = ready(repo, cli, tmp_path)
     assert len(reads_of(manifest["files"])) == 1
@@ -3687,4 +3744,17 @@ def test_bundle_read_limit_before_sending(repo, cli, tmp_path, monkeypatch):
         info = cli(*call, rc=20)
         assert info["error"] == "read_limit"
         assert info["diagnostic"] == dict(check="read_count", reads=2, limit=1)
+    assert not (tmp_path / "calls").exists()
+
+
+def test_bundle_code_canonical_read_limit(repo, cli, canonical, tmp_path, monkeypatch):
+    from review_run.backends import gemini_web as web
+
+    code_packet(repo)
+    canonical.write_text(lines_of(300_000))
+    git(canonical.parent, "commit", "-qam", "long")
+    pin_canonical(repo, canonical)
+    monkeypatch.setattr(web, "MAX_READS", 1)
+    info = cli("--preview", rc=20)
+    assert info["error"] == "read_limit" and info["diagnostic"]["limit"] == 1
     assert not (tmp_path / "calls").exists()
