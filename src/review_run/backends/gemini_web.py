@@ -94,12 +94,14 @@ SECRET = (
 )
 
 
+_KEY_BODY = re.compile(rb"[A-Za-z0-9+/]{32}")
 _PRIVATE_KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", re.I)
 # Check length locally. A run of punctuation ends at or before the next prefix.
 _KNOWN_TOKEN = re.compile(
-    rb"(?<![a-zA-Z0-9_])(?:AKIA[A-Z0-9]{16}(?![a-zA-Z0-9_])|"
-    rb"(?:sk-|ghp_|github_pat_|glpat-|AIza|xox[abpr]-)(?=[a-zA-Z0-9_-]{16})[-_]*+[a-zA-Z0-9])"
+    rb"(?<![a-zA-Z0-9_])(?:AKIA([A-Z0-9]{16})(?![a-zA-Z0-9_])|"
+    rb"(?:sk-|ghp_|github_pat_|glpat-|AIza|xox[abpr]-)(?=[a-zA-Z0-9_-]{16})([-_]*+[a-zA-Z0-9][a-zA-Z0-9_-]*+))"
 )
+_FIXTURE_SEQUENCE = b"0123456789abcdefghijklmnopqrstuvwxyz"
 _ASSIGNMENT = re.compile(
     rb"(?<![a-z0-9])(?:api[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|token|password|passwd|secret)"
     rb"""["']?\s*+(=>|:=|:(?!:)|=(?!=))\s*+""", re.I,
@@ -209,24 +211,45 @@ def _check_env_values(obj, path, source):
                 raise Stop("unsafe_input", 20, diagnostic_for("env_assignment", path, source))
 
 
-def _sensitive_check(raw, path="", patch_paths=()):
+def _mapped_matches(pattern, raw, sections, test_file):
+    remaining = iter(sections)
+    section = next(remaining, None)
+    for match in pattern.finditer(raw):
+        while section and section[0] <= match.start():
+            test_file = _test_path(section[1])
+            section = next(remaining, None)
+        yield match, test_file
+
+
+def _sensitive_check(raw, path="", patch_paths=(), source="path"):
     if _sensitive_env(raw):
         return "env_assignment"
-    if _PRIVATE_KEY.search(raw):
-        return "private_key"
-    if _KNOWN_TOKEN.search(raw):
-        return "known_token"
     # Both Git diff calls use the same ordering. Keep the strict default
     # if the patch cannot be mapped to the name-status entries.
     sections = []
     if patch_paths:
         starts = [m.start() for m in re.finditer(rb"(?m)^diff --git ", raw)]
         if len(starts) == len(patch_paths):
-            sections = list(zip(starts, patch_paths))[::-1]
+            sections = list(zip(starts, patch_paths))
     test_file = _test_path(path)
-    for key in _ASSIGNMENT.finditer(raw):
-        while sections and sections[-1][0] <= key.start():
-            test_file = _test_path(sections.pop()[1])
+    fixture_path = test_file and not patch_paths and source != "patch"
+    control = source in ("prompt", "packet", "campaign")
+    scanned = 0
+    for header, fixture in _mapped_matches(_PRIVATE_KEY, raw, sections, fixture_path):
+        if control or not fixture:
+            return "private_key"
+        # Revisit only the overlap needed for a run crossing the previous window.
+        start = max(header.end(), scanned - 31)
+        scanned = header.end() + 4096
+        if _KEY_BODY.search(raw, start, scanned):
+            return "private_key"
+    for token, fixture in _mapped_matches(_KNOWN_TOKEN, raw, sections, fixture_path):
+        if control or not fixture:
+            return "known_token"
+        body = token[1] or token[2]
+        if body.count(body[:1]) != len(body) and not _FIXTURE_SEQUENCE.startswith(body.lower()):
+            return "known_token"
+    for key, test_file in _mapped_matches(_ASSIGNMENT, raw, sections, test_file):
         if _secret_value(raw, key.end(), test_file):
             return "secret_assignment"
         if key[1] == b":" and (typed := _TYPED.match(raw, key.end())):
@@ -255,7 +278,7 @@ def text_only(raw, code, path="", source="path", original_path=None, patch_paths
         raw.decode("utf-8")
     except UnicodeError:
         raise Stop("unsafe_input", code, diagnostic_for("utf8", path, source)) from None
-    if check := _sensitive_check(raw, original_path or path, patch_paths):
+    if check := _sensitive_check(raw, original_path or path, patch_paths, source):
         raise Stop("unsafe_input", 20, diagnostic_for(check, path, source))
     if b"\0" in raw:
         raise Stop("unsafe_input", code, diagnostic_for("nul", path, source))
