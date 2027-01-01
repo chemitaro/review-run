@@ -3689,8 +3689,8 @@ def test_fixture_guards(source):
         for middle in (b"a", b"\n"):
             rejected(path, b"password: str = " + quote + b"a" * 14 + middle + b"1" + quote)
     rejected(path, b"secret = " + b"1-" + b"a" * 14)
-    rejected(path, b"ghp_" + b"a" * 17, "known_token")
-    rejected(path, b"-----BEGIN " + b"PRIVATE KEY-----", "private_key")
+    rejected(path, b"ghp_" + b"Fake1234" * 2, "known_token")
+    rejected(path, b"-----BEGIN " + b"PRIVATE KEY-----\n" + b"A" * 64, "private_key")
     rejected(path, b"DB_PASSWORD" + b"=x", "env_assignment")
 
 
@@ -4682,3 +4682,109 @@ def test_alike():
         assert alike(old, new, "/r")
     for old, new in (("[P1] x", "[P2] x"), ("/r/b/a.py", "a.py"), ("a", "b"), (None, "None"), ([1], "1"), ("P1", 2)):
         assert not alike(old, new, "/r")
+
+
+_KEY_HEADER = b"-----BEGIN " + b"PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize("source", ["before", "after", "patch"])
+@pytest.mark.parametrize("suffix", [b'"+"y"*5000+"end"', b'",'])
+def test_header_only_fixture(source, suffix):
+    from review_run.backends.gemini_web import Stop, text_only
+
+    raw = b'"' + _KEY_HEADER + suffix
+    for path in ("tests/a.py", "src/a.py", ""):
+        args = (raw, 20, path, source)
+        if source == "patch":
+            args = (b"diff --git a/a b/a\n+" + raw, 20, "diff.patch", source, None, [path])
+        if path == "tests/a.py":
+            text_only(*args)
+        else:
+            with pytest.raises(Stop) as caught:
+                text_only(*args)
+            assert caught.value.diagnostic["check"] == "private_key"
+
+
+@pytest.mark.parametrize("prefix", [b"sk-", b"ghp_", b"github_pat_", b"glpat-", b"AKIA",
+                                    b"AIza", b"xoxa-", b"xoxb-", b"xoxp-", b"xoxr-"])
+def test_fixture_token_body(prefix):
+    from review_run.backends.gemini_web import Stop, text_only
+
+    sequence = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for body in (b"A" * 16, sequence[:16]):
+        text_only(prefix + body, 20, "tests/a.py")
+        for path in ("", "a.py"):
+            with pytest.raises(Stop, match="unsafe_input"):
+                text_only(prefix + body, 20, path)
+    for body in (b"A" * 8 + b"B" + b"A" * 7, b"FAKE1234" * 2,
+                 sequence[:16] + b" " + prefix + b"FAKE1234" * 2):
+        with pytest.raises(Stop) as caught:
+            text_only(prefix + body, 20, "tests/a.py")
+        assert caught.value.diagnostic["check"] == "known_token"
+
+
+def test_fixture_token_entire_run():
+    from review_run.backends.gemini_web import Stop, text_only
+
+    token = b"ghp_" + b"0123456789abcDEFGHIJKLMNOPQRSTUVWXYZ"
+    text_only(token, 20, "tests/a.py")
+    for raw in (token + b"0", token + b"-", token + b"_", token[:20] + b"X",
+                b"ghp_" + b"example-test-fake", b"ghp_" + b"a" * 10000 + b"A"):
+        with pytest.raises(Stop) as caught:
+            text_only(raw, 20, "tests/a.py")
+        assert caught.value.diagnostic["check"] == "known_token"
+
+
+@pytest.mark.parametrize("marker,check", [(_KEY_HEADER, "private_key"), (b"ghp_" + b"A" * 16, "known_token")])
+def test_fixture_marker_scope(marker, check):
+    from review_run.backends.gemini_web import Stop, text_only
+
+    section = b"diff --git a/a b/a\n+" + marker + b"\n"
+    text_only(section, 20, "diff.patch", "patch", None, ["tests/a.py"])
+    for source in ("prompt", "packet", "campaign", "patch"):
+        with pytest.raises(Stop) as caught:
+            text_only(marker, 20, "tests/a.py", source)
+        assert caught.value.diagnostic["check"] == check
+    for paths in (["tests/a.py", "src/b.py"], ["tests/a.py"], []):
+        with pytest.raises(Stop) as caught:
+            text_only(section * 2, 20, "diff.patch", "patch", None, paths)
+        assert caught.value.diagnostic["check"] == check
+
+
+def test_fixture_key_body():
+    from review_run.backends.gemini_web import Stop, text_only
+
+    for gap in (b"\n", br"\n", b'" +\n"', b"\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n",
+                b"\n-----END PRIVATE KEY-----\n", b"." * 4097 + _KEY_HEADER, b"." * 4064,
+                _KEY_HEADER + b"." * 4050):
+        with pytest.raises(Stop) as caught:
+            text_only(_KEY_HEADER + gap + b"Az9+/" * 12 + b"abcd", 20, "tests/a.py")
+        assert caught.value.diagnostic["check"] == "private_key"
+    text_only(_KEY_HEADER + b"." * 4065 + b"A" * 32, 20, "tests/a.py")
+    for sign in (b"+", b"-"):
+        raw = b"diff --git a/a b/a\n" + sign + _KEY_HEADER + b"\n" + sign + b"A" * 64
+        with pytest.raises(Stop) as caught:
+            text_only(raw, 20, "diff.patch", "patch", None, ["tests/a.py"])
+        assert caught.value.diagnostic["check"] == "private_key"
+
+
+def test_fixture_checks_continue():
+    from review_run.backends.gemini_web import Stop, text_only
+
+    raw = _KEY_HEADER + b"\nghp_" + b"a" * 16 + b"\n"
+    for suffix, check in ((b"DB_PASSWORD" + b"=x", "env_assignment"), (b"\0", "nul"),
+                          (b"ghp_" + b"Fake1234" * 2, "known_token"),
+                          (b"password = " + b'"' + b"Fake1234" * 2 + b'"', "secret_assignment")):
+        with pytest.raises(Stop) as caught:
+            text_only(raw + suffix, 20, "tests/a.py")
+        assert caught.value.diagnostic["check"] == check
+
+
+def test_many_fixture_markers():
+    import time
+    from review_run.backends.gemini_web import text_only
+
+    raw = (_KEY_HEADER + b"\nghp_" + b"A" * 16 + b"\n") * 50000
+    start = time.process_time()
+    text_only(raw, 20, "tests/a.py")
+    assert time.process_time() - start < 10
