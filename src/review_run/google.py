@@ -192,8 +192,17 @@ def requests(row):
     return [row["req"], *(f"{row['req']}-part{n}" for n in range(2, len(later) + 2))]
 
 
+def repair_id(row):
+    return f"{row['req']}-repair"
+
+
+def owns(row, request):
+    """A crash can leave the lease at the format repair before the ledger knows of it."""
+    return request in (*requests(row), repair_id(row))
+
+
 def current(row):
-    """The round as its request in flight sees it. Only a split review moves past the first request."""
+    """The round as its request in flight sees it. Only a split review or a format repair moves past the first."""
     part = row.get("part")
     if not part:
         return row
@@ -571,6 +580,11 @@ def correct_field_names(cfg, manifest, campaign, result):
     return corrected
 
 
+def entries(result, name):
+    value = result.get(name)
+    return value if isinstance(value, list) else []
+
+
 def copied_example(kind, result):
     """Find values of the prompt's example that came back as if they were a real entry."""
     def walk(shown, value, place):
@@ -584,7 +598,7 @@ def copied_example(kind, result):
                 yield dict(field=place, problem="example")
 
     return [error for name, shown in web.EXAMPLES[kind].items()
-            for i, item in enumerate(result[name]) for error in walk(shown, item, f"{name}[{i}]")]
+            for i, item in enumerate(entries(result, name)) for error in walk(shown, item, f"{name}[{i}]")]
 
 
 def validation_diagnostic(contract_dir, kind, check):
@@ -709,9 +723,128 @@ def partial_reads(row):
         raise Stop("invalid_answer") from None
 
 
+# The user-visible verdict, the identity and the place of each entry. A repair may restate them, never decide them.
+KEPT = {
+    "review_status", "overall_correctness", "status", "coverage_complete", "severity", "priority", "title", "body",
+    "id", "perspective", "obligation_id", "kind", "current_index", "location", "repository_relative_path",
+    "section_or_line", "line_range", "start", "end",
+}
+DISPOSITION = dict(obligation_id=str, kind=str, status=str, evidence=str, current_index=(int, type(None)))
+
+
+def loose_answer(answer):
+    """Read an answer whose only possible fault is the code block around one JSON object."""
+    try:
+        return parse_answer(answer), []
+    except (Stop, ValueError):
+        start, end = answer.find("{"), answer.rfind("}")
+        require(0 <= start < end, "invalid_answer", 20)
+        return strict(answer[start:end + 1].encode()), [dict(field="answer", problem="block")]
+
+
+def disposition_errors(items):
+    if not isinstance(items, list):
+        return [dict(field="dispositions", problem="missing" if items is None else "type")]
+    errors = []
+    for i, item in enumerate(items):
+        place = f"dispositions[{i}]"
+        if not isinstance(item, dict):
+            errors.append(dict(field=place, problem="type"))
+            continue
+        errors += [dict(field=f"{place}.{k}", problem="missing") for k in DISPOSITION if k not in item]
+        errors += [dict(field=f"{place}.{k}", problem="type") for k, t in DISPOSITION.items()
+                   if k in item and (not isinstance(item[k], t) or isinstance(item[k], bool))]
+        if item.keys() - DISPOSITION:
+            errors.append(dict(field=place, problem="unexpected"))
+    return errors
+
+
+def declares_gap(kind, result):
+    """Whether the reviewer reports unread scope or contradicts itself. No repair of the format may hide that."""
+    if kind == "quality-gate":
+        return bool(result.get("unreviewed_areas") or result.get("unresolved_items")
+                    or result.get("coverage_complete") is False
+                    or any(isinstance(p, dict) and p.get("status") == "incomplete"
+                           for p in entries(result, "perspectives")))
+    for finding in entries(result, "findings"):
+        if isinstance(finding, dict) and (label := re.match(r"\[P(\d)\]", str(finding.get("title")))):
+            if type(finding.get("priority")) is int and str(finding["priority"]) != label[1]:
+                return True
+    return any(UNVERIFIED.search(str(result.get(key, ""))) for key in ("overall_explanation", "review_scope_summary"))
+
+
+def format_errors(cfg, row):
+    """Return what to repair, when the form is the only fault of a fully read answer. Otherwise return nothing."""
+    try:
+        obj, errors = loose_answer(row["answer"])
+        result = obj.get("result")
+        if not isinstance(result, dict) or not {"reads", "read_errors"} <= obj.keys():
+            return []
+        if result.get("reviewed_sha", row["head"]) != row["head"] or declares_gap(cfg.kind, result) \
+                or copied_example(cfg.kind, result):
+            return []
+        if obj.keys() - {"result", "reads", "read_errors", "dispositions"}:
+            errors.append(dict(field="answer", problem="unexpected"))
+        wrong = disposition_errors(obj.get("dispositions"))
+        if wrong:
+            errors += wrong
+            # Stand-ins let the other checks run. They are never published.
+            obj["dispositions"] = [] if cfg.kind == "quality-gate" else [
+                dict(obligation_id=o["obligation_id"], kind=o["kind"], status="closed", evidence="-", current_index=None)
+                for o in row["prior"]["obligations"]]
+        probe = {key: obj[key] for key in ("result", "reads", "read_errors", "dispositions")}
+        try:
+            validate(cfg, row, f"```json\n{encode(probe).decode()}\n```")
+        except Stop as exc:
+            if not getattr(exc, "form", False):
+                return []
+            errors += exc.diagnostic["errors"]
+        return errors
+    except (Stop, ValueError, TypeError, KeyError, AttributeError, OSError):
+        return []
+
+
+def alike(old, new, root):
+    """Whether a value only changed its form: its type, line breaks, title label or absolute path."""
+    if old is None or isinstance(old, (dict, list)) or isinstance(new, (dict, list)):
+        return False
+    a, b = (" ".join(str(v).split()) for v in (old, new))
+    return (a == b or a == f"{root}/{b}" or a == f"./{b}" or re.fullmatch(r"P[0-3]", a) and a[1:] == b
+            or re.fullmatch(r"P[0-3]", b) and b[1:] == a or bool(re.match(r"\[P\d\] ", b)) and a == b[5:])
+
+
+def changed_places(old, new, root, place=""):
+    """List the places where a repaired answer says something else than the original."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        dropped = {key: value for key, value in old.items() if key not in new}
+        for key, value in dropped.items():
+            if key == OPTIONAL_SCORE or value and UNVERIFIED.search(f"{key} {value}".replace("_", " ")):
+                yield place
+        for key, value in new.items():
+            where = f"{place}.{key}".lstrip(".")
+            if key in old:
+                # An empty text carried nothing, so its replacement changes nothing.
+                if not (key not in KEPT and old[key] in (None, "") and isinstance(value, str)):
+                    yield from changed_places(old[key], value, root, where)
+            elif key in KEPT and dropped and not any(v == value or alike(v, value, root) for v in dropped.values()):
+                yield where
+    elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        for i, pair in enumerate(zip(old, new)):
+            yield from changed_places(*pair, root, f"{place}[{i}]")
+    elif encode([old]) != encode([new]) and not alike(old, new, root):
+        yield place
+
+
 def validate(cfg, row, answer):
     try:
         obj = parse_answer(answer)
+        asked = row.get("repair")
+        if asked:
+            # The proof of reading comes from the original answer. The repair reads nothing again.
+            old, _ = loose_answer(asked["answer"])
+            require({"result", "dispositions"} <= obj.keys() and obj.get("read_errors", []) == [], "invalid_answer", 20)
+            require(obj.keys() <= {"result", "reads", "read_errors", "dispositions"}, "invalid_answer", 20)
+            obj.update(reads=old["reads"], read_errors=old["read_errors"])
         require(obj.keys() == {"result", "reads", "read_errors", "dispositions"}, "invalid_answer", 20)
         require(not unfinished(row), "split_interrupted", 20)
         if row.get("parts"):
@@ -726,6 +859,14 @@ def validate(cfg, row, answer):
             snapshots[name] = directory / name
         # The dispositions compare findings with earlier ones, so the names come first.
         renamed = correct_field_names(cfg, row["manifest"], snapshots.get("campaign.json"), result)
+        if asked:
+            correct_field_names(cfg, row["manifest"], snapshots.get("campaign.json"), old["result"])
+            places = list(dict.fromkeys(changed_places(
+                {k: old[k] for k in ("result", "dispositions") if old.get(k) is not None},
+                {k: obj[k] for k in ("result", "dispositions")}, cfg.repo_root)))
+            if places:
+                raise Stop("repair_changed", 20, dict(
+                    check="repair", source="result", errors=[dict(field=p, problem="changed") for p in places]))
         corrected_kind = check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
         with tempfile.TemporaryDirectory(dir=cfg.review_dir) as tmp:
             path = Path(tmp) / "result.json"
@@ -752,7 +893,11 @@ def validate(cfg, row, answer):
             and check["reviewed_sha"] == result["reviewed_sha"] == row["head"]
             and check["status"] == ("pass" if code == 0 else "fail")
         ):
-            raise Stop("validation_failed", 20, validation_diagnostic(cfg.contract_dir, cfg.kind, check))
+            error = Stop("validation_failed", 20, validation_diagnostic(cfg.contract_dir, cfg.kind, check))
+            messages = "; ".join(map(str, check.get("errors") or [])).split("; ")
+            error.form = all(m.startswith("$") for m in messages) and bool(error.diagnostic["errors"]) and {
+                e["problem"] for e in error.diagnostic["errors"]} <= {"missing", "unexpected", "type", "format"}
+            raise error
         if copied := copied_example(cfg.kind, result):
             raise Stop("validation_failed", 20, dict(check="validation", source="result", errors=copied))
         if missing_score:
@@ -776,8 +921,15 @@ def validate(cfg, row, answer):
                 code="corrected_disposition_kind",
                 message="Gemini returned an incorrect disposition kind. Restored it from the prior obligations.",
             ))
+        if asked:
+            check.setdefault("warnings", []).append(dict(
+                code="repaired_format",
+                message="Gemini restated its verdict once in the contract's form. Every value it had given is unchanged.",
+                items=asked["errors"],
+            ))
+            obj["repair"] = dict(errors=asked["errors"], original=asked["answer"], repaired=answer)
         return code, obj, check
-    except (ValueError, TypeError, KeyError, OSError):
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
         raise Stop("invalid_answer") from None
 
 
@@ -957,7 +1109,7 @@ def route_attempts(row):
 def metadata(cfg, row, code, proof, proof_hash, warnings):
     fixed = row["manifest"]["fixed"]
     last = current(row)
-    asked = [*row.get("parts", []), dict(request_id=last["req"], turn=last["turn"], request_hash=last["request_hash"])]
+    asked = [*row.get("parts", []), *([row["repair"]] if "repair" in row else []), dict(request_id=last["req"], turn=last["turn"], request_hash=last["request_hash"])]
     return dict(
         round=row["n"],
         kind=cfg.kind,
@@ -1209,6 +1361,43 @@ def follow(series, row, queue):
     series.save()
 
 
+def repair(cfg, series, row, queue):
+    """Ask once, in the same conversation, for the same verdict in the contract's form. Return whether it was reserved."""
+    asked = current(row)
+    turn = asked["turn"] + 1
+    if "repair" in row or turn > web.MAX_TURNS:
+        return False
+    errors = format_errors(cfg, row)
+    if not errors:
+        return False
+    req = repair_id(row)
+    prompt = web.repair_prompt(cfg.kind, schema_path_for(cfg.contract_dir, cfg.kind).read_text(), errors)
+    path = directory(row).parent / "repair.md"
+    write(path, prompt.encode())
+    try:
+        queue.relaunch(row["queue_ticket"], str(series.path), asked["req"], req, extend=True)
+    except Stop:
+        return False  # The gate closed meanwhile. The original answer keeps its own reason.
+    row["repair"] = dict(request_id=asked["req"], turn=asked["turn"], request_hash=asked["request_hash"],
+                         answer=row["answer"], errors=errors)
+    row["diagnostic"] = dict(check="validation", source="result", errors=errors)
+    row["part"] = dict(
+        prompt=str(path),
+        prompt_hash=digest(prompt.encode()),
+        req=req,
+        conv=row["confirmed"],
+        turn=turn,
+        record=str(Path(row["home"]) / "requests" / digest(req.encode())[:16]),
+        request_hash=web.request_hash(prompt, row["confirmed"], turn),
+        baseline=None,
+        mentions=None,
+        confirmed=None,
+    )
+    row["phase"] = "reserved"
+    series.save()
+    return True
+
+
 def recover(cfg, series, row, abandon, reason):
     before = row.get("recovery_status")
     if abandon is not None:
@@ -1265,6 +1454,8 @@ def advance(cfg, series, start=False, abandon=None, reason=None, queue=None):
             while row["phase"] == "answered" and unfinished(row):
                 follow(series, row, queue)
                 obs = communicate(cfg, series, row, "run")
+            if row["phase"] == "answered" and repair(cfg, series, row, queue):
+                obs = communicate(cfg, series, row, "run")
             if (
                 obs["sent"] == "not_sent"
                 and not obs.get("replayed")
@@ -1285,7 +1476,7 @@ def advance(cfg, series, start=False, abandon=None, reason=None, queue=None):
         return publish(cfg, series, row)
     except (Stop, OSError) as exc:
         reason = str(exc) if isinstance(exc, Stop) else "publication_failed"
-        if reason in ("read_incomplete", "validation_failed"):
+        if reason in ("read_incomplete", "validation_failed", "repair_changed"):
             row["diagnostic"] = exc.diagnostic
         if reason == "queue_closed" and "part" in row:
             return failed(cfg, series, row, reason, "invalid")
@@ -1395,7 +1586,7 @@ def queued_result(queue, series, row, result):
     if row.get("rejected") == "worktree_changed" and row["phase"] != "not_sent" and not row.get("logged_change"):
         with queue.edit() as state:
             original = queue.lookup(state, row["original_ticket"], path)
-            require(original["request"] in requests(row), "wrong_request", 20)
+            require(owns(row, original["request"]), "wrong_request", 20)
             queue.event(original, "worktree_changed")
         row["logged_change"] = True
         series.save()
@@ -1428,7 +1619,7 @@ def reserve_recovery(queue, series, row, item):
     # Reaping returned only the browser slot. The original series and its no-resend
     # obligation survive. Recover in the direct-use class and never reopen a gate.
     path = str(series.path)
-    require(item["request"] in requests(row), "wrong_request", 20)
+    require(owns(row, item["request"]), "wrong_request", 20)
     req = current(row)["req"]
     key = queue.register(path, row["head"], recovery=True, original_deadline=item["deadline"])
     try:
@@ -1487,7 +1678,7 @@ def recover_command(args):
                     return failed(cfg, series, row, "cancelled", "not_sent")
                 if item["phase"] == "running":
                     # A crash can leave the lease one question ahead of the ledger. Nothing was sent then.
-                    require(item["request"] in requests(row), "wrong_request", 20)
+                    require(owns(row, item["request"]), "wrong_request", 20)
                     queue.takeover(row["queue_ticket"], str(path), item["request"])
                 result = advance(cfg, series, abandon=args.abandon, reason=args.reason)
                 return queued_result(queue, series, row, result)
@@ -1505,7 +1696,7 @@ def queue_terminal(series, row):
     path = str(series.path)
     with q.edit(blocking=False, only=key) as state:
         item = q.lookup(state, key, path).copy()
-    require(item.get("request") in requests(row) or
+    require(owns(row, item.get("request")) or
             (row["phase"] == "not_sent" and "request" not in item), "wrong_request", 20)
     if item["phase"] == "running" and row["phase"] == "committed":
         require(review_queue.exited(item["pid"]), "owner_active", 20)
