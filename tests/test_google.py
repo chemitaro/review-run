@@ -2283,10 +2283,10 @@ def test_snapshot_limit_aggregate(delta):
         with pytest.raises(Stop, match="snapshot_limit"):
             check_size(files)
         with pytest.raises(Stop, match="snapshot_limit"):
-            check_size(dict.fromkeys(range(257), b"x"))
+            check_size(dict.fromkeys(range(513), b"x"))
     else:
         check_size(files)
-        check_size(dict.fromkeys(range(256 + delta), b"x"))
+        check_size(dict.fromkeys(range(512 + delta), b"x"))
 
 
 @pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
@@ -2611,24 +2611,28 @@ def test_snapshot_pin_control_during_seal(repo, cli, monkeypatch):
     assert cli("--preview", rc=20)["error"] == "control_changed"
 
 
-def test_snapshot_limit_change_count(repo, cli):
+def test_snapshot_limit_change_count(repo, cli, monkeypatch):
+    from review_run.backends import gemini_web as web
+
+    assert web.MAX_CHANGES == 1536
+    monkeypatch.setattr(web, "MAX_CHANGES", 12)
     root = repo.repo_root
-    for n in range(513):
+    for n in range(13):
         (root / f"old{n}").write_text("deleted\n")
     git(root, "add", ".")
     git(root, "commit", "-qm", "add")
     base = git(root, "rev-parse", "HEAD")
-    for n in range(513):
+    for n in range(13):
         (root / f"old{n}").unlink()
-        if n >= 510:
+        if n >= 10:
             git(root, "commit", "-qam", "delete")
             code_packet(repo)
             packet = json.loads(repo.packet_path.read_text())
             packet["range"] = base + ".." + git(root, "rev-parse", "HEAD")
             repo.packet_path.write_text(json.dumps(packet))
             repo.review_dir = root / ".workbench" / str(n) / "gemini"
-            info = cli("--preview", rc=20 if n == 512 else 0)
-            if n == 512:
+            info = cli("--preview", rc=20 if n == 12 else 0)
+            if n == 12:
                 assert info["error"] == "snapshot_limit"
             else:
                 assert Path(info["files"][-1]["path"]).read_text().count("-deleted") == n + 1
@@ -3620,7 +3624,7 @@ def test_split_long_line_name(repo, name, shown):
     assert caught.value.diagnostic == dict(check="line_length", path=shown, source="copy")
 
 
-@pytest.mark.parametrize("extra", [254, 255])
+@pytest.mark.parametrize("extra", [510, 511])
 def test_split_counts_copies(repo, extra):
     from review_run.backends import gemini_web as web
 
@@ -3628,8 +3632,8 @@ def test_split_counts_copies(repo, extra):
     data.files.clear()
     data.files["doc.md"] = lines_of(200_001).encode()
     data.files.update((f"f{i}", b"x") for i in range(extra))
-    if extra == 254:
-        assert len(web.preview(repo, data, {"n": 1})["files"]) == 256
+    if extra == 510:
+        assert len(web.preview(repo, data, {"n": 1})["files"]) == 512
     else:
         with pytest.raises(web.Stop, match="snapshot_limit"):
             web.preview(repo, data, {"n": 1})
@@ -4158,6 +4162,36 @@ def test_split_resume_turns(repo, cli, tmp_path, monkeypatch, limit, turns):
         (tmp_path / f"body-{n + 1}").write_text(fence(obj))
     info = cli("--approve-input", preview["sha256"], "--resume")
     assert info["turn"] == 3 and [r["turn"] for r in info["requests"]] == [2, 3]
+
+
+@pytest.mark.parametrize("files,listed", [
+    ([10] * 256, [256]),
+    ([10] * 257, [256, 1]),
+    ([10] * 512, [256, 256]),
+    # Large documents fill files one by one. Small ones around them fill the list.
+    ([10] * 200 + [150_000] * 60 + [10] * 200, [200 + 56, 4 + 200]),
+])
+def test_split_by_listed_copies(repo, files, listed):
+    info = bundle_preview(repo, {f"f{i}": lines_of(n).encode() for i, n in enumerate(files)})
+    counts = [sum(f.get("request", 1) == n for f in info["files"]) for n in range(1, len(listed) + 1)]
+    assert sum(counts) == len(files) and len(info.get("prompts", [1])) == len(listed)
+    assert max(counts) <= 256
+    assert all(len({f["path"] for f in info["files"] if f.get("request", 1) == n}) <= 90
+               for n in range(1, len(listed) + 1))
+    for path in reads_of(info["files"]):
+        assert len({f.get("request") for f in info["files"] if f["path"] == path}) == 1
+    if len(files) != 460:
+        assert counts == listed
+
+
+def test_split_needs_too_many_questions(repo, monkeypatch):
+    from review_run.backends import gemini_web as web
+
+    monkeypatch.setattr(web, "MAX_READS", 1)
+    files = {f"f{i}": lines_of(150_000).encode() for i in range(4)}
+    with pytest.raises(web.Stop, match="snapshot_limit"):
+        bundle_preview(repo, files)
+    assert not list(repo.review_dir.rglob("read-*.txt"))
 
 
 def test_split_older_preview_is_stale(repo, cli, tmp_path, monkeypatch):
