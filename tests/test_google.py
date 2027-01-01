@@ -668,6 +668,191 @@ def test_google_real_contract_gate_validation_diagnostic(repo, cli, tmp_path):
     assert "sentinel" not in Path(info["failed_run"]).read_text()
 
 
+def use_kind(repo, kind):
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    elif kind == "quality-gate":
+        repo.campaign_path, repo.packet_path = repo.packet_path.with_name("campaign.json"), None
+
+
+def shown_examples(prompt):
+    """Read the example entries back from the text that Gemini receives."""
+    return {name: json.loads(raw) for name, raw in re.findall(r"^見本 result\.(\w+)\[\]: (.+)$", prompt, re.M)}
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_google_real_contract_example(repo, kind, monkeypatch):
+    from review_run.backends.gemini_web import collect, preview
+    from review_run.contracts import schema_path_for
+
+    use_kind(repo, kind)
+    prompt = Path(preview(repo, collect(repo), {"n": 1})["prompt"]).read_text()
+    assert "{example}" not in prompt
+    shown = shown_examples(prompt)
+    assert list(shown) == (["findings", "perspectives"] if kind == "quality-gate" else ["findings"])
+    monkeypatch.syspath_prepend(str(repo.contract_dir))
+    from schema_subset import validate as check
+
+    schema = json.loads(schema_path_for(repo.contract_dir, kind).read_text())
+
+    def same_fields(node, value):
+        if "$ref" in node:
+            node = schema["$defs"][node["$ref"].rsplit("/", 1)[1]]
+        if isinstance(value, dict):
+            assert value.keys() == node["properties"].keys() == set(node["required"])
+            for key, item in value.items():
+                same_fields(node["properties"][key], item)
+
+    for name, item in shown.items():
+        node = schema["properties"][name]["items"]
+        assert check(item, dict(node, **{"$defs": schema.get("$defs", {})})) == []
+        same_fields(node, item)
+
+
+@pytest.mark.parametrize("kind", ["spec", "code", "quality-gate"])
+def test_google_answer_copied_example(repo, fake, kind):
+    from review_run.google import Stop, validate
+
+    use_kind(repo, kind)
+    row = reserve(repo, fake)
+    shown = shown_examples(Path(row["manifest"]["prompt"]).read_text())
+    obj = payload(repo, row["manifest"])
+    real = payload(repo, row["manifest"], True)["result"]["findings"][0]
+    assert validate(repo, row, fence(obj))[0] == 0
+
+    def rejected(change, field):
+        with pytest.raises(Stop) as error:
+            validate(repo, row, fence(dict(obj, result=dict(obj["result"], **change))))
+        assert str(error.value) == "validation_failed"
+        assert error.value.diagnostic == dict(
+            check="validation", source="result", errors=[dict(field=field, problem="example")])
+
+    copied = shown["findings"]
+    texts = [k for k, v in copied.items() if isinstance(v, str) and k != "severity"]
+    low = dict(real, severity="P2") if kind == "quality-gate" else dict(real, priority=2, title="[P2] issue")
+    if kind == "quality-gate":
+        active = [p["id"] for p in obj["result"]["perspectives"]]
+        texts.remove("perspective")  # The contract itself allows only an active perspective here.
+        low["perspective"] = active[0]
+        perspectives = [dict(p) for p in obj["result"]["perspectives"]]
+        perspectives[1]["summary"] = shown["perspectives"]["summary"]
+        rejected(dict(perspectives=perspectives), "perspectives[1].summary")
+        moved = dict(low, location=copied["location"].rsplit(":", 1)[0] + ":77")
+        rejected(dict(findings=[moved]), "findings[0].location")
+    else:
+        place = next(k for k in copied if k.endswith("_location"))
+        path = dict(low[place], repository_relative_path=copied[place]["repository_relative_path"])
+        rejected(dict(findings=[dict(low, **{place: path})]), f"findings[0].{place}.repository_relative_path")
+    assert validate(repo, row, fence(dict(obj, result=dict(obj["result"], findings=[low]))))[0] == 0
+    for key in texts:
+        rejected(dict(findings=[dict(low, **{key: copied[key]})]), f"findings[0].{key}")
+    if kind != "quality-gate":
+        other = dict(low, priority=3, title="[P3] " + copied["title"].split("] ", 1)[1])
+        rejected(dict(findings=[other]), "findings[0].title")
+
+
+def misnamed(item, right, wrong):
+    return {wrong if key == right else key: value for key, value in item.items()}
+
+
+def test_google_real_contract_code_field_name(repo, cli, tmp_path):
+    use_kind(repo, "code")
+    preview = cli("--preview")
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_text()), True)
+    right = json.loads(json.dumps(obj["result"]))
+    place = obj["result"]["findings"][0]
+    place["code_location"] = misnamed(place["code_location"], "repository_relative_path", "absolute_file_path")
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=10)
+    warning, = info["warnings"]
+    assert warning["code"] == "corrected_field_name"
+    assert warning["items"] == [
+        {"field": "findings[0].code_location", "from": "absolute_file_path", "to": "repository_relative_path"}]
+    assert json.loads(Path(info["output_path"]).read_text()) == right
+    for path in (info["meta_path"], info["check_path"]):
+        assert json.loads(Path(path).read_text())["warnings"] == info["warnings"]
+    assert cli("recover", rc=10)["warnings"] == info["warnings"]
+
+
+@pytest.mark.parametrize("wrong", ["perspective", "name"])
+def test_google_real_contract_gate_field_name(repo, cli, tmp_path, wrong):
+    use_kind(repo, "quality-gate")
+    preview = cli("--preview")
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_text()))
+    right = json.loads(json.dumps(obj["result"]))
+    obj["result"]["perspectives"] = [misnamed(p, "id", wrong) for p in obj["result"]["perspectives"]]
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"])
+    warning, = info["warnings"]
+    assert warning["items"] == [{"field": f"perspectives[{i}]", "from": wrong, "to": "id"} for i in (0, 1)]
+    assert json.loads(Path(info["output_path"]).read_text()) == right
+
+
+@pytest.mark.parametrize("change", [
+    dict(path="missing.py"), dict(path="/doc.md"), dict(path="./doc.md"), dict(path="diff.patch"), dict(path=None),
+    dict(path=["doc.md"]), dict(name="file_path"), dict(extra=dict(note="x")), dict(both=True), dict(drop="line_range"),
+])
+def test_google_answer_code_field_name_still_rejected(repo, fake, change):
+    from review_run.google import Stop, validate
+
+    use_kind(repo, "code")
+    row = reserve(repo, fake)
+    obj = payload(repo, row["manifest"], True)
+    finding = obj["result"]["findings"][0]
+    good = finding["code_location"]
+    place = misnamed(good, "repository_relative_path", change.get("name", "absolute_file_path"))
+    if "path" in change:
+        place["absolute_file_path"] = change["path"]
+    if change.get("both"):
+        place["repository_relative_path"] = "doc.md"
+    place.pop(change.get("drop"), None)
+    finding["code_location"] = dict(place, **change.get("extra", {}))
+    with pytest.raises(Stop) as error:
+        validate(repo, row, fence(obj))
+    assert str(error.value) == "validation_failed"
+
+
+def test_google_answer_gate_field_name_still_rejected(repo, fake):
+    from review_run.google import Stop, validate
+
+    use_kind(repo, "quality-gate")
+    row = reserve(repo, fake)
+    obj = payload(repo, row["manifest"])
+    first, second = obj["result"]["perspectives"]
+    severity = misnamed(obj["result"]["findings"][0], "severity", "priority")
+    for change in (
+        dict(perspectives=[dict(misnamed(first, "id", "name"), name="Functional correctness"), second]),
+        dict(perspectives=[misnamed(second, "id", "name"), misnamed(first, "id", "name")]),
+        dict(perspectives=[misnamed(misnamed(first, "id", "name"), "status", "coverage"), second]),
+        dict(perspectives=[dict(misnamed(first, "id", "name"), finding_ids=[]), second]),
+        dict(perspectives=[misnamed(first, "id", "name"), second, misnamed(second, "id", "name")]),
+        dict(perspectives=[None, second]),
+        dict(perspectives=None),
+        dict(findings=[severity]),
+    ):
+        with pytest.raises(Stop) as error:
+            validate(repo, row, fence(dict(obj, result=dict(obj["result"], **change))))
+        assert str(error.value) in ("validation_failed", "invalid_answer")
+
+
+def test_google_answer_field_name_keeps_unchanged_blocker(repo, fake):
+    """A wrong name must not hide that a closed finding came back unchanged."""
+    from review_run.google import Stop, validate
+
+    use_kind(repo, "code")
+    row = reserve(repo, fake)
+    finding = payload(repo, row["manifest"], True)["result"]["findings"][0]
+    row["prior"]["obligations"] = [dict(obligation_id="r1-f1", kind="finding", value=finding)]
+    row["manifest"]["candidate"]["prior"] = row["prior"]
+    obj = payload(repo, row["manifest"], True)
+    place = obj["result"]["findings"][0]
+    place["code_location"] = misnamed(place["code_location"], "repository_relative_path", "absolute_file_path")
+    with pytest.raises(Stop) as error:
+        validate(repo, row, fence(obj))
+    assert str(error.value) == "unchanged_blocker"
+
+
 @pytest.mark.parametrize("kind", ["spec", "code"])
 def test_google_answer_dispositions(repo, fake, kind):
     from review_run.google import Stop, validate
