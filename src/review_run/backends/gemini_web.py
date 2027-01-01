@@ -346,7 +346,7 @@ def read_git_blob(root, head, name):
 def collect_documents(cfg, refs, head):
     root = cfg.repo_root
     catalog = None
-    require(len(refs) <= 256, "snapshot_limit", 20)
+    require(len(refs) <= MAX_COPIES, "snapshot_limit", 20)
     files, docs = {}, []
     for ref in refs:
         path = root / ref.path
@@ -419,7 +419,7 @@ class Inputs:
 
 
 def check_size(files):
-    require(len(files) <= 256 and sum(map(len, files.values())) <= 16 * 1024**2, "snapshot_limit", 20)
+    require(len(files) <= MAX_COPIES and sum(map(len, files.values())) <= 16 * 1024**2, "snapshot_limit", 20)
 
 
 def bounded(path):
@@ -524,12 +524,12 @@ def collect(cfg, previous=()):
             "--no-renames",
         ]
         raw_changes = git(root, *flags, "--name-status", "-z", start, head, "--")
-        require(raw_changes.count(b"\0") <= 2 * (512 - changed), "snapshot_limit", 20)
+        require(raw_changes.count(b"\0") <= 2 * (MAX_CHANGES - changed), "snapshot_limit", 20)
         changes = raw_changes.decode().split("\0")[:-1]
         names = changes[1::2]
         changed_names.update(names)
         changed += len(names)
-        require(changed <= 512, "snapshot_limit", 20)
+        require(changed <= MAX_CHANGES, "snapshot_limit", 20)
         for status, name in zip(changes[::2], names, strict=True):
             require(name not in patches, "ambiguous_patch", 20)
             path = local(root, name, 20)
@@ -661,6 +661,11 @@ COPY_CHARS = 200_000
 # A review that needs more reads is split into several questions of one conversation, never refused.
 MAX_READS = 90
 MAX_TURNS = 3
+# One question lists at most 256 copies, as before. Two full questions fit a conversation with one to spare.
+MAX_LISTED = 256
+MAX_COPIES = 512
+# A review is compared with at most three commits (base, last verdict, last answer), each up to MAX_COPIES paths.
+MAX_CHANGES = 3 * MAX_COPIES
 
 
 def split_copy(name, raw):
@@ -711,6 +716,16 @@ def split_requests(files):
     groups = [[] for _ in range(max(order.values(), default=0) + 1)]
     for entry in files:
         groups[order[entry["path"]]].append(entry)
+    if all(len(group) <= MAX_LISTED for group in groups):
+        return groups
+    # Many small copies fill the list before the reads. Close each question only when it is full.
+    groups = []
+    for path in paths:
+        shared = [entry for entry in files if entry["path"] == path]
+        if (not groups or len(groups[-1]) + len(shared) > MAX_LISTED
+                or len({entry["path"] for entry in groups[-1]}) == MAX_READS):
+            groups.append([])
+        groups[-1].extend(shared)
     return groups
 
 
@@ -729,7 +744,7 @@ def bundle(copies, directory):
     for entry, body in copies:
         keys = ("id", "source", "part", "parts", "start_line")
         text = encode({k: entry[k] for k in keys if k in entry}).decode() + "\n" + body
-        if groups and size + 1 + len(text) <= COPY_CHARS:
+        if groups and size + 1 + len(text) <= COPY_CHARS and len(groups[-1]) < MAX_LISTED:
             size += 1 + len(text)
         else:
             groups.append([])
@@ -761,7 +776,7 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
         require(len(raw) <= 4 * MIB and total <= 16 * MIB, "snapshot_limit", 20)
         put(fd, name, raw)
 
-    require(len(data.files) <= 256, "snapshot_limit", 20)
+    require(len(data.files) <= MAX_COPIES, "snapshot_limit", 20)
 
     for name, raw in snapshots.items():
         emit(name, raw)
@@ -773,7 +788,7 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
         text_only(raw, 20, f"read-{len(entries)}.txt", "copy", name, data.patch_paths.get(name, ()))
         require(len(raw) + 66 <= 4 * MIB, "snapshot_limit", 20)  # two 32-character marks and their LFs
         parts = split_copy(name, raw)
-        require(len(entries) + len(parts) <= 256, "snapshot_limit", 20)
+        require(len(entries) + len(parts) <= MAX_COPIES, "snapshot_limit", 20)
         role = bindings[i]["role"] if i < len(bindings) else "change"
         for part, (line, piece) in enumerate(parts, 1):
             first, last = secrets.token_hex(16), secrets.token_hex(16)
@@ -784,6 +799,8 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
             copies.append((entry, first + "\n" + piece.decode() + "\n" + last))
     bundles = bundle(copies, directory)
     groups = split_requests(entries)
+    # A resumed conversation has fewer questions left. Say so below, since a new one may still fit.
+    require(candidate.get("conv") or len(groups) <= MAX_TURNS, "snapshot_limit", 20)
     turns = (candidate.get("turn") or 1) + len(groups) - 1
     if len(groups) > 1 and turns > MAX_TURNS:
         raise Stop("invalid_resume", 64, dict(check="conversation_turns", turns=turns, limit=MAX_TURNS))
