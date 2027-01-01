@@ -186,11 +186,35 @@ def request_id(state, n):
     return f"rr-{state['uuid']}-{state['identity']['kind']}-r{n}-google"
 
 
+def requests(row):
+    """Every request ID of the round. A split review has one more for each later question."""
+    later = row.get("manifest", {}).get("followups", [])
+    return [row["req"], *(f"{row['req']}-part{n}" for n in range(2, len(later) + 2))]
+
+
+def current(row):
+    """The round as its request in flight sees it. Only a split review moves past the first request."""
+    part = row.get("part")
+    if not part:
+        return row
+    return dict(row, **part, manifest=dict(row["manifest"], prompt=part["prompt"], prompt_hash=part["prompt_hash"]))
+
+
+def progress(row):
+    """Return the number of the request in flight and the total."""
+    return len(row.get("parts", [])) + 1, len(requests(row))
+
+
+def unfinished(row):
+    number, total = progress(row)
+    return number < total
+
+
 def position(state, resume):
     if resume is None:
         return None, 1
     last = state["conversation"]
-    require(last and resume in ("latest", last["id"]) and last["turn"] < 3, "invalid_resume")
+    require(last and resume in ("latest", last["id"]) and last["turn"] < web.MAX_TURNS, "invalid_resume")
     return last["id"], last["turn"] + 1
 
 
@@ -325,7 +349,7 @@ def load_snapshot(cfg, state):
             and time.time() < entry["created"] + 86400, "stale_preview", 20)
     parent = cfg.review_dir / "previews" / entry["id"]
     manifest = snapshot.verify(parent, token)
-    web.check_reads(manifest["files"])
+    require(web.readable(manifest), "stale_preview", 20)
     with snapshot.folder(parent, mode=0o700) as fd:
         index = strict(snapshot.get(fd, "index.json"))
     # A previously sealed preview may still be bound to the old, private key.
@@ -474,24 +498,47 @@ MISSING_SCORE = dict(
 )
 
 
+def parse_answer(answer):
+    match = re.fullmatch(r"```json\r?\n(.*?)\r?\n```", answer.strip(), re.S)
+    require(match, "invalid_answer", 20)
+    return strict(match[1].encode())
+
+
+def check_reads(files, obj):
+    expected = []
+    for item in files:
+        lines = web.copy_lines(item)
+        expected.append(dict(id=item["id"], first=lines[0], last=lines[-1]))
+    require(
+        obj["read_errors"] == []
+        and isinstance(obj["reads"], list)
+        and len(expected) == len(obj["reads"])
+        and all(type(r["id"]) is int and r == e for r, e in zip(obj["reads"], expected)),
+        "read_incomplete",
+        20,
+    )
+
+
+def partial_reads(row):
+    """Check the reading proof of a question that carries no verdict."""
+    try:
+        obj = parse_answer(row["answer"])
+        number, _ = progress(row)
+        check_reads([f for f in row["manifest"]["files"] if f["request"] == number], obj)
+        return obj["reads"]
+    except (ValueError, TypeError, KeyError, OSError):
+        raise Stop("invalid_answer") from None
+
+
 def validate(cfg, row, answer):
     try:
-        match = re.fullmatch(r"```json\r?\n(.*?)\r?\n```", answer.strip(), re.S)
-        require(match, "invalid_answer", 20)
-        obj = strict(match[1].encode())
+        obj = parse_answer(answer)
         require(obj.keys() == {"result", "reads", "read_errors", "dispositions"}, "invalid_answer", 20)
-        expected = []
-        for item in row["manifest"]["files"]:
-            lines = web.copy_lines(item)
-            expected.append(dict(id=item["id"], first=lines[0], last=lines[-1]))
-        require(
-            obj["read_errors"] == []
-            and isinstance(obj["reads"], list)
-            and len(expected) == len(obj["reads"])
-            and all(type(r["id"]) is int and r == e for r, e in zip(obj["reads"], expected)),
-            "read_incomplete",
-            20,
-        )
+        require(not unfinished(row), "split_interrupted", 20)
+        if row.get("parts"):
+            require(isinstance(obj["reads"], list), "read_incomplete", 20)
+            obj["reads"] = [r for part in row["parts"] for r in part["reads"]] + obj["reads"]
+        check_reads(row["manifest"]["files"], obj)
         result = obj["result"]
         corrected_kind = check_dispositions(cfg.kind, row["prior"]["obligations"], obj)
         directory = Path(row["manifest"]["prompt"]).parent
@@ -610,6 +657,7 @@ def summary(cfg, series, row):
         error=row.get("rejected") or row.get("reason", "recover_required"),
         detail=row.get("rejection_detail") or (row["attempts"][-1].get("message") if row.get("attempts") else None),
         **({"next_action": "backup"} if row.get("reason") == "model_mismatch" else {}),
+        **(dict(split=dict(zip(("number", "total"), progress(row)))) if len(requests(row)) > 1 else {}),
         recoverable=series.state["pending"] is not None,
         state=str(series.path / "state.json"),
         failed_run=row.get("failed_run"),
@@ -655,22 +703,23 @@ def failed(cfg, series, row, reason, terminal=None):
 
 def observe(series, row, op):
     try:
-        obs = web.invoke(row, op)
+        obs = web.invoke(current(row), op)
     except Stop as exc:
         row["attempts"].append(dict(op=op, error=str(exc)))
         series.save()
         raise
     body = obs.pop("answer")
     row["attempts"].append(dict(op=op, **obs))
+    target = row.get("part", row)
     for key in ("baseline", "mentions", "confirmed"):
         if obs.get(key) is not None:
-            row[key] = obs[key]
+            target[key] = obs[key]
     if obs["sent"] == "sent":
         row["sent"] = "sent"
     if body and op != "status":
         row.update(phase="answered", answer=body, answer_hash=digest(body.encode()))
     if row["phase"] == "answered" or obs.get("answer_body"):
-        series.state["conversation"] = dict(id=row["confirmed"], turn=row["turn"])
+        series.state["conversation"] = dict(id=row["confirmed"], turn=target["turn"])
         series.state["answered_sha"] = row["head"]
     series.save()
     return obs
@@ -707,6 +756,8 @@ def route_attempts(row):
 
 def metadata(cfg, row, code, proof, proof_hash, warnings):
     fixed = row["manifest"]["fixed"]
+    last = current(row)
+    asked = [*row.get("parts", []), dict(request_id=last["req"], turn=last["turn"], request_hash=last["request_hash"])]
     return dict(
         round=row["n"],
         kind=cfg.kind,
@@ -734,8 +785,10 @@ def metadata(cfg, row, code, proof, proof_hash, warnings):
         prior_obligations=row["prior"].get("meta"),
         request_id=row["req"],
         sent=row["sent"],
-        turn=row["turn"],
-        request_hash=row["request_hash"],
+        turn=last["turn"],
+        request_hash=last["request_hash"],
+        **({"requests": [{k: a[k] for k in ("request_id", "turn", "request_hash")} for a in asked]}
+           if len(asked) > 1 else {}),
         evidence_path=str(proof),
         evidence_sha256=proof_hash,
         warnings=warnings,
@@ -751,7 +804,7 @@ def publish(cfg, series, row):
     with queue.edit() as state:
         key = row["queue_ticket"]
         item = queue.lookup(state, key, str(series.path))
-        require(item["phase"] == "running" and item["request"] == row["req"], "wrong_request", 20)
+        require(item["phase"] == "running" and item["request"] == current(row)["req"], "wrong_request", 20)
         if not item.get("closed"):
             if queue.clock() < item["deadline"]:
                 result = commit_result(cfg, series, row, code, obj, check)
@@ -888,8 +941,8 @@ def check_controls(cfg, fixed, no_note):
 def guard(cfg, series, row, *, recovering=False):
     m = row["manifest"]
     if recovering:
-        record = review_queue.home() / "requests" / digest(row["req"].encode())[:16]
-        require(row["record"] == str(record) and record.resolve() == record
+        records = [(r, review_queue.home() / "requests" / digest(r["req"].encode())[:16]) for r in (row, current(row))]
+        require(all(r["record"] == str(record) and record.resolve() == record for r, record in records)
                 and row["home"] == str(review_queue.home())
                 and digest(encode(m)) == row["token"]
                 and all(encode(row[k]) == encode(v) for k, v in m["candidate"].items()),
@@ -900,8 +953,10 @@ def guard(cfg, series, row, *, recovering=False):
                 m["series"] == series.state["uuid"] and row["req"] == request_id(series.state, row["n"])
                 and all(encode(row[k]) == encode(v) for k, v in m["candidate"].items())
                 and row["snapshots"] == m["snapshots"], "reservation_changed", 20)
-        prompt = verified(Path(m["prompt"]), m["prompt_hash"]).decode()
-        require(web.request_hash(prompt, row["conv"], row["turn"]) == row["request_hash"]
+        asked = (row, current(row))
+        prompts = [verified(Path(r["manifest"]["prompt"]), r["manifest"]["prompt_hash"]).decode() for r in asked]
+        require(all(web.request_hash(prompt, r["conv"], r["turn"]) == r["request_hash"]
+                    for r, prompt in zip(asked, prompts))
                 and ("answer" not in row or digest(row["answer"].encode()) == row["answer_hash"]),
                 "request_changed", 20)
         check_controls(cfg, m["fixed"], row["no_note"])
@@ -925,6 +980,33 @@ def communicate(cfg, series, row, op):
         return observe(series, row, op)
     finally:
         guard(cfg, series, row, recovering=op != "run")
+
+
+def follow(series, row, queue):
+    """Reserve the next question of a split review. Nothing is sent before the ledger is saved."""
+    reads = partial_reads(row)
+    asked = current(row)
+    number, _ = progress(row)
+    req = requests(row)[number]
+    item = row["manifest"]["followups"][number - 1]
+    prompt = verified(Path(item["prompt"]), item["prompt_hash"]).decode()
+    queue.relaunch(row["queue_ticket"], str(series.path), asked["req"], req)
+    row.setdefault("parts", []).append(dict(request_id=asked["req"], turn=asked["turn"],
+                                            request_hash=asked["request_hash"], answer=row["answer"], reads=reads))
+    turn = asked["turn"] + 1
+    row["part"] = dict(
+        **item,
+        req=req,
+        conv=row["confirmed"],
+        turn=turn,
+        record=str(Path(row["home"]) / "requests" / digest(req.encode())[:16]),
+        request_hash=web.request_hash(prompt, row["confirmed"], turn),
+        baseline=None,
+        mentions=None,
+        confirmed=None,
+    )
+    row["phase"] = "reserved"
+    series.save()
 
 
 def recover(cfg, series, row, abandon, reason):
@@ -960,7 +1042,7 @@ def recover(cfg, series, row, abandon, reason):
     return failed(cfg, series, row, obs["reason"] or "recover_required")
 
 
-def advance(cfg, series, start=False, abandon=None, reason=None):
+def advance(cfg, series, start=False, abandon=None, reason=None, queue=None):
     require(series.state and series.state["rounds"], "no_reservation")
     row = series.state["rounds"][-1]
     if abandon is not None:
@@ -980,23 +1062,31 @@ def advance(cfg, series, start=False, abandon=None, reason=None):
                 20,
             )
             obs = communicate(cfg, series, row, "run")
+            while row["phase"] == "answered" and unfinished(row):
+                follow(series, row, queue)
+                obs = communicate(cfg, series, row, "run")
             if (
                 obs["sent"] == "not_sent"
                 and not obs.get("replayed")
                 and obs["code"] in (3, 4, 5, 6, 7, 8, 10, 13)
             ):
+                if "part" in row:  # Earlier questions of this round were sent and answered.
+                    return failed(cfg, series, row, obs["reason"], "invalid")
                 row["sent"] = "not_sent"
                 return failed(cfg, series, row, obs["reason"], "not_sent")
         if row["phase"] == "reserved":
             return failed(cfg, series, row, obs["reason"] or "recover_required")
+        # Recovery only collects answers. It never sends the next question.
+        require(not unfinished(row), "split_interrupted", 20)
         if row.get("queue_ticket"):
-            queue = review_queue.Queue(row["home"])
-            if queue.status(row["queue_ticket"], str(series.path)).get("closed"):
+            if review_queue.Queue(row["home"]).status(row["queue_ticket"], str(series.path)).get("closed"):
                 row["rejected"] = "late"
                 raise Stop("late")
         return publish(cfg, series, row)
     except (Stop, OSError) as exc:
         reason = str(exc) if isinstance(exc, Stop) else "publication_failed"
+        if reason == "queue_closed" and "part" in row:
+            return failed(cfg, series, row, reason, "invalid")
         if reason == "queue_closed" or (start and not row["attempts"] and row.get("rejected")):
             row["sent"] = "not_sent"
             return failed(cfg, series, row, reason, "not_sent")
@@ -1091,7 +1181,7 @@ def queued_approval(cfg, series):
                                        **({"diagnostic": info["diagnostic"]} if "diagnostic" in info else {}))))
             info["failed_run"] = str(failure)
         return rc, dict(info, ticket=review_queue.ticket_ref(key), gemini=result["gemini"])
-    return queued_result(queue, series, row, advance(cfg, series, start=True))
+    return queued_result(queue, series, row, advance(cfg, series, start=True, queue=queue))
 
 
 def queued_result(queue, series, row, result):
@@ -1102,7 +1192,7 @@ def queued_result(queue, series, row, result):
     if row.get("rejected") == "worktree_changed" and row["phase"] != "not_sent" and not row.get("logged_change"):
         with queue.edit() as state:
             original = queue.lookup(state, row["original_ticket"], path)
-            require(original["request"] == row["req"], "wrong_request", 20)
+            require(original["request"] in requests(row), "wrong_request", 20)
             queue.event(original, "worktree_changed")
         row["logged_change"] = True
         series.save()
@@ -1135,13 +1225,14 @@ def reserve_recovery(queue, series, row, item):
     # Reaping returned only the browser slot. The original series and its no-resend
     # obligation survive. Recover in the direct-use class and never reopen a gate.
     path = str(series.path)
-    require(item["request"] == row["req"], "wrong_request", 20)
+    require(item["request"] in requests(row), "wrong_request", 20)
+    req = current(row)["req"]
     key = queue.register(path, row["head"], recovery=True, original_deadline=item["deadline"])
     try:
         reason = item.get("closed", item["outcome"])
-        acquired = queue.wait(key, path, recovery=(row["req"], reason))
+        acquired = queue.wait(key, path, recovery=(req, reason))
         if acquired["phase"] == "held":
-            queue.launch(key, path, row["req"])
+            queue.launch(key, path, req)
             queue.close(key, path, reason)
         else:
             require(acquired["phase"] == "running", "not_owner", 20)
@@ -1192,7 +1283,9 @@ def recover_command(args):
                     row["sent"] = "not_sent"
                     return failed(cfg, series, row, "cancelled", "not_sent")
                 if item["phase"] == "running":
-                    queue.takeover(row["queue_ticket"], str(path), row["req"])
+                    # A crash can leave the lease one question ahead of the ledger. Nothing was sent then.
+                    require(item["request"] in requests(row), "wrong_request", 20)
+                    queue.takeover(row["queue_ticket"], str(path), item["request"])
                 result = advance(cfg, series, abandon=args.abandon, reason=args.reason)
                 return queued_result(queue, series, row, result)
             return advance(cfg, series, abandon=args.abandon, reason=args.reason)
@@ -1209,7 +1302,7 @@ def queue_terminal(series, row):
     path = str(series.path)
     with q.edit(blocking=False, only=key) as state:
         item = q.lookup(state, key, path).copy()
-    require(item.get("request") == row["req"] or
+    require(item.get("request") in requests(row) or
             (row["phase"] == "not_sent" and "request" not in item), "wrong_request", 20)
     if item["phase"] == "running" and row["phase"] == "committed":
         require(review_queue.exited(item["pid"]), "owner_active", 20)

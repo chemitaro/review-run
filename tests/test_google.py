@@ -3718,43 +3718,259 @@ def test_bundle_canonical_evidence(repo, cli, canonical, tmp_path, kind):
     assert evidence.read_bytes() == canonical.read_bytes()
 
 
-@pytest.mark.parametrize("count", [90, 91])
-def test_bundle_read_limit(repo, count):
+@pytest.mark.parametrize("sizes", [[90], [46, 45], [52, 52, 52]])
+def test_split_requests(repo, monkeypatch, sizes):
     from review_run.backends import gemini_web as web
 
     # No two neighbours fit in one file, so each document takes one read.
-    files = {f"f{i}": lines_of(100_000).encode() for i in range(count)}
-    if count == 90:
-        assert len(reads_of(bundle_preview(repo, files)["files"])) == 90
+    files = {f"f{i}": lines_of(100_000).encode() for i in range(sum(sizes))}
+    if len(sizes) == 3:
+        monkeypatch.setattr(web, "MAX_READS", 60)  # Three requests exceed 16 MiB at the real limit.
+    info = bundle_preview(repo, files)
+    groups = {}
+    for f in info["files"]:
+        groups.setdefault(f.get("request", 1), set()).add(f["path"])
+    assert [len(groups[n]) for n in sorted(groups)] == sizes
+    assert len(info.get("prompts", [info["prompt"]])) == len(sizes)
+    if len(sizes) == 1:
+        assert "prompts" not in info and "request" not in info["files"][0]
+        assert "followups" not in json.loads(Path(info["manifest"]).read_bytes())
+
+
+def split_ready(repo, cli, tmp_path, monkeypatch, texts=3, *args):
+    from review_run.backends import gemini_web as web
+
+    monkeypatch.setattr(web, "MAX_READS", 1)
+    commit_docs(repo, {f"{n}.md": lines_of(150_000, n) for n in "abc"[:texts]})
+    preview = cli("--preview", *args)
+    m = json.loads(Path(preview["manifest"]).read_bytes())
+    final = payload(repo, m)
+    for n in range(1, texts + 1):
+        reads = [final["reads"][n - 1]]
+        obj = dict(final, reads=reads) if n == texts else dict(reads=reads, read_errors=[], notes=["candidate"])
+        (tmp_path / f"body-{n}").write_text(fence(obj))
+    return ["--approve-input", preview["sha256"], *args], m, preview
+
+
+def sent_calls(tmp_path):
+    return [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+
+
+def test_split_review(repo, cli, tmp_path, monkeypatch):
+    args, m, preview = split_ready(repo, cli, tmp_path, monkeypatch)
+    prompts = [Path(p).read_text() for p in preview["prompts"]]
+    assert len(prompts) == 3
+    for n, prompt in enumerate(prompts, 1):
+        listed = json.loads(prompt[prompt.rindex("\n") + 1:])
+        assert [f["source"] for f in listed["files"]] == ["abc"[n - 1] + ".md"]
+        assert listed["split"] == dict(number=n, total=3)
+        assert ("判定はまだ出さない" in prompt) == (n < 3) and ("判定を1つだけ返す" in prompt) == (n == 3)
+    assert [f["source"] for f in listed["already_read"]] == ["a.md", "b.md"]
+    info = cli(*args)
+    assert info["validated"] and info["validated_count"] == 1 and info["turn"] == 3
+    assert [r["turn"] for r in info["requests"]] == [1, 2, 3]
+    assert len(json.loads(Path(info["evidence_path"]).read_bytes())["reads"]) == 3
+    calls = sent_calls(tmp_path)
+    assert [c[0] for c in calls] == ["run"] * 3
+    assert [c[c.index("--turn") + 1] for c in calls] == ["1", "2", "3"]
+    assert ["--conversation" in c for c in calls] == [False, True, True]
+    assert len(set((tmp_path / "sends").read_text().splitlines())) == 3
+    assert cli("recover")["validated"]
+    assert len(sent_calls(tmp_path)) == 3
+    assert not Path(m["prompt"]).exists()
+    state = json.loads((tmp_path / "u1/review-owners.json").read_bytes())
+    assert [(v["phase"], v["outcome"], len(v["restarts"])) for v in state.values()] == [("done", "committed", 2)]
+    assert cli("--preview", "--resume", rc=64)["error"] == "invalid_resume"
+
+
+@pytest.mark.parametrize("part", [1, 2, 3])
+@pytest.mark.parametrize("case", ["missing", "error", "swapped"])
+def test_split_unread_part(repo, cli, tmp_path, monkeypatch, part, case):
+    args, *_ = split_ready(repo, cli, tmp_path, monkeypatch)
+    path = tmp_path / f"body-{part}"
+    obj = json.loads(path.read_text()[8:-4])
+    if case == "missing":
+        obj["reads"] = []
+    elif case == "error":
+        obj["read_errors"] = [dict(id=part - 1, reason="timeout")]
+    else:
+        obj["reads"][0]["last"] = obj["reads"][0]["first"]
+    path.write_text(fence(obj))
+    info = cli(*args, rc=20)
+    assert info["error"] == "read_incomplete" and not info["recoverable"] and info["validated_count"] == 0
+    assert info["split"] == dict(number=part, total=3)
+    assert len(sent_calls(tmp_path)) == part
+    assert not (repo.review_dir / "latest.meta.json").exists()
+
+
+@pytest.mark.parametrize("code,error,sent,pending", [
+    (8, "RATE_LIMITED", "sent", True), (7, "STALLED", "sent", True), (3, "LOGIN_REQUIRED", "not_sent", False),
+    (8, "TOOL_PATH_UNAVAILABLE", "not_sent", False),
+])
+@pytest.mark.parametrize("final", [True, False])
+def test_split_second_request_fails(repo, cli, tmp_path, monkeypatch, code, error, sent, pending, final):
+    args, *_ = split_ready(repo, cli, tmp_path, monkeypatch, 2 if final else 3)
+    (tmp_path / "control-2").write_text(json.dumps(failure(code, error, sent)))
+    info = cli(*args, rc=20)
+    assert info["error"] == error and info["recoverable"] == pending and info["sent"] == "sent"
+    assert info["split"]["number"] == 2 and info["validated_count"] == 0
+    assert info["phase"] == ("reserved" if pending else "invalid")
+    stalled = error == "STALLED"
+    info = cli("recover", rc=0 if pending and final and not stalled else 20)
+    if stalled and final:  # A stalled lease has closed its gate, as for an unsplit review.
+        assert info["late"] and not info["recoverable"] and info["validated_count"] == 0
+    elif pending and final:
+        assert info["validated"] and [r["turn"] for r in info["requests"]] == [1, 2]
+    elif pending:
+        # A recovered middle answer carries no verdict, and recover never sends the next question.
+        assert info["error"] == "split_interrupted" and not info["recoverable"]
+    assert [c[0] for c in sent_calls(tmp_path)].count("run") == 2
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_split_crash_never_sends_again(repo, cli, tmp_path, monkeypatch, when):
+    from review_run import google
+    from review_run.review_queue import Queue
+
+    args, *_ = split_ready(repo, cli, tmp_path, monkeypatch, 2)
+    relaunch = Queue.relaunch
+
+    def crash(*a, **k):
+        if when == "after":
+            relaunch(*a, **k)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Queue, "relaunch", crash)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    info = cli("recover", rc=20)
+    assert info["error"] == "split_interrupted" and not info["recoverable"]
+    assert [c[0] for c in sent_calls(tmp_path)] == ["run"]
+    with google.locked(repo.review_dir) as series:
+        assert series.state["rounds"][0]["phase"] == "invalid" and not series.state["pending"]
+    assert cli("--preview")["files"]
+
+
+@pytest.mark.parametrize("reason", ["cancelled", "queue_timeout"])
+def test_split_closed_between_requests(repo, cli, tmp_path, monkeypatch, reason):
+    from review_run.review_queue import Queue
+
+    args, *_ = split_ready(repo, cli, tmp_path, monkeypatch, 2)
+    relaunch = Queue.relaunch
+
+    def closed(self, key, series, *rest):
+        if reason == "cancelled":
+            Queue(self.home).close(key, series)
+        else:
+            deadline = self.status(key, series)["deadline"]
+            self.clock = lambda: deadline
+        relaunch(self, key, series, *rest)
+
+    monkeypatch.setattr(Queue, "relaunch", closed)
+    info = cli(*args, rc=20)
+    assert info["error"] == info["gemini"] == reason and info["phase"] == "invalid"
+    assert info["split"] == dict(number=1, total=2) and len(sent_calls(tmp_path)) == 1
+
+
+def test_split_model_mismatch(repo, cli, tmp_path, monkeypatch):
+    args, *_ = split_ready(repo, cli, tmp_path, monkeypatch, 2)
+    (tmp_path / "control-2").write_text(json.dumps({
+        "code": 11, "ok": False, "status": "failed",
+        "error": dict(code="MODEL_MISMATCH", message="other", phase=None), "model.usage": "mismatched"}))
+    info = cli(*args, rc=20)
+    assert info["error"] == "model_mismatch" and info["next_action"] == "backup" and not info["recoverable"]
+
+
+def test_split_prompt_changed_between_requests(repo, cli, tmp_path, monkeypatch):
+    args, m, _ = split_ready(repo, cli, tmp_path, monkeypatch, 2)
+    target = Path(m["followups"][0]["prompt"])
+    from review_run import google
+
+    follow = google.follow
+
+    def tamper(*a):
+        target.chmod(0o600)
+        target.write_text("other")
+        target.chmod(0o400)
+        follow(*a)
+
+    monkeypatch.setattr(google, "follow", tamper)
+    info = cli(*args, rc=20)
+    assert info["error"] == "input_changed" and info["phase"] == "invalid"
+    assert len(sent_calls(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("limit,turns", [(2, 3), (1, 5)])
+def test_split_resume_turns(repo, cli, tmp_path, monkeypatch, limit, turns):
+    from review_run.backends import gemini_web as web
+
+    args, _ = ready(repo, cli, tmp_path)
+    cli(*args)
+    # Two documents and the two parts of their diff take four reads.
+    commit_docs(repo, {f"{n}.md": lines_of(150_000, n) for n in "ab"})
+    monkeypatch.setattr(web, "MAX_READS", limit)
+    preview = cli("--preview", "--resume", rc=0 if turns == 3 else 64)
+    if turns > 3:
+        assert preview["error"] == "invalid_resume"
+        assert preview["diagnostic"] == dict(check="conversation_turns", turns=turns, limit=3)
         return
-    with pytest.raises(web.Stop, match="read_limit") as caught:
-        bundle_preview(repo, files)
-    assert caught.value.code == 20
-    assert caught.value.diagnostic == dict(check="read_count", reads=91, limit=90)
-    assert not list(repo.review_dir.rglob("read-*.txt"))
+    m = json.loads(Path(preview["manifest"]).read_bytes())
+    final = payload(repo, m)
+    for n in (1, 2):
+        reads = [r for r, f in zip(final["reads"], m["files"]) if f["request"] == n]
+        obj = dict(final, reads=reads) if n == 2 else dict(reads=reads, read_errors=[], notes=[])
+        (tmp_path / f"body-{n + 1}").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], "--resume")
+    assert info["turn"] == 3 and [r["turn"] for r in info["requests"]] == [2, 3]
 
 
-def test_bundle_read_limit_before_sending(repo, cli, tmp_path, monkeypatch):
+def test_split_older_preview_is_stale(repo, cli, tmp_path, monkeypatch):
     from review_run.backends import gemini_web as web
 
     commit_docs(repo, {"a.md": lines_of(150_000), "b.md": lines_of(150_000)})
     args, _ = ready(repo, cli, tmp_path)
     monkeypatch.setattr(web, "MAX_READS", 1)
-    for call in (args, ["--preview"]):  # An older preview must not slip through approval either.
-        info = cli(*call, rc=20)
-        assert info["error"] == "read_limit"
-        assert info["diagnostic"] == dict(check="read_count", reads=2, limit=1)
+    assert cli(*args, rc=20)["error"] == "stale_preview"
     assert not (tmp_path / "calls").exists()
 
 
-def test_bundle_code_canonical_read_limit(repo, cli, canonical, tmp_path, monkeypatch):
+def test_split_starts_count_against_limits(tmp_path):
+    from review_run.backends.gemini_web import Stop
+    from review_run.review_queue import Queue
+
+    (tmp_path / "queue-limits.json").write_text(
+        '{"slots":2,"starts_per_hour":2,"min_start_interval_seconds":30}')
+    now = [1000.0]
+    queue = Queue(tmp_path, clock=lambda: now[0])
+    queue.pause = lambda seconds: now.__setitem__(0, now[0] + seconds)
+    key = queue.register("s", "sha")
+    assert queue.claim(key, "s")
+    queue.launch(key, "s", "r1")
+    queue.relaunch(key, "s", "r1", "r2")
+    assert now[0] >= 1030 and queue.status(key, "s")["request"] == "r2"
+    other = queue.register("t", "sha")
+    now[0] += 60
+    assert not queue.claim(other, "t")  # Both starts of this hour went to the split review.
+    with pytest.raises(Stop, match="queue_timeout"):
+        queue.relaunch(key, "s", "r2", "r3")
+    assert queue.status(key, "s")["request"] == "r2"
+
+
+def test_split_code_canonical(repo, cli, canonical, tmp_path, monkeypatch):
     from review_run.backends import gemini_web as web
 
     code_packet(repo)
     canonical.write_text(lines_of(300_000))
     git(canonical.parent, "commit", "-qam", "long")
     pin_canonical(repo, canonical)
-    monkeypatch.setattr(web, "MAX_READS", 1)
-    info = cli("--preview", rc=20)
-    assert info["error"] == "read_limit" and info["diagnostic"]["limit"] == 1
-    assert not (tmp_path / "calls").exists()
+    monkeypatch.setattr(web, "MAX_READS", 2)
+    preview = cli("--preview")
+    m = json.loads(Path(preview["manifest"]).read_bytes())
+    assert len(preview["prompts"]) == 2
+    final = payload(repo, m)
+    for n in (1, 2):
+        reads = [r for r, f in zip(final["reads"], m["files"]) if f["request"] == n]
+        obj = dict(final, reads=reads) if n == 2 else dict(reads=reads, read_errors=[], notes=[])
+        (tmp_path / f"body-{n}").write_text(fence(obj))
+    assert cli("--approve-input", preview["sha256"])["validated"]

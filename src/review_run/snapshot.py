@@ -115,6 +115,9 @@ def verify(parent, token):
         require(owner["series"] == m["series"] and owner["id"] == parent.name and
                 owner["version"] == m["version"] == 1, "stale_preview", 20)
         hashes = dict(m["snapshots"], **{"prompt.md": m["prompt_hash"]})
+        for n, item in enumerate(m.get("followups", []), 2):
+            require(item["prompt"] == str(parent / f"input/prompt-{n}.md"), "input_changed", 20)
+            hashes[f"prompt-{n}.md"] = item["prompt_hash"]
         require(set(m["snapshots"]) <= {"campaign.json", "prior.json"} and
                 m["prompt"] == str(parent / "input/prompt.md"), "input_changed", 20)
         name, end = "", 0
@@ -210,7 +213,7 @@ def remove_input(parent, owner, *, partial=False):
             files = os.listdir(src)
             for file in files:
                 require(file in {"prompt.md", "manifest.json", "campaign.json", "prior.json"} or
-                        re.fullmatch(r"read-[0-9]{1,3}\.txt", file), "snapshot_contents", 20)
+                        re.fullmatch(r"read-[0-9]{1,3}\.txt|prompt-[0-9]\.md", file), "snapshot_contents", 20)
                 get(src, file)
             if name != "deleting":
                 move(fd, name, "deleting")

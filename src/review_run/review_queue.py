@@ -195,6 +195,7 @@ class Queue:
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.owner = uuid.uuid4().hex
         self.clock = clock
+        self.pause = time.sleep
 
     def event(self, item, name):
         self.events.append(
@@ -378,11 +379,7 @@ class Queue:
             available = slots - active
             if start_limit is not None:
                 # Include future timestamps after a clock rollback, even for released leases.
-                grants = [v["acquired_at"] for v in state.values() if "acquired_at" in v]
-                if interval and grants and now - max(grants) < interval:
-                    return False
-                starts = sum(t > now - window for t in grants)
-                available = min(available, start_limit - starts)
+                available = min(available, self.starts_left(state, now, start_limit, window, interval))
             if available <= 0:
                 return False
             waiting = [v for v in state.values() if v["phase"] == "waiting"]
@@ -407,6 +404,36 @@ class Queue:
             else:
                 item["phase"] = "held"
             return True
+
+    @staticmethod
+    def starts_left(state, now, start_limit, window, interval):
+        # A split review starts again inside its lease, and Gemini sees each start.
+        grants = [t for v in state.values() if "acquired_at" in v for t in (v["acquired_at"], *v.get("restarts", ()))]
+        if interval and grants and now - max(grants) < interval:
+            return 0
+        return start_limit - sum(t > now - window for t in grants)
+
+    def relaunch(self, key, series, previous, request):
+        """Move a running lease to the next question of a split review. Never extend its deadline."""
+        while True:
+            with self.edit() as state:
+                item = self.lookup(state, key, series)
+                require(item["phase"] == "running" and item["owner"] == self.owner, "not_owner", 20)
+                require(item["request"] == previous, "wrong_request", 20)
+                now = self.clock()
+                if not item.get("closed") and now >= item["deadline"]:
+                    item["closed"] = "queue_timeout"
+                    self.event(item, "gate_closed")
+                reason = item.get("closed")
+                _, start_limit, window, interval = limits(self.home)
+                if not reason and (start_limit is None
+                                   or self.starts_left(state, now, start_limit, window, interval) > 0):
+                    item.update(request=request, launched=now, restarts=[*item.get("restarts", []), now])
+                    item.pop("transport_pid", None)
+                    return
+            # Queue.edit persists changes only on normal exit.
+            require(not reason, reason, 20)
+            self.pause(1)
 
     def end(self, item, outcome):
         self.event(item, "gave_up" if outcome == "queue_timeout" else outcome)
