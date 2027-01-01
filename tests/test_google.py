@@ -475,8 +475,9 @@ def payload(cfg, m, fail=False):
         result["findings"].append(issue)
     reads = []
     for f in m["files"]:
-        lines = Path(f["path"]).read_text().splitlines()
-        reads.append(dict(id=f["id"], first=lines[0], last=lines[-1]))
+        lines = Path(f["path"]).read_bytes().decode().split("\n")
+        reads.append(dict(id=f["id"], first=lines[f.get("first_line", 1) - 1],
+                          last=lines[f.get("last_line", len(lines)) - 1]))
     dispositions = []
     for o in m["candidate"]["prior"]["obligations"]:
         d = dict(obligation_id=o["obligation_id"], kind=o["kind"], status="closed", evidence="fixed " + current)
@@ -3373,7 +3374,11 @@ def commit_doc(repo, text):
 
 
 def copied(entries):
-    return [Path(f["path"]).read_bytes().partition(b"\n")[2].rpartition(b"\n")[0].decode() for f in entries]
+    bodies = []
+    for f in entries:
+        rows = Path(f["path"]).read_bytes().decode().split("\n")
+        bodies.append("\n".join(rows[f.get("first_line", 1):f.get("last_line", len(rows)) - 1]))
+    return bodies
 
 
 def lines_of(size, char="a", newline="\n"):
@@ -3533,3 +3538,153 @@ def test_split_canonical_and_older_manifest(repo, cli, canonical, tmp_path):
     assert len(entries) == 2
     change = json.loads("".join(copied(entries)))["changes"][0]
     assert "".join(change["before"]) == text and change["after"] == ["short\n"]
+
+
+# Character counts of the 180 copies in the review that stopped after 113 reads.
+LARGE_REVIEW = [
+    6644, 10265, 8423, 2054, 13426, 2610, 2137, 1830, 8090, 1782, 10876, 8657, 7755, 27296, 2982, 9293, 1492, 0,
+    23723, 1577, 2715, 1456, 1487, 4290, 17303, 4835, 4257, 17162, 19834, 0, 781, 555, 13196, 1267, 9526, 4170,
+    1726, 1071, 6337, 6617, 27519, 63152, 22470, 5845, 10607, 21783, 24770, 11596, 3176, 731, 21990, 7609, 7930,
+    102, 7952, 16942, 6023, 17245, 8391, 2920, 5774, 1288, 6556, 24633, 11468, 16055, 1720, 25632, 6159, 0, 17340,
+    2280, 6558, 974, 13576, 9940, 11770, 4178, 0, 662, 3219, 7007, 2518, 21920, 28204, 6017, 12542, 9012, 18388,
+    5099, 24562, 23227, 26138, 8044, 48502, 48640, 6242, 6031, 18911, 15809, 18714, 8850, 12623, 6771, 3352, 11314,
+    19780, 32393, 2115, 5590, 23194, 7214, 27712, 7198, 9776, 2777, 3929, 9780, 6941, 8623, 199999, 199995, 199984,
+    199995, 67146, 34875, 32466, 27349, 25645, 23408, 6807, 28319, 12319, 2840, 4809, 13693, 10558, 1054, 13438,
+    13225, 9014, 10587, 77854, 7557, 4818, 6564, 7026, 7438, 2305, 6082, 1018, 5643, 5829, 18557, 10099, 6375,
+    17110, 33645, 12315, 199987, 199994, 62285, 15094, 9386, 3522, 3082, 24199, 20274, 20886, 10581, 4696, 11877,
+    1305, 3610, 5790, 199930, 199959, 199977, 199955, 98379,
+]
+
+
+def bundle_preview(repo, files):
+    from review_run.backends import gemini_web as web
+
+    data = web.collect(repo)
+    data.files.clear()
+    data.files.update(files)
+    return web.preview(repo, data, {"n": 1})
+
+
+def reads_of(files):
+    return list(dict.fromkeys(f["path"] for f in files))
+
+
+def commit_docs(repo, texts):
+    for name, text in texts.items():
+        (repo.repo_root / name).write_bytes(text.encode())
+    git(repo.repo_root, "add", *texts)
+    git(repo.repo_root, "commit", "-qm", "docs")
+    packet = json.loads(repo.packet_path.read_bytes())
+    packet["documents"] = [dict(role="spec", path=name) for name in texts]
+    repo.packet_path.write_text(json.dumps(packet))
+
+
+def test_bundle_large_review(repo):
+    from review_run import snapshot
+
+    assert len(LARGE_REVIEW) == 180
+    texts = {f"f{i}.py": lines_of(size) for i, size in enumerate(LARGE_REVIEW)}
+    info = bundle_preview(repo, {name: text.encode() for name, text in texts.items()})
+    files = info["files"]
+    assert [f["id"] for f in files] == list(range(180))
+    assert [f["source"] for f in files] == list(texts)
+    assert len(reads_of(files)) <= 90
+    for path in reads_of(files):
+        shared = [f for f in files if f["path"] == path]
+        assert len(shared) == 1 or len(Path(path).read_text()) <= 200_000
+    assert dict(zip(texts, copied(files))) == texts
+    parent = Path(info["manifest"]).parent.parent
+    assert snapshot.verify(parent, info["sha256"])["files"] == files
+
+
+def test_bundle_line_numbers(repo, cli):
+    # The last part of a split document shares a file with the documents after it.
+    texts = {"a.py": "a1\r\na2\u2028x\n", "empty.py": "", "b.py": lines_of(200_100), "c.py": "c1\nc2\nc3"}
+    commit_docs(repo, texts)
+    info = cli("--preview")
+    files = info["files"]
+    assert len(reads_of(files)) < len(files) == 5
+    for f in files:
+        rows = Path(f["path"]).read_bytes().decode().split("\n")
+        source = texts[f["source"]].split("\n")
+        first, last = f.get("first_line", 1), f.get("last_line", len(rows))
+        start = f.get("start_line", 1)
+        for line in range(first + 1, last):
+            if rows[line - 1]:  # A part may end with the empty text after its final LF.
+                assert rows[line - 1] == source[line - first + start - 2]
+        if "first_line" in f:
+            header = json.loads(rows[first - 2])
+            assert header == {k: f[k] for k in ("id", "source", "part", "parts", "start_line") if k in f}
+    prompt = Path(info["prompt"]).read_text()
+    assert "first_line を引いた" in prompt and "元の資料の行番号" in prompt
+    assert '"first_line":2' in prompt
+
+
+@pytest.mark.parametrize("missing", [None, 0, 1, 2, "swapped", "error"])
+def test_bundle_read_incomplete(repo, cli, tmp_path, missing):
+    commit_docs(repo, {"a.md": "a\n", "b.md": "b\n", "c.md": "c\n"})
+    preview = cli("--preview")
+    assert len(reads_of(preview["files"])) == 1
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()))
+    assert len({r[k] for r in obj["reads"] for k in ("first", "last")}) == 6
+    if missing == "swapped":
+        obj["reads"][1]["last"] = obj["reads"][2]["last"]
+    elif missing == "error":
+        obj["read_errors"] = [dict(id=1, reason="truncated")]
+    elif missing is not None:
+        del obj["reads"][missing]
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=0 if missing is None else 20)
+    if missing is None:
+        assert info["validated"]
+    else:
+        assert info["error"] == "read_incomplete"
+
+
+def test_bundle_tampered(repo, cli, tmp_path):
+    commit_docs(repo, {"a.md": "a\n", "b.md": "b\n"})
+    args, manifest = ready(repo, cli, tmp_path)
+    path = Path(manifest["files"][1]["path"])
+    path.chmod(0o600)
+    path.write_bytes(path.read_bytes().replace(b"\nb\n", b"\nB\n"))
+    path.chmod(0o400)
+    assert cli(*args, rc=20)["gemini"] == "stale"
+    assert not (tmp_path / "calls").exists()
+
+
+def test_bundle_canonical_evidence(repo, cli, canonical, tmp_path):
+    pin_canonical(repo, canonical)
+    args, manifest = ready(repo, cli, tmp_path)
+    assert len(reads_of(manifest["files"])) == 1
+    cli(*args)
+    evidence = Path(manifest["prompt"]).parent.parent / "canonical-1.txt"
+    assert evidence.read_bytes() == canonical.read_bytes()
+
+
+@pytest.mark.parametrize("count", [90, 91])
+def test_bundle_read_limit(repo, count):
+    from review_run.backends import gemini_web as web
+
+    # No two neighbours fit in one file, so each document takes one read.
+    files = {f"f{i}": lines_of(100_000).encode() for i in range(count)}
+    if count == 90:
+        assert len(reads_of(bundle_preview(repo, files)["files"])) == 90
+        return
+    with pytest.raises(web.Stop, match="read_limit") as caught:
+        bundle_preview(repo, files)
+    assert caught.value.code == 20
+    assert caught.value.diagnostic == dict(check="read_count", reads=91, limit=90)
+    assert not list(repo.review_dir.rglob("read-*.txt"))
+
+
+def test_bundle_read_limit_before_sending(repo, cli, tmp_path, monkeypatch):
+    from review_run.backends import gemini_web as web
+
+    commit_docs(repo, {"a.md": lines_of(150_000), "b.md": lines_of(150_000)})
+    args, _ = ready(repo, cli, tmp_path)
+    monkeypatch.setattr(web, "MAX_READS", 1)
+    for call in (args, ["--preview"]):  # An older preview must not slip through approval either.
+        info = cli(*call, rc=20)
+        assert info["error"] == "read_limit"
+        assert info["diagnostic"] == dict(check="read_count", reads=2, limit=1)
+    assert not (tmp_path / "calls").exists()
