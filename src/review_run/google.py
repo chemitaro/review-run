@@ -245,10 +245,7 @@ def canonical_evidence(row, *, save=False, discard=False):
         name = f"canonical-{i}.txt"
         with snapshot.folder(directory(row).parent, mode=0o700) as fd:
             if save:
-                body = b"".join(
-                    verified(Path(entry["path"]), entry["sha256"]).partition(b"\n")[2].rpartition(b"\n")[0]
-                    for entry in copies[i]
-                )
+                body = "".join("\n".join(web.copy_lines(entry)[1:-1]) for entry in copies[i]).encode()
                 snapshot.put(fd, name, body)
                 os.fsync(fd)
             if discard and name not in os.listdir(fd):
@@ -328,6 +325,7 @@ def load_snapshot(cfg, state):
             and time.time() < entry["created"] + 86400, "stale_preview", 20)
     parent = cfg.review_dir / "previews" / entry["id"]
     manifest = snapshot.verify(parent, token)
+    web.check_reads(manifest["files"])
     with snapshot.folder(parent, mode=0o700) as fd:
         index = strict(snapshot.get(fd, "index.json"))
     # A previously sealed preview may still be bound to the old, private key.
@@ -484,7 +482,7 @@ def validate(cfg, row, answer):
         require(obj.keys() == {"result", "reads", "read_errors", "dispositions"}, "invalid_answer", 20)
         expected = []
         for item in row["manifest"]["files"]:
-            lines = verified(Path(item["path"]), item["sha256"]).decode().split("\n")
+            lines = web.copy_lines(item)
             expected.append(dict(id=item["id"], first=lines[0], last=lines[-1]))
         require(
             obj["read_errors"] == []

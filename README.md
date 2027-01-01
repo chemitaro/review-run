@@ -149,6 +149,13 @@ spec・code・quality-gate とも、成功した preview の HEAD が判定対�
 
 0.8.11 からは、本文が200,000文字を超える資料を行の境目で複数の写しに分け、一覧に `part`・`parts`・`start_line`（元の資料での開始行）を載せます。256件と16 MiB は分けた後の写しで数え、単一4 MiB は分ける前の資料で数えます。1行だけで200,000文字を超える資料は分けず、送信前に `snapshot_limit`（`diagnostic` の `check` は `line_length`）で止まります。
 
+0.8.16 からは、Gemini の読む回数を減らすため、一覧で隣り合う小さい写しを1つの束のファイルにまとめます。束の上限は分割と同じ200,000文字で、識別行なども含めて数えます。1件だけのファイルの形は変わりません。
+
+- 束の中の各資料は、`id`・`source`（分割した資料は `part`・`parts`・`start_line` も）を書いた1行、先頭の識別行、本文、末尾の識別行の順に並びます。一覧では同じ束の資料が同じ `path` と `sha256`（束全体の値）を持ち、`first_line`・`last_line` が束の中の両端の識別行の行番号を示します。
+- 読了の証明（`reads` の `id`・`first`・`last`）は、束の中でも資料ごとに必要です。1件でも欠ければ `read_incomplete`（終了20）です。
+- 指摘の位置は、束の中の行番号から `first_line` を引いた、元の資料の行番号で報告させます。分割した資料では `start_line - 1` も足します。
+- Gemini は1回の依頼で約120回までしかツールを呼べません。束ねた後のファイルが90件を超える審査は、preview と承認のどちらでも送信前に `read_limit`（終了20、未取得）で止まります。`diagnostic` に `check`（`read_count`）、`reads`（必要な回数）、`limit`（上限）を載せます。対象範囲を分けるか、ほかの審査役を使ってください。
+
 ```sh
 review-run snapshot list
 review-run snapshot gc --repo . --review-dir "$review_dir"

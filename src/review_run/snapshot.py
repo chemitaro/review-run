@@ -117,9 +117,14 @@ def verify(parent, token):
         hashes = dict(m["snapshots"], **{"prompt.md": m["prompt_hash"]})
         require(set(m["snapshots"]) <= {"campaign.json", "prior.json"} and
                 m["prompt"] == str(parent / "input/prompt.md"), "input_changed", 20)
+        name, end = "", 0
         for i, item in enumerate(m["files"]):
-            name = f"read-{i}.txt"
-            require(item["id"] == i and item["path"] == str(parent / "input" / name), "input_changed", 20)
+            if item.get("first_line", 2) == 2:  # It starts a file. Later copies in a bundle share that file.
+                name, end = f"read-{i}.txt", 0
+            require(item["id"] == i and item["path"] == str(parent / "input" / name)
+                    and item.get("first_line", 2) == end + 2
+                    and hashes.get(name, item["sha256"]) == item["sha256"], "input_changed", 20)
+            end = item.get("last_line", 0)
             hashes[name] = item["sha256"]
         require(set(os.listdir(src)) == hashes.keys() | {"manifest.json"}, "snapshot_contents", 20)
         for name, expected in hashes.items():
