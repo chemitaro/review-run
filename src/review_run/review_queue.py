@@ -75,6 +75,7 @@ def exited(pid):
 
 
 ORPHAN_LIMIT = 1800
+DEFAULT_WAIT = 1800  # From registration to the verdict, for each question of a review.
 
 
 def record_json(path):
@@ -195,6 +196,7 @@ class Queue:
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.owner = uuid.uuid4().hex
         self.clock = clock
+        self.pause = time.sleep
 
     def event(self, item, name):
         self.events.append(
@@ -293,9 +295,11 @@ class Queue:
                 except OSError:
                     print("review queue: metrics unavailable", file=sys.stderr)
 
-    def register(self, series, head, *, kind=None, recovery=False, browser=None, pin=None, original_deadline=None):
+    def register(self, series, head, *, kind=None, recovery=False, browser=None, pin=None, original_deadline=None,
+                 questions=1):
         key = str(uuid.uuid4())
-        limit = int(os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", "1800"))
+        explicit = os.getenv("REVIEW_RUN_GEMINI_WAIT_SECONDS")
+        limit = DEFAULT_WAIT * questions if explicit is None else int(explicit)
         require(limit > 0, "invalid_queue_timeout")
         with self.edit() as state:
             now = self.clock()
@@ -309,6 +313,8 @@ class Queue:
                 start=now,
                 deadline=now + limit,
             )
+            if explicit is None:
+                item["questions"] = questions
             if original_deadline is not None:
                 # Recovery may wait for a browser even after the verdict deadline.
                 item["wait_deadline"] = item["deadline"]
@@ -328,7 +334,7 @@ class Queue:
         require(key in state and state[key]["series"] == series, "wrong_series", 20)
         return state[key]
 
-    def bind_review(self, key, series, head, kind, *, pin=None):
+    def bind_review(self, key, series, head, kind, *, pin=None, questions=1):
         with self.edit() as state:
             key = ticket_key(state, key)
             item = self.lookup(state, key, series)
@@ -340,6 +346,10 @@ class Queue:
             require(item["head"] == head, "worktree_changed", 20)
             require(item.get("kind") in (None, kind), "wrong_kind", 20)
             item["kind"] = kind
+            # Each question of a split review adds one default budget. A caller who chose the budget
+            # has no "questions" here and keeps it.
+            if item.get("questions", questions) != questions:
+                item.update(questions=questions, deadline=item["start"] + DEFAULT_WAIT * questions)
 
     def notify(self, item):
         if not item.get("notified") and self.clock() - item["start"] >= 300:
@@ -378,11 +388,7 @@ class Queue:
             available = slots - active
             if start_limit is not None:
                 # Include future timestamps after a clock rollback, even for released leases.
-                grants = [v["acquired_at"] for v in state.values() if "acquired_at" in v]
-                if interval and grants and now - max(grants) < interval:
-                    return False
-                starts = sum(t > now - window for t in grants)
-                available = min(available, start_limit - starts)
+                available = min(available, self.starts_left(state, now, start_limit, window, interval))
             if available <= 0:
                 return False
             waiting = [v for v in state.values() if v["phase"] == "waiting"]
@@ -407,6 +413,36 @@ class Queue:
             else:
                 item["phase"] = "held"
             return True
+
+    @staticmethod
+    def starts_left(state, now, start_limit, window, interval):
+        # A split review starts again inside its lease, and Gemini sees each start.
+        grants = [t for v in state.values() if "acquired_at" in v for t in (v["acquired_at"], *v.get("restarts", ()))]
+        if interval and grants and now - max(grants) < interval:
+            return 0
+        return start_limit - sum(t > now - window for t in grants)
+
+    def relaunch(self, key, series, previous, request):
+        """Move a running lease to the next question of a split review. Never extend its deadline."""
+        while True:
+            with self.edit() as state:
+                item = self.lookup(state, key, series)
+                require(item["phase"] == "running" and item["owner"] == self.owner, "not_owner", 20)
+                require(item["request"] == previous, "wrong_request", 20)
+                now = self.clock()
+                if not item.get("closed") and now >= item["deadline"]:
+                    item["closed"] = "queue_timeout"
+                    self.event(item, "gate_closed")
+                reason = item.get("closed")
+                _, start_limit, window, interval = limits(self.home)
+                if not reason and (start_limit is None
+                                   or self.starts_left(state, now, start_limit, window, interval) > 0):
+                    item.update(request=request, launched=now, restarts=[*item.get("restarts", []), now])
+                    item.pop("transport_pid", None)
+                    return
+            # Queue.edit persists changes only on normal exit.
+            require(not reason, reason, 20)
+            self.pause(1)
 
     def end(self, item, outcome):
         self.event(item, "gave_up" if outcome == "queue_timeout" else outcome)

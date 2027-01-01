@@ -28,6 +28,10 @@ req = option("--request-id")
 record = Path(os.environ["GEMINI_WEB_CLI_HOME"]) / "requests" / sha(req.encode())[:16]
 saved = record / "saved.json"
 control = json.loads((root / "control").read_text())
+# A later question in one conversation can have its own answer and control.
+turn_file = root / f"control-{option('--turn')}" if args[0] == "run" else None
+if turn_file and turn_file.exists():
+    control = json.loads(turn_file.read_text())
 if args[0] == "run":
     assert args[1] == "task" and "--thinking" not in args and "--out" not in args
     prompt = Path(option("--prompt-file")).read_bytes().decode()
@@ -105,7 +109,8 @@ fresh = args[0] != "status" and not obj["replayed"]
 if fresh and (not control.get("code") or control.get("code") == 11 and "answer" not in control):
     answer = record / "runs" / obj["run"] / "answer.md"
     answer.parent.mkdir(parents=True)
-    body = (root / "body").read_bytes()
+    own = root / f"body-{obj['turn']['index']}"
+    body = (own if own.exists() else root / "body").read_bytes()
     answer.write_bytes(body)
     obj["answer"] = dict(via="copy-button", path=str(answer), out=None, chars=len(body.decode()), sha256=sha(body))
 for key, val in control.items():
