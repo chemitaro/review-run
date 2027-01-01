@@ -27,7 +27,7 @@ from .backends.gemini_web import (
     verified,
     write,
 )
-from .contracts import PriorObligationsError, run_validate_review
+from .contracts import PriorObligationsError, run_validate_review, schema_path_for
 from .runner import prepare_prior_context, render_prior_obligations
 from .spec_loader import BindingError, InputError
 
@@ -498,6 +498,59 @@ MISSING_SCORE = dict(
 )
 
 
+# A pass without findings loses nothing when its reason is null. Any other answer needs the reason.
+NULL_REASON = "Gemini は合格・指摘0件の理由を null で返した。この文は review-run が補った。"
+CORRECTED_REASON = dict(
+    code="corrected_null_review_status_reason",
+    message="Gemini returned null as the reason of a pass without findings. review-run filled in a fixed sentence.",
+)
+# The contract lets a reviewer report unread scope in free text. Such an answer needs its own reason.
+UNVERIFIED = re.compile(
+    r"未(?:確認|検証|実行|読|レビュー)|確認でき(?:ず|ない|ません|なかった)"
+    r"|not (?:verified|reviewed|read|tested)|unverified|unreviewed|untested", re.I)
+
+
+def null_pass_reason(kind, result):
+    return (
+        kind in ("spec", "code")
+        and "review_status_reason" in result
+        and result["review_status_reason"] is None
+        and result.get("review_status") == "pass"
+        and result.get("findings") == []
+        and (kind == "spec" or result.get("overall_correctness") == "patch is correct")
+        and not any(UNVERIFIED.search(str(result.get(key, "")))
+                    for key in ("overall_explanation", "review_scope_summary"))
+    )
+
+
+def validation_diagnostic(contract_dir, kind, check):
+    """Name the rejected fields and the kind of each error. Messages can quote the answer, so drop them."""
+    known = set(strict(schema_path_for(contract_dir, kind).read_bytes()).get("properties", {}))
+    kinds = (
+        ("missing required property", "missing"), ("unexpected property", "unexpected"), ("expected ", "type"),
+        ("not one of ", "value"), ("less than ", "range"), ("greater than ", "range"), ("shorter than ", "length"),
+        ("longer than ", "length"), ("fewer than ", "length"), ("does not match ", "format"), ("not ", "value"),
+    )
+    errors = []
+    messages = check.get("errors")
+    for message in "; ".join(map(str, messages if isinstance(messages, list) else [])).split("; "):
+        # Schema errors start with a path of contract names. Other rules start with a field name.
+        if path := re.match(r"\$((?:\.\w+|\[\d+\])*): ", message):
+            field, rest = path[1].lstrip("."), message[path.end():]
+            problem = next((name for prefix, name in kinds if rest.startswith(prefix)), "invalid")
+            if problem == "missing" and (name := re.search(r"'(\w+)'$", rest)):
+                field = f"{field}.{name[1]}".lstrip(".")
+        elif (path := re.match(r"(\w+)(?:\[\d+\])?(?:\.\w+)?(?= )", message)) and path[1] in known:
+            field = path[0]
+            problem = next((name for word, name in (("contradicts", "contradiction"), ("match", "mismatch"))
+                            if word in message), "invalid")
+        else:
+            continue
+        if (error := dict(field=field, problem=problem)) not in errors:
+            errors.append(error)
+    return dict(check="validation", source="result", errors=errors)
+
+
 def parse_answer(answer):
     match = re.fullmatch(r"```json\r?\n(.*?)\r?\n```", answer.strip(), re.S)
     require(match, "invalid_answer", 20)
@@ -595,6 +648,9 @@ def validate(cfg, row, answer):
             snapshots[name] = directory / name
         with tempfile.TemporaryDirectory(dir=cfg.review_dir) as tmp:
             path = Path(tmp) / "result.json"
+            null_reason = null_pass_reason(cfg.kind, result)
+            if null_reason:
+                result["review_status_reason"] = NULL_REASON
             missing_score = cfg.kind in ("spec", "code") and OPTIONAL_SCORE not in result
             # The contract requires the score. The stand-in reaches only this temporary file, never the outputs.
             write(path, encode(dict(result, **{OPTIONAL_SCORE: 0}) if missing_score else result))
@@ -608,17 +664,18 @@ def validate(cfg, row, answer):
                 stdout_only=True,
             )
         check = strict(raw.encode(), True)
-        require(
+        if not (
             code in (0, 10)
             and check["valid"] is True
             and check["kind"] == cfg.kind
             and check["reviewed_sha"] == result["reviewed_sha"] == row["head"]
-            and check["status"] == ("pass" if code == 0 else "fail"),
-            "validation_failed",
-            20,
-        )
+            and check["status"] == ("pass" if code == 0 else "fail")
+        ):
+            raise Stop("validation_failed", 20, validation_diagnostic(cfg.contract_dir, cfg.kind, check))
         if missing_score:
             check["warnings"] = [MISSING_SCORE]
+        if null_reason:
+            check.setdefault("warnings", []).append(CORRECTED_REASON)
         if corrected_kind:
             check.setdefault("warnings", []).append(dict(
                 code="corrected_disposition_kind",
@@ -1133,7 +1190,7 @@ def advance(cfg, series, start=False, abandon=None, reason=None, queue=None):
         return publish(cfg, series, row)
     except (Stop, OSError) as exc:
         reason = str(exc) if isinstance(exc, Stop) else "publication_failed"
-        if reason == "read_incomplete":
+        if reason in ("read_incomplete", "validation_failed"):
             row["diagnostic"] = exc.diagnostic
         if reason == "queue_closed" and "part" in row:
             return failed(cfg, series, row, reason, "invalid")

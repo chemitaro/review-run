@@ -863,6 +863,7 @@ part と parts がある写しは1つの資料を分けたものなので、同�
 """
 VERDICT = """出力は json コードブロック1つのみ。キーは result（上記 schema）、dispositions、reads、read_errors の4つ。
 kind が spec か code なら、result に overall_confidence_score（0から1の数値）を必ず入れる。
+同じく、result の review_status_reason は合格でも理由を文字列で書く。null や空文字にしない。
 reads は今回読めた写しの {id, first, last}（先頭と末尾の識別子）を一覧順に各1件。束の中の資料も id ごとに1件とする。推測で補わない。
 読み直し後も残る不足だけを read_errors に全件記載し、なければ []。
 dispositions は gate では []、他は prior の順に {obligation_id, kind, status, evidence, current_index}。

@@ -571,6 +571,104 @@ def test_google_answer_missing_score_only(repo, fake, kind):
 
 
 @pytest.mark.parametrize("kind", ["spec", "code"])
+def test_google_real_contract_null_pass_reason(repo, cli, tmp_path, kind):
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    preview = cli("--preview")
+    assert "review_status_reason は合格でも理由を文字列で書く" in Path(preview["prompt"]).read_text()
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_text()))
+    obj["result"]["review_status_reason"] = None
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"])
+    assert info["validated"] is True
+    assert [w["code"] for w in info["warnings"]] == ["corrected_null_review_status_reason"]
+    result = json.loads(Path(info["output_path"]).read_text())
+    reason = result.pop("review_status_reason")
+    assert "review-run" in reason and "null" in reason
+    del obj["result"]["review_status_reason"]
+    assert result == obj["result"]
+    for path in (info["meta_path"], info["check_path"]):
+        assert json.loads(Path(path).read_text())["warnings"] == info["warnings"]
+    assert cli("recover")["warnings"] == info["warnings"]
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_google_answer_null_reason_still_rejected(repo, fake, kind):
+    from review_run.google import Stop, validate
+
+    repo.kind = kind
+    if kind == "code":
+        code_packet(repo)
+    row = reserve(repo, fake)
+    good = payload(repo, row["manifest"])
+    text = "overall_explanation" if kind == "code" else "review_scope_summary"
+    null = dict(good["result"], review_status_reason=None)
+    finding = dict(payload(repo, row["manifest"], True)["result"]["findings"][0], priority=2)
+    bad = [
+        dict(payload(repo, row["manifest"], True)["result"], review_status_reason=None),
+        dict(null, findings=[finding]),
+        dict(null, review_status="fail"),
+        dict(null, **{text: "一部のファイルは未確認"}),
+        dict(null, **{text: "Two files were not reviewed"}),
+        dict(null, **{text: None}),
+        dict(null, reviewed_sha="1" * 40),
+        dict(good["result"], review_status_reason=""),
+        dict(good["result"], review_status_reason=0),
+        {k: v for k, v in good["result"].items() if k != "review_status_reason"},
+    ]
+    if kind == "code":
+        bad.append(dict(null, overall_correctness="patch is incorrect"))
+    for value in bad:
+        with pytest.raises(Stop, match="validation_failed"):
+            validate(repo, row, fence(dict(good, result=value)))
+    with pytest.raises(Stop, match="read_incomplete"):
+        validate(repo, row, fence(dict(good, result=null, reads=[])))
+    both = {k: v for k, v in null.items() if k != "overall_confidence_score"}
+    assert [w["code"] for w in validate(repo, row, fence(dict(good, result=both)))[2]["warnings"]] == [
+        "missing_overall_confidence_score", "corrected_null_review_status_reason"]
+
+
+@pytest.mark.parametrize("change,errors", [
+    (dict(review_status_reason=None, review_status="fail"), [dict(field="review_status_reason", problem="type")]),
+    (dict(review_scope_summary=None, sentinel_key="x"), [
+        dict(field="review_scope_summary", problem="type"), dict(field="", problem="unexpected")]),
+    (dict(review_status="sentinel words"), [dict(field="review_status", problem="value")]),
+    (dict(overall_confidence_score=7), [dict(field="overall_confidence_score", problem="range")]),
+    (dict(reviewed_sha="1" * 40), [dict(field="reviewed_sha", problem="mismatch")]),
+    ("missing", [dict(field="review_status", problem="missing")]),
+])
+def test_google_real_contract_validation_diagnostic(repo, cli, tmp_path, change, errors):
+    preview = cli("--preview")
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_text()))
+    if change == "missing":
+        del obj["result"]["review_status"]
+    else:
+        obj["result"].update(change)
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=20)
+    assert info["error"] == "validation_failed" and info["validated_count"] == 0
+    found = info["diagnostic"]
+    assert found["check"] == "validation" and found["source"] == "result"
+    assert sorted(map(str, found["errors"])) == sorted(map(str, errors))
+    saved = Path(info["failed_run"]).read_text()
+    assert json.loads(saved)["diagnostic"] == found
+    assert "sentinel" not in saved and "sentinel" not in json.dumps(info)
+
+
+def test_google_real_contract_gate_validation_diagnostic(repo, cli, tmp_path):
+    repo.kind = "quality-gate"
+    repo.campaign_path, repo.packet_path = repo.packet_path.with_name("campaign.json"), None
+    preview = cli("--preview")
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_text()))
+    obj["result"]["unreviewed_areas"] = ["sentinel words"]
+    (tmp_path / "body").write_text(fence(obj))
+    info = cli("--approve-input", preview["sha256"], rc=20)
+    assert info["diagnostic"]["errors"] == [dict(field="coverage_complete", problem="contradiction")]
+    assert "sentinel" not in Path(info["failed_run"]).read_text()
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
 def test_google_answer_dispositions(repo, fake, kind):
     from review_run.google import Stop, validate
 
