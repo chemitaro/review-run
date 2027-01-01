@@ -1,3 +1,3 @@
 """review-run: Vendor-agnostic CLI reviewer for spec, code, and final quality gate."""
 
-__version__ = "0.8.17"
+__version__ = "0.8.18"
