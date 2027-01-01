@@ -913,6 +913,28 @@ FINAL_PART = """この審査は資料が多いため、同じ会話の{total}回
 """
 
 
+REPAIR = """@Desktop Commander は今回使わない。資料は読み直さず、審査もやり直さない。
+直前の回答は、中身でなく出力の形だけが契約と違うため受け取れなかった。同じ判断を、契約の形で1回だけ出し直す。
+出力は json コードブロック1つのみ。前後に文を付けない。キーは result と dispositions の2つ。
+合否、指摘の数と順序、重大度、題名、本文、場所、前の義務の処分など、直前の回答にある値は一字も変えずに写す。指摘の追加、削除、言い換えは無効。
+直前の回答にない必須の欄だけを、直前の回答の判断と矛盾しない値で補う。契約にない欄は除く。
+dispositions は gate では []、他は {obligation_id, kind, status, evidence, current_index} の配列。なければ []。
+誤りの欄と種類：
+{errors}
+{example}
+契約の schema：
+{schema}"""
+PROBLEMS = dict(missing="必須の欄がない", unexpected="契約にない欄がある", type="型が違う", format="値の書式が違う",
+                block="json コードブロック1つだけの形になっていない")
+
+
+def repair_prompt(kind, schema, errors):
+    """Only contract names and the kinds of error go in, never a value of the answer."""
+    lines = "\n".join(f"- {e['field'] or 'result'}：{PROBLEMS[e['problem']]}" for e in errors)
+    return (REPAIR.replace("{errors}", lines).replace("{example}", example(kind)).replace("{schema}", schema.strip())
+            .replace("\r\n", "\n"))
+
+
 def verified(path, expected):
     require(not path.is_symlink() and path.is_file(), "input_changed", 20)
     raw = path.read_bytes()

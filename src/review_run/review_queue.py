@@ -422,8 +422,8 @@ class Queue:
             return 0
         return start_limit - sum(t > now - window for t in grants)
 
-    def relaunch(self, key, series, previous, request):
-        """Move a running lease to the next question of a split review. Never extend its deadline."""
+    def relaunch(self, key, series, previous, request, *, extend=False):
+        """Move a running lease to the next question. Only a format repair, unknown at the start, adds its budget."""
         while True:
             with self.edit() as state:
                 item = self.lookup(state, key, series)
@@ -439,6 +439,8 @@ class Queue:
                                    or self.starts_left(state, now, start_limit, window, interval) > 0):
                     item.update(request=request, launched=now, restarts=[*item.get("restarts", []), now])
                     item.pop("transport_pid", None)
+                    if extend and "questions" in item:  # A caller who chose the budget keeps it.
+                        item.update(questions=item["questions"] + 1, deadline=item["deadline"] + DEFAULT_WAIT)
                     return
             # Queue.edit persists changes only on normal exit.
             require(not reason, reason, 20)

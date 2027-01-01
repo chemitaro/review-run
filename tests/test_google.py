@@ -4428,3 +4428,257 @@ def test_split_code_canonical(repo, cli, canonical, tmp_path, monkeypatch):
         obj = dict(final, reads=reads) if n == 2 else dict(reads=reads, read_errors=[], notes=[])
         (tmp_path / f"body-{n}").write_text(fence(obj))
     assert cli("--approve-input", preview["sha256"])["validated"]
+
+
+def repair_ready(repo, cli, tmp_path, kind="spec", fail=False, *args):
+    """A complete answer, the same verdict for the repair, and the approval arguments."""
+    use_kind(repo, kind)
+    preview = cli("--preview", *args)
+    obj = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()), fail)
+    again = json.loads(json.dumps(dict(result=obj["result"], dispositions=obj["dispositions"])))
+    return ["--approve-input", preview["sha256"], *args], obj, again
+
+
+def answers(tmp_path, *texts, first=1):
+    for n, text in enumerate(texts, first):
+        (tmp_path / f"body-{n}").write_text(text if isinstance(text, str) else fence(text))
+
+
+@pytest.mark.parametrize("kind,key,fail", [  # A failing gate result of payload() declares unread scope.
+    ("code", "overall_correctness", False), ("code", "overall_correctness", True),
+    ("spec", "review_scope_summary", False), ("spec", "review_scope_summary", True), ("quality-gate", "summary", False),
+])
+def test_repair_missing_field(repo, cli, tmp_path, kind, key, fail):
+    args, obj, again = repair_ready(repo, cli, tmp_path, kind, fail)
+    del obj["result"][key]
+    answers(tmp_path, obj, again)
+    info = cli(*args, rc=10 if fail else 0)
+    assert info["validated"] and info["validated_count"] == 1 and info["turn"] == 2
+    warning, = info["warnings"]
+    assert warning["code"] == "repaired_format" and warning["items"] == [dict(field=key, problem="missing")]
+    assert json.loads(Path(info["output_path"]).read_bytes()) == again["result"]
+    assert [r["request_id"].endswith("-repair") for r in info["requests"]] == [False, True]
+    evidence = json.loads(Path(info["evidence_path"]).read_bytes())
+    assert evidence["repair"]["original"] == fence(obj) and evidence["repair"]["repaired"] == fence(again)
+    assert evidence["reads"] == obj["reads"]
+    first, second = sent_calls(tmp_path)
+    assert second[second.index("--turn") + 1] == "2" and "--conversation" in second
+    prompt = Path(second[second.index("--prompt-file") + 1]).read_text()
+    assert f"- {key}：必須の欄がない" in prompt and '"$schema"' in prompt and "{errors}" not in prompt
+    assert obj["reads"][0]["first"] not in prompt
+    assert cli("recover", rc=10 if fail else 0)["warnings"] == info["warnings"]
+    assert len(sent_calls(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("edit", [
+    lambda t: "Here it is.\n" + t, lambda t: t.replace("```json", "```"), lambda t: t[8:-4],
+])
+def test_repair_code_block(repo, cli, tmp_path, edit):
+    args, obj, again = repair_ready(repo, cli, tmp_path)
+    answers(tmp_path, edit(fence(obj)), again)
+    warning, = cli(*args)["warnings"]
+    assert warning["items"] == [dict(field="answer", problem="block")]
+
+
+@pytest.mark.parametrize("edit", [
+    lambda r: r.update(reviewed_sha="1" * 40),
+    lambda r: r.update(overall_explanation="一部は未確認"),
+    lambda r: r.update(overall_confidence_score=7),
+    lambda r: r["findings"][0].update(title="[P1] issue"),
+    lambda r: r["findings"][0].update(priority=1, title="[P1] issue"),
+    lambda r: r["findings"][0].update(body="仮の本文（見本）"),
+])
+def test_repair_is_not_asked_for_other_faults(repo, cli, tmp_path, edit):
+    args, obj, again = repair_ready(repo, cli, tmp_path, "code")
+    obj["result"]["findings"] = [dict(title="[P2] issue", body="broken", confidence_score=1, priority=2, code_location=dict(
+        repository_relative_path="doc.md", line_range=dict(start=1, end=1)))]
+    del obj["result"]["overall_correctness"]
+    edit(obj["result"])
+    answers(tmp_path, obj, again)
+    assert cli(*args, rc=20)["error"] == "validation_failed"
+    assert len(sent_calls(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("case", ["unread", "broken", "gate"])
+def test_repair_is_not_asked_without_a_full_review(repo, cli, tmp_path, case):
+    args, obj, again = repair_ready(repo, cli, tmp_path, "quality-gate" if case == "gate" else "spec", case == "gate")
+    del obj["result"]["summary" if case == "gate" else "review_scope_summary"]
+    if case == "unread":
+        obj["reads"].pop()
+    answers(tmp_path, fence(obj).replace('"result"', '"result', 1) if case == "broken" else obj, again)
+    assert cli(*args, rc=20)["validated_count"] == 0
+    assert len(sent_calls(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("edit,place", [
+    (lambda r: r["findings"].pop(), "result.findings"),
+    (lambda r: r["findings"].reverse(), "result.findings[0].title"),
+    (lambda r: r["findings"][0].update(priority=3, title="[P3] one"), "result.findings[0].priority"),
+    (lambda r: r["findings"][0].update(body="other"), "result.findings[0].body"),
+    (lambda r: r["findings"][0]["code_location"]["line_range"].update(end=9),
+     "result.findings[0].code_location.line_range.end"),
+    (lambda r: r.update(review_status="fail", overall_correctness="patch is incorrect"), "result.review_status"),
+    (lambda r: r.pop("overall_confidence_score"), "result"),
+])
+def test_repair_must_not_change_the_verdict(repo, cli, tmp_path, edit, place):
+    args, obj, again = repair_ready(repo, cli, tmp_path, "code")
+    location = dict(repository_relative_path="doc.md", line_range=dict(start=1, end=1))
+    again["result"]["findings"] = [
+        dict(title=f"[P2] {n}", body=n, confidence_score=1, priority=2, code_location=location) for n in ("one", "two")]
+    obj["result"] = json.loads(json.dumps(again["result"]))
+    del obj["result"]["overall_correctness"]
+    again = json.loads(json.dumps(again))
+    edit(again["result"])
+    answers(tmp_path, obj, again)
+    info = cli(*args, rc=20)
+    assert info["error"] == "repair_changed" and not info["recoverable"] and info["validated_count"] == 0
+    assert dict(field=place, problem="changed") in info["diagnostic"]["errors"]
+    assert len(sent_calls(tmp_path)) == 2
+    assert not (repo.review_dir / "latest.meta.json").exists()
+
+
+@pytest.mark.parametrize("correctness,ok", [("patch is correct", True), ("patch is incorrect", False)])
+def test_repair_missing_verdict_must_agree(repo, cli, tmp_path, correctness, ok):
+    args, obj, again = repair_ready(repo, cli, tmp_path, "code")
+    del obj["result"]["overall_correctness"]
+    again["result"]["overall_correctness"] = correctness
+    answers(tmp_path, obj, again)
+    assert cli(*args, rc=0 if ok else 20)["validated"] is ok
+
+
+@pytest.mark.parametrize("severity,ok", [("P2", True), ("P3", False)])
+def test_repair_gate_severity_under_another_name(repo, cli, tmp_path, severity, ok):
+    args, obj, again = repair_ready(repo, cli, tmp_path, "quality-gate")
+    obj["result"]["findings"][0] = misnamed(obj["result"]["findings"][0], "severity", "priority")
+    again["result"]["findings"][0]["severity"] = severity
+    answers(tmp_path, obj, again)
+    info = cli(*args, rc=0 if ok else 20)
+    if not ok:
+        assert info["diagnostic"]["errors"] == [dict(field="result.findings[0].severity", problem="changed")]
+
+
+def test_repair_cannot_drop_a_gap_report(repo, cli, tmp_path):
+    args, obj, again = repair_ready(repo, cli, tmp_path, "quality-gate")
+    obj["result"]["not_reviewed"] = ["src"]
+    answers(tmp_path, obj, again)
+    assert cli(*args, rc=20)["error"] == "repair_changed"
+
+
+def test_repair_only_once(repo, cli, tmp_path):
+    args, obj, _ = repair_ready(repo, cli, tmp_path)
+    del obj["result"]["review_scope_summary"]
+    answers(tmp_path, obj, dict(result=obj["result"], dispositions=[]))
+    info = cli(*args, rc=20)
+    assert info["error"] == "validation_failed" and not info["recoverable"]
+    assert len(sent_calls(tmp_path)) == 2
+    assert cli("recover", rc=20)["error"] == "validation_failed" and len(sent_calls(tmp_path)) == 2
+    # The repair used the second of the three questions.
+    assert json.loads((repo.review_dir / "state.json").read_bytes())["conversation"]["turn"] == 2
+
+
+@pytest.mark.parametrize("texts", [2, 3])
+def test_repair_after_split_review(repo, cli, tmp_path, monkeypatch, texts):
+    args, *_ = split_ready(repo, cli, tmp_path, monkeypatch, texts)
+    path = tmp_path / f"body-{texts}"
+    obj = json.loads(path.read_text()[8:-4])
+    again = dict(result=dict(obj["result"]), dispositions=[])
+    del obj["result"]["review_scope_summary"]
+    answers(tmp_path, obj, again, first=texts)
+    info = cli(*args, rc=0 if texts == 2 else 20)
+    assert len(sent_calls(tmp_path)) == 3  # No question is left after three.
+    if texts == 2:
+        assert [r["turn"] for r in info["requests"]] == [1, 2, 3]
+        assert len(json.loads(Path(info["evidence_path"]).read_bytes())["reads"]) == 2
+    else:
+        assert info["error"] == "validation_failed"
+
+
+@pytest.mark.parametrize("wait", [None, "900"])
+def test_repair_extends_deadline(repo, cli, tmp_path, monkeypatch, wait):
+    monkeypatch.delenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", raising=False)
+    if wait:
+        monkeypatch.setenv("REVIEW_RUN_GEMINI_WAIT_SECONDS", wait)
+    args, obj, again = repair_ready(repo, cli, tmp_path)
+    del obj["result"]["review_scope_summary"]
+    answers(tmp_path, obj, again)
+    cli(*args)
+    item, = json.loads((tmp_path / "u1/review-owners.json").read_bytes()).values()
+    assert round(item["deadline"] - item["start"]) == (900 if wait else 3600) and len(item["restarts"]) == 1
+
+
+@pytest.mark.parametrize("code,error,sent,pending", [
+    (8, "RATE_LIMITED", "sent", True), (3, "LOGIN_REQUIRED", "not_sent", False)])
+def test_repair_request_fails(repo, cli, tmp_path, code, error, sent, pending):
+    args, obj, again = repair_ready(repo, cli, tmp_path)
+    del obj["result"]["review_scope_summary"]
+    answers(tmp_path, obj, again)
+    (tmp_path / "control-2").write_text(json.dumps(failure(code, error, sent)))
+    info = cli(*args, rc=20)
+    assert info["error"] == error and info["recoverable"] is pending
+    info = cli("recover", rc=0 if pending else 20)
+    assert info["validated"] is pending
+    assert [c[0] for c in sent_calls(tmp_path)].count("run") == 2
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_repair_crash_never_sends_again(repo, cli, tmp_path, monkeypatch, when):
+    from review_run.review_queue import Queue
+
+    args, obj, again = repair_ready(repo, cli, tmp_path)
+    del obj["result"]["review_scope_summary"]
+    answers(tmp_path, obj, again)
+    relaunch = Queue.relaunch
+
+    def crash(*a, **k):
+        if when == "after":
+            relaunch(*a, **k)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Queue, "relaunch", crash)
+        with pytest.raises(KeyboardInterrupt):
+            cli(*args)
+    info = cli("recover", rc=20)
+    assert info["error"] == "validation_failed" and not info["recoverable"]
+    assert [c[0] for c in sent_calls(tmp_path)] == ["run"]
+    assert cli("--preview")["files"]
+
+
+def test_repair_closed_gate(repo, cli, tmp_path, monkeypatch):
+    from review_run.review_queue import Queue
+
+    args, obj, again = repair_ready(repo, cli, tmp_path)
+    del obj["result"]["review_scope_summary"]
+    answers(tmp_path, obj, again)
+    relaunch = Queue.relaunch
+
+    def closed(self, key, series, *a, **k):
+        Queue(self.home).close(key, series)
+        relaunch(self, key, series, *a, **k)
+
+    monkeypatch.setattr(Queue, "relaunch", closed)
+    info = cli(*args, rc=20)
+    assert info["late"] and not info["recoverable"] and len(sent_calls(tmp_path)) == 1
+
+
+def test_repair_keeps_dispositions(repo, cli, tmp_path):
+    args, obj, _ = repair_ready(repo, cli, tmp_path, "spec", True)
+    answers(tmp_path, obj)
+    cli(*args, rc=10)
+    args, obj, again = repair_ready(repo, cli, tmp_path)
+    assert len(obj["dispositions"]) == 1
+    obj["dispositions"][0]["note"] = "x"
+    again["dispositions"][0]["status"] = "superseded"
+    answers(tmp_path, obj, again)
+    info = cli(*args, rc=20)
+    assert info["error"] == "repair_changed"
+    assert info["diagnostic"]["errors"] == [dict(field="dispositions[0].status", problem="changed")]
+
+
+def test_alike():
+    from review_run.google import alike
+
+    for old, new in (("1", 1), ("P1", 1), ("a\nb", "a b"), ("issue", "[P1] issue"), ("/r/a.py", "a.py"), ("./a", "a")):
+        assert alike(old, new, "/r")
+    for old, new in (("[P1] x", "[P2] x"), ("/r/b/a.py", "a.py"), ("a", "b"), (None, "None"), ([1], "1"), ("P1", 2)):
+        assert not alike(old, new, "/r")
