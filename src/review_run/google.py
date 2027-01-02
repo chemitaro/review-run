@@ -585,6 +585,16 @@ def entries(result, name):
     return value if isinstance(value, list) else []
 
 
+def correct_priorities(result):
+    corrected = []
+    for i, item in enumerate(entries(result, "findings")):
+        value = item.get("priority") if isinstance(item, dict) else None
+        if isinstance(value, str) and re.fullmatch(r"[Pp]?[0-3]", value.strip()):
+            item["priority"] = int(value.strip()[-1])
+            corrected.append({"field": f"findings[{i}].priority", "from": value, "to": item["priority"]})
+    return corrected
+
+
 def copied_example(kind, result):
     """Find values of the prompt's example that came back as if they were a real entry."""
     def walk(shown, value, place):
@@ -859,7 +869,9 @@ def validate(cfg, row, answer):
             snapshots[name] = directory / name
         # The dispositions compare findings with earlier ones, so the names come first.
         renamed = correct_field_names(cfg, row["manifest"], snapshots.get("campaign.json"), result)
+        priorities = correct_priorities(result)
         if asked:
+            correct_priorities(old["result"])
             correct_field_names(cfg, row["manifest"], snapshots.get("campaign.json"), old["result"])
             places = list(dict.fromkeys(changed_places(
                 {k: old[k] for k in ("result", "dispositions") if old.get(k) is not None},
@@ -915,6 +927,12 @@ def validate(cfg, row, answer):
                 code="corrected_field_name",
                 message="Gemini used another name for a contract field. review-run renamed it and kept its value.",
                 items=renamed,
+            ))
+        if priorities:
+            check.setdefault("warnings", []).append(dict(
+                code="corrected_priority",
+                message="Gemini returned finding priorities as strings. review-run converted them to integers.",
+                items=priorities,
             ))
         if corrected_kind:
             check.setdefault("warnings", []).append(dict(
