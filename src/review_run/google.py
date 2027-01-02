@@ -645,10 +645,18 @@ def parse_answer(answer):
     return strict(match[1].encode())
 
 
-def within_one(a, b):
-    """Whether one replaced, lost or added character at most separates two marks."""
-    i = next((n for n, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-    return a[i + 1:] == b[i + 1:] or a[i + 1:] == b[i:] or a[i:] == b[i + 1:]
+def within_two_edits(a, b, remaining=2):
+    """Try substitution, deletion and insertion at the first mismatch."""
+    if abs(len(a) - len(b)) > remaining:
+        return False
+    if not remaining:
+        return a == b
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return (within_two_edits(a[i + 1:], b[i + 1:], remaining - 1)
+                    or within_two_edits(a[i + 1:], b[i:], remaining - 1)
+                    or within_two_edits(a[i:], b[i + 1:], remaining - 1))
+    return True
 
 
 def mark_problem(mark, right, marks):
@@ -659,9 +667,9 @@ def mark_problem(mark, right, marks):
         return "unknown"
     if mark in marks:
         return "other_mark"
-    if not within_one(mark, right):
+    if not within_two_edits(mark, right):
         return "unknown"
-    return "ambiguous" if any(within_one(mark, m) for m in marks if m != right) else "typo"
+    return "ambiguous" if any(within_two_edits(mark, m) for m in marks if m != right) else "typo"
 
 
 def read_diagnostic(expected, obj, marks):
@@ -917,7 +925,7 @@ def validate(cfg, row, answer):
         if typos:
             check.setdefault("warnings", []).append(dict(
                 code="accepted_read_mark_typo",
-                message="Gemini miscopied one character of a reading mark. Each mark still identifies its document.",
+                message="Gemini miscopied up to two characters of a reading mark. Each mark still identifies its document.",
                 items=typos,
             ))
         if null_reason:

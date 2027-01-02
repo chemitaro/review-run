@@ -3988,8 +3988,8 @@ def typo(mark):
 
 
 @pytest.mark.parametrize("case,items", [
-    ("two", [dict(id=1, first="unknown")]),
-    ("two_lost", [dict(id=1, last="unknown")]),
+    ("three", [dict(id=1, first="unknown")]),
+    ("three_lost", [dict(id=1, last="unknown")]),
     ("typo_and_missing", [dict(id=0, missing=True)]),
     ("other", [dict(id=1, first="other_mark", last="other_mark")]),
     ("invented", [dict(id=2, last="unknown")]),
@@ -4005,10 +4005,10 @@ def test_read_mismatch_diagnostic(repo, cli, tmp_path, case, items):
     obj = payload(repo, json.loads(Path(preview["manifest"]).read_bytes()))
     reads = obj["reads"]
     marks = [r[k] for r in reads for k in ("first", "last")]
-    if case == "two":
-        reads[1]["first"] = typo(reads[1]["first"])[:-1]
-    elif case == "two_lost":
-        reads[1]["last"] = reads[1]["last"][:-2]
+    if case == "three":
+        reads[1]["first"] = "xyz" + reads[1]["first"][3:]
+    elif case == "three_lost":
+        reads[1]["last"] = reads[1]["last"][:-3]
     elif case == "typo_and_missing":
         reads[1]["first"] = typo(reads[1]["first"])
         del reads[0]
@@ -4039,7 +4039,7 @@ def test_read_mismatch_diagnostic(repo, cli, tmp_path, case, items):
 
 @pytest.mark.parametrize("edit", [
     typo, lambda m: m[1:], lambda m: m[:9] + m[10:], lambda m: m[:-1], lambda m: "x" + m, lambda m: m[:7] + "f" + m[7:],
-    lambda m: m + "0",
+    lambda m: m + "0", lambda m: m[:-2], lambda m: typo(m)[:-1], lambda m: "x" + m[1:-1] + "y",
 ])
 @pytest.mark.parametrize("fail", [False, True])
 def test_read_mark_typo_is_accepted(repo, cli, tmp_path, edit, fail):
@@ -4070,7 +4070,10 @@ def test_mark_problem():
     assert mark_problem(near, right, {right, near}) == "other_mark"
     # A transposition changes two characters, and a shift loses one and adds another.
     mark = "0123456789abcdef" * 2
-    for bad in ("10" + mark[2:], mark[1:] + "0", mark[:-2], mark + "00", "", None, 1, [mark]):
+    for copied in ("10" + mark[2:], "f" + mark[1:-1] + "0", mark[1:] + "0", mark[:-2], mark + "00"):
+        assert mark_problem(copied, mark, {mark, other}) == "typo"
+    assert mark_problem("bb" + right[2:], right, {right, "bbbb" + right[4:]}) == "ambiguous"
+    for bad in ("fff" + mark[3:], mark[:-3], mark + "000", "", None, 1, [mark]):
         assert mark_problem(bad, mark, {mark, other}) == "unknown"
 
 
