@@ -541,7 +541,7 @@ MISNAMED = {
 
 
 def correct_field_names(cfg, manifest, campaign, result):
-    """Rename a field when its meaning is certain. Values stay as they are; the contract check follows."""
+    """Normalize unambiguous fields before validation; the contract check follows."""
     names = MISNAMED.get(cfg.kind)
     items = result.get("findings" if cfg.kind == "code" else "perspectives") if isinstance(result, dict) else None
     if not names or not isinstance(items, list):
@@ -566,6 +566,10 @@ def correct_field_names(cfg, manifest, campaign, result):
             item = item.get("code_location") if isinstance(item, dict) else None
         if not isinstance(item, dict):
             continue
+        if (cfg.kind == "quality-gate" and item.get("status") == "pass"
+                and item.get("coverage") == "complete" and "coverage" not in node.get("properties", {})):
+            item["status"] = item.pop("coverage")
+            corrected.append({"field": place, "from": "coverage", "to": "status"})
         missing = set(node.get("required", [])) - item.keys()
         extra = item.keys() - node.get("properties", {}).keys()
         for wrong, right in names:
@@ -880,7 +884,8 @@ def validate(cfg, row, answer):
         priorities = correct_priorities(result)
         if asked:
             correct_priorities(old["result"])
-            correct_field_names(cfg, row["manifest"], snapshots.get("campaign.json"), old["result"])
+            original = correct_field_names(cfg, row["manifest"], snapshots.get("campaign.json"), old["result"])
+            renamed.extend(change for change in original if change not in renamed)
             places = list(dict.fromkeys(changed_places(
                 {k: old[k] for k in ("result", "dispositions") if old.get(k) is not None},
                 {k: obj[k] for k in ("result", "dispositions")}, cfg.repo_root)))
@@ -933,7 +938,7 @@ def validate(cfg, row, answer):
         if renamed:
             check.setdefault("warnings", []).append(dict(
                 code="corrected_field_name",
-                message="Gemini used another name for a contract field. review-run renamed it and kept its value.",
+                message="review-run normalized the listed fields to match the contract.",
                 items=renamed,
             ))
         if priorities:

@@ -438,6 +438,7 @@ class Inputs:
     fixed: dict
     files: dict[str, bytes]
     instructions: str
+    reminder: str = ""
     patch_paths: dict[str, list[str]] = field(default_factory=dict)
 
 
@@ -489,7 +490,7 @@ def collect(cfg, previous=()):
     required = [schema, method, contracts / "validate-review.py", contracts / "schema_subset.py"]
     require(all(p.is_file() for p in required), "contract_missing")
     try:
-        strict(bounded(schema).read_bytes())
+        contract = strict(bounded(schema).read_bytes())
     except (ValueError, OSError):
         raise Stop("invalid_contract", 64) from None
     required.append(contracts / "worktree-digest.py")
@@ -647,7 +648,7 @@ def collect(cfg, previous=()):
             + str(catalog.root) + "。原本は開かず一覧の写しだけを読む。"
         )
         fixed["instructions"] = digest(instructions.encode())
-    return Inputs(source, fixed, files, instructions, patch_paths)
+    return Inputs(source, fixed, files, instructions, verdict_reminder(cfg.kind, contract), patch_paths)
 
 
 def write(path, raw):
@@ -853,10 +854,10 @@ def seal(cfg, data, candidate, directory, fd, owner, snapshots):
                 instructions["already_read"] = [
                     dict(id=e["id"], source=e["source"]) for g in groups[:-1] for e in g
                 ]
-        template = template.replace("{example}", example(cfg.kind))
+        reminder = "\n" + data.reminder if number == len(groups) else ""
         guidance = "" if candidate.get("conv") or number > 1 else "過去の会話に頼らず、"
         body = (
-            (data.instructions + "\n" + template.replace("{guidance}", guidance) + "\n" + encode(instructions).decode())
+            (data.instructions + "\n" + template.replace("{guidance}", guidance) + "\n" + encode(instructions).decode() + reminder)
             .replace("\r\n", "\n")
             .replace("\r", "\n")
             .encode()
@@ -892,7 +893,6 @@ part と parts がある写しは1つの資料を分けたものなので、同�
 VERDICT = """出力は json コードブロック1つのみ。キーは result（上記 schema）、dispositions、reads、read_errors の4つ。
 kind が spec か code なら、result に overall_confidence_score（0から1の数値）を必ず入れる。
 同じく、result の review_status_reason は合格でも理由を文字列で書く。null や空文字にしない。
-{example}
 reads は今回読めた写しの {id, first, last}（先頭と末尾の識別子）を一覧順に各1件。束の中の資料も id ごとに1件とする。推測で補わない。
 読み直し後も残る不足だけを read_errors に全件記載し、なければ []。
 dispositions は gate では []、他は prior の順に {obligation_id, kind, status, evidence, current_index}。
@@ -924,6 +924,15 @@ def example(kind):
         "値はすべて仮なので、写さず実際の値に置き換える。見本の値が残る回答は無効。指摘がなければ findings は []。",
         *lines,
     ])
+
+
+def verdict_reminder(kind, schema):
+    lines = ["result 必須欄: " + ", ".join(schema["required"]), example(kind)]
+    if kind == "quality-gate":
+        fields = schema["properties"]["prior_obligation_dispositions"]["items"]["required"]
+        lines.append("prior_obligation_dispositions[]: " + ", ".join(fields))
+        lines.append("perspectives[].status は complete / incomplete のみ。pass は不可。")
+    return "\n".join(lines)
 
 
 # A split review reads in every question and judges only in the last one.

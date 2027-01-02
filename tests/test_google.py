@@ -689,12 +689,19 @@ def test_google_real_contract_example(repo, kind, monkeypatch):
     use_kind(repo, kind)
     prompt = Path(preview(repo, collect(repo), {"n": 1})["prompt"]).read_text()
     assert "{example}" not in prompt
-    shown = shown_examples(prompt)
+    tail = prompt.split('今回の依頼は次の JSON。\n')[1].split('\n', 1)[1]
+    shown = shown_examples(tail)
     assert list(shown) == (["findings", "perspectives"] if kind == "quality-gate" else ["findings"])
     monkeypatch.syspath_prepend(str(repo.contract_dir))
     from schema_subset import validate as check
 
     schema = json.loads(schema_path_for(repo.contract_dir, kind).read_text())
+
+    assert "result 必須欄: " + ", ".join(schema["required"]) in tail
+    if kind == "quality-gate":
+        assert "perspectives[].status は complete / incomplete のみ。pass は不可" in tail
+        fields = schema["properties"]["prior_obligation_dispositions"]["items"]["required"]
+        assert "prior_obligation_dispositions[]: " + ", ".join(fields) in tail
 
     def same_fields(node, value):
         if "$ref" in node:
@@ -4143,7 +4150,9 @@ def test_split_review(repo, cli, tmp_path, monkeypatch):
     prompts = [Path(p).read_text() for p in preview["prompts"]]
     assert len(prompts) == 3
     for n, prompt in enumerate(prompts, 1):
-        listed = json.loads(prompt[prompt.rindex("\n") + 1:])
+        listing, _, tail = prompt.split("今回の依頼は次の JSON。\n")[1].partition("\n")
+        listed = json.loads(listing)
+        assert bool(tail) == (n == 3)
         assert [f["source"] for f in listed["files"]] == ["abc"[n - 1] + ".md"]
         assert listed["split"] == dict(number=n, total=3)
         assert ("判定はまだ出さない" in prompt) == (n < 3) and ("判定を1つだけ返す" in prompt) == (n == 3)
@@ -4818,3 +4827,25 @@ def test_google_priority_spelling(repo, fake, kind):
         finding["priority"] = value
         with pytest.raises(Stop):
             validate(repo, row, fence(obj))
+
+
+@pytest.mark.parametrize("status,coverage", [("pass", "complete"), ("pass", "incomplete"), ("fail", "complete"), ("pass", None)])
+def test_gate_coverage_repair(repo, cli, tmp_path, status, coverage):
+    args, obj, again = repair_ready(repo, cli, tmp_path, "quality-gate")
+    result = obj["result"]
+    del result["summary"], result["prior_obligation_dispositions"]
+    for item in result["perspectives"]:
+        item["name"] = item.pop("id")
+        item["status"] = status
+        if coverage:
+            item["coverage"] = coverage
+    answers(tmp_path, obj, again)
+    if (status, coverage) != ("pass", "complete"):
+        assert cli(*args, rc=20)["error"] == "validation_failed"
+        assert len(sent_calls(tmp_path)) == 1
+        return
+    info = cli(*args)
+    assert info["validated"] and len(sent_calls(tmp_path)) == 2
+    assert json.loads(Path(info["output_path"]).read_bytes()) == again["result"]
+    warning = next(w for w in info["warnings"] if w["code"] == "corrected_field_name")
+    assert {"field": "perspectives[0]", "from": "coverage", "to": "status"} in warning["items"]

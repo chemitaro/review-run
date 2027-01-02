@@ -247,7 +247,11 @@ spec と code で Gemini の回答に `overall_confidence_score` だけがない
 - code の `code_location` で、`repository_relative_path` の代わりに `absolute_file_path` があり、値が一覧にある資料の相対パスと一致するとき（差分と回答メモは除く）
 - quality-gate の `perspectives` で、`id` の代わりに `perspective` か `name` があり、値がキャンペーンの同じ順番の観点と一致するとき
 
-どちらも、その場所で欠けた必須の欄が1つ、契約にない欄が1つのときだけです。ほかの名前や、ほかの誤りが重なる回答は、これまでどおり終了20です。
+どちらも、その場所で欠けた必須の欄が1つ、契約にない欄が1つのときだけです。
+
+**判定時の必須欄と観点の完了状態（0.8.26 以降）**　判定を求める回だけ、資料一覧の後に契約の schema から取り出した `result` の必須欄と配列の記入例を載せます。quality-gate の `perspectives[].status` は `complete` または `incomplete` です。
+
+同じ観点に `"status": "pass"` と契約外の `"coverage": "complete"` がそろう場合だけ、`coverage` の値を `status` に移し、`coverage` を削除してから上記の観点名を確認します。移動は `corrected_field_name` に記録します。出し直しの比較でも元の回答に同じ補正を行います。補正後も必須欄が欠けていれば、次の条件で出し直しを求めます。
 
 **形式だけの出し直し（0.8.22 以降）**　全資料の読了が証明され、誤りが契約の形だけの回答は、同じ会話で1回だけ、誤りの欄と種類を示して `result` と `dispositions` を出し直させます。資料は読み直させません。
 
