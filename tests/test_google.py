@@ -4788,3 +4788,30 @@ def test_many_fixture_markers():
     start = time.process_time()
     text_only(raw, 20, "tests/a.py")
     assert time.process_time() - start < 10
+
+
+@pytest.mark.parametrize("kind", ["spec", "code"])
+def test_google_priority_spelling(repo, fake, kind):
+    from review_run.google import Stop, validate
+
+    use_kind(repo, kind)
+    row = reserve(repo, fake)
+    obj = payload(repo, row["manifest"], True)
+    finding = obj["result"]["findings"][0]
+    for n in range(4):
+        finding.update(priority=n, title=f"[P{n}] issue")
+        code, expected, check = validate(repo, row, fence(obj))
+        assert code == 10 and check["status"] == "fail"
+        for value in (f"P{n}", f" p{n}\t", str(n)):
+            finding["priority"] = value
+            actual, parsed, report = validate(repo, row, fence(obj))
+            assert (actual, parsed) == (code, expected)
+            warning, = report.pop("warnings")
+            assert report == check
+            assert warning["code"] == "corrected_priority"
+            assert warning["items"] == [{"field": "findings[0].priority", "from": value, "to": n}]
+    finding["title"] = "[P1] issue"
+    for value in ("high", "P1/P2", "P1相当", "1.0", 1.5, True, False, "", " ", "P4", "01", "P 1", "１", None):
+        finding["priority"] = value
+        with pytest.raises(Stop):
+            validate(repo, row, fence(obj))

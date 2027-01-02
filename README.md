@@ -240,6 +240,8 @@ spec と code で Gemini の回答に `overall_confidence_score` だけがない
 
 0.8.18 からは、spec と code の合格で指摘が0件のとき、`review_status_reason` が `null` でも結果を捨てません。合否・指摘・読了の証明は変えず、この欄にだけ review-run が補ったと分かる固定の文を入れ、`warnings` に `corrected_null_review_status_reason` を記録します。不合格、指摘がある回答、説明に「未確認」などの語がある回答、欄の欠落や空文字は、これまでどおり終了20です。
 
+**指摘の優先度（0.8.24 以降）**　Gemini の `findings[].priority` が文字列の場合、前後の空白と大文字・小文字の違いを除いて `P0`〜`P3` または `0`〜`3` に完全に一致するものだけを整数に直します。元の回答は保持し、`warnings` の `corrected_priority` に欄の位置（`field`）、元の文字列（`from`）、整数（`to`）を記録します。合否は数値で返された場合と同じ基準で判定します。
+
 **見本と欄の名前（0.8.21 以降）**　依頼文に、指摘1件（quality-gate は観点1件も）の完全な見本を、契約と同じ欄の名前と仮の値で載せます。見本の値が残る回答は終了20（validation_failed）です。欄の名前だけが違う次の回答は、契約の名前に直し、`warnings` に `corrected_field_name` と、場所（`field`）・元の名前（`from`）・直した名前（`to`）を記録します。値、合否、重大度、行番号は変えず、直した後に契約のすべての検査を行います。
 
 - code の `code_location` で、`repository_relative_path` の代わりに `absolute_file_path` があり、値が一覧にある資料の相対パスと一致するとき（差分と回答メモは除く）
